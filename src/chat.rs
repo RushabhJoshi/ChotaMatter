@@ -838,6 +838,16 @@ fn status_display_label(status: &str) -> &'static str {
     }
 }
 
+/// Normalizes a channel header or purpose into a single line for the 56px header bar.
+fn format_channel_header_note(header: &str, purpose: &str) -> String {
+    let raw = if !header.trim().is_empty() {
+        header
+    } else {
+        purpose
+    };
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn render_channel_header(
     app: &LoginApp,
     item: &SidebarChannelItem,
@@ -846,11 +856,7 @@ fn render_channel_header(
 ) -> impl IntoElement {
     let channel_id = item.channel.id.clone();
     let is_favorite = item.is_favorite;
-    let header_note = if !item.channel.header.trim().is_empty() {
-        item.channel.header.trim().to_string()
-    } else {
-        item.channel.purpose.trim().to_string()
-    };
+    let header_note = format_channel_header_note(&item.channel.header, &item.channel.purpose);
 
     let dm_meta = match &item.kind {
         SidebarChannelKind::Direct {
@@ -877,6 +883,7 @@ fn render_channel_header(
         .h_flex()
         .w_full()
         .h(px(56.))
+        .overflow_hidden()
         .px_4()
         .items_center()
         .justify_between()
@@ -962,7 +969,13 @@ fn render_channel_header(
                             .min_w_0()
                             .items_center()
                             .gap_2()
-                            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border))
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(16.))
+                                    .flex_shrink_0()
+                                    .bg(cx.theme().border),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -3571,8 +3584,8 @@ mod tests {
 
     use super::{
         ChannelChatCache, TimelineRow, build_timeline_rows_with_tz, emoji_display,
-        format_date_separator, format_file_size, format_post_time, is_long_message,
-        merge_posts_into_cache,
+        format_channel_header_note, format_date_separator, format_file_size, format_post_time,
+        is_long_message, merge_posts_into_cache,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -3980,5 +3993,19 @@ mod tests {
                 ..
             } if post_id == "reply" && root_id == "root"
         )));
+    }
+
+    #[test]
+    fn format_channel_header_note_collapses_multiline_headers_to_single_line() {
+        let header = "MM Training: https://example.com/1\nLumen API: https://example.com/2\r\n\nDSM:\thttps://meet.google.com/abc";
+        assert_eq!(
+            format_channel_header_note(header, "Ignored purpose"),
+            "MM Training: https://example.com/1 Lumen API: https://example.com/2 DSM: https://meet.google.com/abc"
+        );
+        assert_eq!(
+            format_channel_header_note("  \n\t ", "Line 1\nLine 2"),
+            "Line 1 Line 2"
+        );
+        assert_eq!(format_channel_header_note("", ""), "");
     }
 }
