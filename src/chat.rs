@@ -1235,6 +1235,7 @@ fn render_show_more_button(
                     .text_color(cx.theme().primary),
             )
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 if let Some(weak) = &weak {
                     let _ = weak.update(cx, |app, cx| {
                         app.toggle_post_expanded(pid.clone(), cx);
@@ -1352,11 +1353,9 @@ fn render_post_row_element(
         root_id.to_string()
     };
     let row_id = SharedString::from(format!("chat-post-{post_id}"));
-    let row_group = SharedString::from(format!("post-row-{post_id}"));
 
     div()
         .id(row_id)
-        .group(row_group.clone())
         .relative()
         .h_flex()
         .w_full()
@@ -1368,6 +1367,25 @@ fn render_post_row_element(
         .pb(if is_last { px(20.) } else { px(4.) })
         .gap_3()
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+        .when(allow_reply_action && !is_deleted, |this| {
+            let reply_target_id = thread_root_id.clone();
+            let weak = app_weak.clone();
+            this.cursor_pointer().on_click(move |event, window, cx| {
+                // Ignore drag-releases so selecting message text does not open the thread.
+                if let ClickEvent::Mouse(mouse) = event {
+                    let dx = f32::from(mouse.up.position.x - mouse.down.position.x);
+                    let dy = f32::from(mouse.up.position.y - mouse.down.position.y);
+                    if dx * dx + dy * dy > 16.0 {
+                        return;
+                    }
+                }
+                if let Some(weak) = &weak {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.open_thread(reply_target_id.clone(), Some(window), cx);
+                    });
+                }
+            })
+        })
         .child(
             // Left gutter: 36px avatar on full posts, or subtle timestamp spacer on consecutive posts.
             div()
@@ -1497,6 +1515,7 @@ fn render_post_row_element(
                                         this.cursor_pointer()
                                             .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
                                             .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
                                                 if let Some(weak) = &weak {
                                                     let _ = weak.update(cx, |app, cx| {
                                                         app.open_thread(
@@ -1608,6 +1627,7 @@ fn render_post_row_element(
                                     .text_color(cx.theme().primary),
                             )
                             .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
                                 if let Some(weak) = &weak {
                                     let _ = weak.update(cx, |app, cx| {
                                         app.open_thread(pid.clone(), Some(window), cx);
@@ -1617,63 +1637,6 @@ fn render_post_row_element(
                     )
                 }),
         )
-        .when(allow_reply_action && !is_deleted, |this| {
-            let reply_target_id = thread_root_id.clone();
-            let weak = app_weak.clone();
-            let reply_label = if reply_count > 0 {
-                reply_count.to_string()
-            } else {
-                "Reply".to_string()
-            };
-            this.child(
-                div()
-                    .absolute()
-                    .top_1()
-                    .right_5()
-                    .opacity(0.)
-                    .group_hover(row_group, |s| s.opacity(1.))
-                    .h_flex()
-                    .items_center()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .shadow_md()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("reply-btn-{post_id}")))
-                            .h_flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(cx.theme().secondary_hover))
-                            .child(icon(
-                                AssetIconName::Reply,
-                                13.,
-                                cx.theme().muted_foreground,
-                                cx,
-                            ))
-                            .child(
-                                Label::new(reply_label)
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground),
-                            )
-                            .on_click(move |_, window, cx| {
-                                if let Some(weak) = &weak {
-                                    let _ = weak.update(cx, |app, cx| {
-                                        app.open_thread(reply_target_id.clone(), Some(window), cx);
-                                    });
-                                }
-                            }),
-                    ),
-            )
-        })
         .into_any_element()
 }
 
