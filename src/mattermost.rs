@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use ureq::config::Config;
 
@@ -10,7 +13,16 @@ struct LoginRequest<'a> {
     device_id: &'a str,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct MattermostUser {
     pub id: String,
     pub username: String,
@@ -22,6 +34,12 @@ pub struct MattermostUser {
     pub last_name: String,
     #[serde(default)]
     pub nickname: String,
+    #[serde(default)]
+    pub position: String,
+    #[serde(default)]
+    pub is_bot: bool,
+    #[serde(default)]
+    pub delete_at: i64,
 }
 
 impl MattermostUser {
@@ -39,12 +57,70 @@ impl MattermostUser {
             self.email.clone()
         }
     }
+
+    pub fn formatted_name(&self, name_format: &str) -> String {
+        let full_name = format!("{} {}", self.first_name.trim(), self.last_name.trim())
+            .trim()
+            .to_string();
+        match name_format {
+            "username" => {
+                if !self.username.trim().is_empty() {
+                    self.username.clone()
+                } else {
+                    self.display_name()
+                }
+            }
+            "full_name" => {
+                if !full_name.is_empty() {
+                    full_name
+                } else if !self.username.trim().is_empty() {
+                    self.username.clone()
+                } else {
+                    self.display_name()
+                }
+            }
+            _ => {
+                // Mattermost default: nickname_full_name -> nickname, then full_name, then username
+                if !self.nickname.trim().is_empty() {
+                    self.nickname.trim().to_string()
+                } else if !full_name.is_empty() {
+                    full_name
+                } else if !self.username.trim().is_empty() {
+                    self.username.clone()
+                } else {
+                    self.email.clone()
+                }
+            }
+        }
+    }
+
+    pub fn initials(&self) -> String {
+        let first = self.first_name.trim().chars().next();
+        let last = self.last_name.trim().chars().next();
+        match (first, last) {
+            (Some(f), Some(l)) => format!("{f}{l}").to_uppercase(),
+            _ => {
+                let source = if !self.nickname.trim().is_empty() {
+                    self.nickname.trim()
+                } else if !self.username.trim().is_empty() {
+                    self.username.trim()
+                } else {
+                    self.email.trim()
+                };
+                source
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .take(2)
+                    .collect::<String>()
+                    .to_uppercase()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct LoginSuccess {
     pub user: MattermostUser,
-    #[allow(dead_code)]
     pub token: Option<String>,
     pub server_url: String,
 }
@@ -53,6 +129,406 @@ pub struct LoginSuccess {
 struct ApiErrorBody {
     #[serde(default)]
     message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Team {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub delete_at: i64,
+}
+
+impl Team {
+    pub fn label(&self) -> &str {
+        if !self.display_name.trim().is_empty() {
+            self.display_name.trim()
+        } else {
+            self.name.trim()
+        }
+    }
+
+    pub fn monogram(&self) -> String {
+        let words: Vec<&str> = self.label().split_whitespace().collect();
+        if words.len() >= 2 {
+            let a = words[0].chars().next().unwrap_or('T');
+            let b = words[1].chars().next().unwrap_or(' ');
+            format!("{a}{b}").trim().to_uppercase()
+        } else {
+            self.label()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Channel {
+    pub id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(rename = "type", default)]
+    pub channel_type: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub last_post_at: i64,
+    #[serde(default)]
+    pub last_root_post_at: i64,
+    #[serde(default)]
+    pub total_msg_count: i64,
+    #[serde(default)]
+    pub total_msg_count_root: i64,
+    #[serde(default)]
+    pub delete_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ChannelNotifyProps {
+    #[serde(default)]
+    pub mark_unread: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ChannelMember {
+    pub channel_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub msg_count: i64,
+    #[serde(default)]
+    pub msg_count_root: i64,
+    #[serde(default)]
+    pub mention_count: i64,
+    #[serde(default)]
+    pub mention_count_root: i64,
+    #[serde(default)]
+    pub urgent_mention_count: i64,
+    #[serde(default)]
+    pub last_viewed_at: i64,
+    #[serde(default)]
+    pub notify_props: ChannelNotifyProps,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct SidebarCategory {
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub sorting: String,
+    #[serde(rename = "type", default)]
+    pub category_type: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct OrderedSidebarCategories {
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<SidebarCategory>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Preference {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct UserStatus {
+    pub user_id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TeamSidebarData {
+    pub team_id: String,
+    pub channels: Vec<Channel>,
+    pub members_by_channel: HashMap<String, ChannelMember>,
+    pub categories: OrderedSidebarCategories,
+    pub users_by_id: HashMap<String, MattermostUser>,
+    pub statuses_by_user_id: HashMap<String, String>,
+    pub preferences: Vec<Preference>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceLoadResult {
+    pub teams: Vec<Team>,
+    pub active_team_id: Option<String>,
+    pub preferences: Vec<Preference>,
+    pub sidebar: Option<TeamSidebarData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarChannelKind {
+    Public,
+    Private,
+    Direct {
+        teammate_id: String,
+        status: String,
+        is_self: bool,
+        initials: String,
+    },
+    Group {
+        member_count: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarChannelItem {
+    pub channel: Channel,
+    pub display_name: String,
+    pub kind: SidebarChannelKind,
+    pub is_unread: bool,
+    pub mentions: i64,
+    pub has_urgent: bool,
+    pub is_muted: bool,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SidebarSection {
+    pub category_id: String,
+    pub category_type: String,
+    pub title: String,
+    pub collapsed: bool,
+    pub muted: bool,
+    pub items: Vec<SidebarChannelItem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct FileInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Reaction {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub post_id: String,
+    #[serde(default)]
+    pub emoji_name: String,
+    #[serde(default)]
+    pub create_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PostEmbed {
+    #[serde(rename = "type", default)]
+    pub embed_type: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PostMetadata {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub files: Vec<FileInfo>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reactions: Vec<Reaction>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub embeds: Vec<PostEmbed>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct AttachmentField {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub value: serde_json::Value,
+    #[serde(default)]
+    pub short: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct MessageAttachment {
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub pretext: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_link: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub fallback: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub fields: Vec<AttachmentField>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Post {
+    pub id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub update_at: i64,
+    #[serde(default)]
+    pub edit_at: i64,
+    #[serde(default)]
+    pub delete_at: i64,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub root_id: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(rename = "type", default)]
+    pub post_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub props: serde_json::Value,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub reply_count: i64,
+    #[serde(default)]
+    pub last_reply_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub participants: Vec<MattermostUser>,
+    #[serde(default)]
+    pub metadata: Option<PostMetadata>,
+}
+
+impl Post {
+    pub fn is_system(&self) -> bool {
+        self.post_type.starts_with("system_")
+    }
+
+    pub fn is_from_webhook(&self) -> bool {
+        self.props.get("from_webhook").and_then(|v| v.as_str()) == Some("true")
+    }
+
+    pub fn is_from_bot(&self) -> bool {
+        self.props.get("from_bot").and_then(|v| v.as_str()) == Some("true")
+    }
+
+    pub fn override_username(&self) -> Option<&str> {
+        self.props
+            .get("override_username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn attachments(&self) -> Vec<MessageAttachment> {
+        self.props
+            .get("attachments")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<MessageAttachment>>(v).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PostList {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub order: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub posts: HashMap<String, Post>,
+    #[serde(default)]
+    pub next_post_id: String,
+    #[serde(default)]
+    pub prev_post_id: String,
+    #[serde(default)]
+    pub has_next: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ChannelStats {
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub pinnedpost_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelPostsPayload {
+    pub post_list: PostList,
+    pub users: HashMap<String, MattermostUser>,
+    pub stats: Option<ChannelStats>,
+}
+
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(Config::builder().http_status_as_error(false).build())
+}
+
+fn extract_auth_token_from_cookies(headers: &ureq::http::HeaderMap) -> Option<String> {
+    for value in headers.get_all("Set-Cookie") {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(token) = trimmed.strip_prefix("MMAUTHTOKEN=") {
+                let token = token.trim();
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSuccess, String> {
@@ -78,11 +554,7 @@ pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSu
     let body = serde_json::to_vec(&payload)
         .map_err(|err| format!("Failed to encode login payload: {err}"))?;
 
-    let agent = ureq::Agent::new_with_config(
-        Config::builder()
-            .http_status_as_error(false)
-            .build(),
-    );
+    let agent = build_agent();
 
     let mut response = agent
         .post(&url)
@@ -99,7 +571,8 @@ pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSu
         .headers()
         .get("Token")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| extract_auth_token_from_cookies(response.headers()));
 
     let response_text = response
         .body_mut()
@@ -124,9 +597,1107 @@ pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSu
     }
 }
 
+fn require_token(session: &LoginSuccess) -> Result<&str, String> {
+    session
+        .token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "Missing session token.".to_string())
+}
+
+fn parse_json_response<T: DeserializeOwned>(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<T, String> {
+    let status = response.status().as_u16();
+    let response_text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("Failed to read server response: {err}"))?;
+
+    if (200..300).contains(&status) {
+        serde_json::from_str::<T>(&response_text)
+            .map_err(|err| format!("Unexpected server response: {err}"))
+    } else {
+        let message = serde_json::from_str::<ApiErrorBody>(&response_text)
+            .ok()
+            .map(|e| e.message)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| format!("Request failed with HTTP {status}"));
+        Err(message)
+    }
+}
+
+fn auth_get_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> Result<T, String> {
+    let token = require_token(session)?;
+    let url = format!("{}{}", session.server_url, path);
+    let agent = build_agent();
+    let response = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .call()
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    parse_json_response(response)
+}
+
+fn auth_post_json<B: Serialize, T: DeserializeOwned>(
+    session: &LoginSuccess,
+    path: &str,
+    body: &B,
+) -> Result<T, String> {
+    let token = require_token(session)?;
+    let url = format!("{}{}", session.server_url, path);
+    let encoded =
+        serde_json::to_vec(body).map_err(|err| format!("Failed to encode request body: {err}"))?;
+    let agent = build_agent();
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send(&encoded[..])
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    parse_json_response(response)
+}
+
+fn auth_put_json<B: Serialize, T: DeserializeOwned>(
+    session: &LoginSuccess,
+    path: &str,
+    body: &B,
+) -> Result<T, String> {
+    let token = require_token(session)?;
+    let url = format!("{}{}", session.server_url, path);
+    let encoded =
+        serde_json::to_vec(body).map_err(|err| format!("Failed to encode request body: {err}"))?;
+    let agent = build_agent();
+    let response = agent
+        .put(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send(&encoded[..])
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    parse_json_response(response)
+}
+
+pub fn fetch_teams(session: &LoginSuccess) -> Result<Vec<Team>, String> {
+    let teams: Vec<Team> = auth_get_json(session, "/api/v4/users/me/teams")?;
+    Ok(teams.into_iter().filter(|t| t.delete_at == 0).collect())
+}
+
+pub fn fetch_preferences(session: &LoginSuccess) -> Result<Vec<Preference>, String> {
+    auth_get_json(session, "/api/v4/users/me/preferences")
+}
+
+fn synthesize_default_categories(
+    user_id: &str,
+    team_id: &str,
+    channels: &[Channel],
+    preferences: &[Preference],
+) -> OrderedSidebarCategories {
+    let favorite_ids: HashSet<&str> = preferences
+        .iter()
+        .filter(|p| p.category == "favorite_channel" && p.value == "true")
+        .map(|p| p.name.as_str())
+        .collect();
+
+    let mut fav_ids = Vec::new();
+    let mut ch_ids = Vec::new();
+    let mut dm_ids = Vec::new();
+
+    for ch in channels {
+        if ch.delete_at != 0 {
+            continue;
+        }
+        if favorite_ids.contains(ch.id.as_str()) {
+            fav_ids.push(ch.id.clone());
+        } else if ch.channel_type == "D" || ch.channel_type == "G" {
+            dm_ids.push(ch.id.clone());
+        } else {
+            ch_ids.push(ch.id.clone());
+        }
+    }
+
+    let fav_id = format!("local_favorites_{team_id}");
+    let ch_id = format!("local_channels_{team_id}");
+    let dm_id = format!("local_direct_messages_{team_id}");
+
+    OrderedSidebarCategories {
+        order: vec![fav_id.clone(), ch_id.clone(), dm_id.clone()],
+        categories: vec![
+            SidebarCategory {
+                id: fav_id,
+                user_id: user_id.to_string(),
+                team_id: team_id.to_string(),
+                sort_order: 0,
+                sorting: String::new(),
+                category_type: "favorites".to_string(),
+                display_name: "Favorites".to_string(),
+                muted: false,
+                collapsed: false,
+                channel_ids: fav_ids,
+            },
+            SidebarCategory {
+                id: ch_id,
+                user_id: user_id.to_string(),
+                team_id: team_id.to_string(),
+                sort_order: 10,
+                sorting: String::new(),
+                category_type: "channels".to_string(),
+                display_name: "Channels".to_string(),
+                muted: false,
+                collapsed: false,
+                channel_ids: ch_ids,
+            },
+            SidebarCategory {
+                id: dm_id,
+                user_id: user_id.to_string(),
+                team_id: team_id.to_string(),
+                sort_order: 20,
+                sorting: "recent".to_string(),
+                category_type: "direct_messages".to_string(),
+                display_name: "Direct Messages".to_string(),
+                muted: false,
+                collapsed: false,
+                channel_ids: dm_ids,
+            },
+        ],
+    }
+}
+
+pub fn fetch_team_sidebar(
+    session: &LoginSuccess,
+    team_id: &str,
+    preferences: &[Preference],
+) -> Result<TeamSidebarData, String> {
+    let channels_path = format!("/api/v4/users/me/teams/{team_id}/channels?include_deleted=false");
+    let channels: Vec<Channel> = auth_get_json(session, &channels_path)?;
+
+    let members_path = format!("/api/v4/users/me/teams/{team_id}/channels/members");
+    let members: Vec<ChannelMember> = auth_get_json(session, &members_path).unwrap_or_default();
+    let members_by_channel: HashMap<String, ChannelMember> = members
+        .into_iter()
+        .map(|m| (m.channel_id.clone(), m))
+        .collect();
+
+    let categories_path = format!("/api/v4/users/me/teams/{team_id}/channels/categories");
+    let categories: OrderedSidebarCategories = auth_get_json(session, &categories_path)
+        .unwrap_or_else(|_| {
+            synthesize_default_categories(&session.user.id, team_id, &channels, preferences)
+        });
+
+    let mut user_ids_set: HashSet<String> = HashSet::new();
+    for ch in &channels {
+        if ch.channel_type == "D"
+            && let Some(teammate_id) = get_user_id_from_channel_name(&session.user.id, &ch.name)
+        {
+            user_ids_set.insert(teammate_id);
+        }
+    }
+
+    let mut users_by_id: HashMap<String, MattermostUser> = HashMap::new();
+    users_by_id.insert(session.user.id.clone(), session.user.clone());
+
+    let fetch_ids: Vec<String> = user_ids_set
+        .iter()
+        .filter(|id| *id != &session.user.id)
+        .cloned()
+        .collect();
+
+    for (id, profile) in fetch_users_by_ids(session, &fetch_ids) {
+        users_by_id.insert(id, profile);
+    }
+
+    let mut status_ids: Vec<String> = user_ids_set.into_iter().collect();
+    if !status_ids.contains(&session.user.id) {
+        status_ids.push(session.user.id.clone());
+    }
+
+    let mut statuses_by_user_id: HashMap<String, String> = HashMap::new();
+    for chunk in status_ids.chunks(200) {
+        if let Ok(statuses) = auth_post_json::<Vec<String>, Vec<UserStatus>>(
+            session,
+            "/api/v4/users/status/ids",
+            &chunk.to_vec(),
+        ) {
+            for st in statuses {
+                statuses_by_user_id.insert(st.user_id, st.status);
+            }
+        }
+    }
+
+    Ok(TeamSidebarData {
+        team_id: team_id.to_string(),
+        channels,
+        members_by_channel,
+        categories,
+        users_by_id,
+        statuses_by_user_id,
+        preferences: preferences.to_vec(),
+    })
+}
+
+pub fn fetch_users_by_ids(
+    session: &LoginSuccess,
+    user_ids: &[String],
+) -> HashMap<String, MattermostUser> {
+    let mut users = HashMap::new();
+    for chunk in user_ids.chunks(200) {
+        if let Ok(profiles) = auth_post_json::<Vec<String>, Vec<MattermostUser>>(
+            session,
+            "/api/v4/users/ids",
+            &chunk.to_vec(),
+        ) {
+            for profile in profiles {
+                users.insert(profile.id.clone(), profile);
+            }
+        }
+    }
+    users
+}
+
+pub fn fetch_users_by_usernames(
+    session: &LoginSuccess,
+    usernames: &[String],
+) -> HashMap<String, MattermostUser> {
+    let mut users = HashMap::new();
+    for chunk in usernames.chunks(200) {
+        if let Ok(profiles) = auth_post_json::<Vec<String>, Vec<MattermostUser>>(
+            session,
+            "/api/v4/users/usernames",
+            &chunk.to_vec(),
+        ) {
+            for profile in profiles {
+                users.insert(profile.id.clone(), profile);
+            }
+        }
+    }
+    users
+}
+
+pub fn fetch_channel_stats(
+    session: &LoginSuccess,
+    channel_id: &str,
+) -> Result<ChannelStats, String> {
+    let path = format!("/api/v4/channels/{channel_id}/stats");
+    auth_get_json(session, &path)
+}
+
+pub fn fetch_channel_posts(
+    session: &LoginSuccess,
+    channel_id: &str,
+    before_post_id: Option<&str>,
+    per_page: usize,
+    known_user_ids: &HashSet<String>,
+    gm_usernames_to_resolve: &[String],
+    include_stats: bool,
+) -> Result<ChannelPostsPayload, String> {
+    let mut path = format!("/api/v4/channels/{channel_id}/posts?per_page={per_page}");
+    if let Some(before_id) = before_post_id.filter(|id| !id.is_empty()) {
+        path.push_str(&format!("&before={before_id}"));
+    }
+
+    let post_list: PostList = auth_get_json(session, &path)?;
+    let mut users = HashMap::new();
+
+    for post in post_list.posts.values() {
+        for participant in &post.participants {
+            if !participant.id.is_empty() {
+                users.insert(participant.id.clone(), participant.clone());
+            }
+        }
+    }
+
+    let missing_ids: Vec<String> = post_list
+        .posts
+        .values()
+        .map(|p| p.user_id.as_str())
+        .filter(|id| !id.is_empty() && !known_user_ids.contains(*id) && !users.contains_key(*id))
+        .map(str::to_string)
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
+
+    if !missing_ids.is_empty() {
+        users.extend(fetch_users_by_ids(session, &missing_ids));
+    }
+
+    if !gm_usernames_to_resolve.is_empty() {
+        users.extend(fetch_users_by_usernames(session, gm_usernames_to_resolve));
+    }
+
+    let stats = if include_stats {
+        fetch_channel_stats(session, channel_id).ok()
+    } else {
+        None
+    };
+
+    Ok(ChannelPostsPayload {
+        post_list,
+        users,
+        stats,
+    })
+}
+
+pub fn fetch_post_thread(
+    session: &LoginSuccess,
+    root_post_id: &str,
+    known_user_ids: &HashSet<String>,
+) -> Result<ChannelPostsPayload, String> {
+    let path = format!("/api/v4/posts/{root_post_id}/thread?perPage=100");
+    let post_list: PostList = auth_get_json(session, &path)?;
+    let mut users = HashMap::new();
+
+    for post in post_list.posts.values() {
+        for participant in &post.participants {
+            if !participant.id.is_empty() {
+                users.insert(participant.id.clone(), participant.clone());
+            }
+        }
+    }
+
+    let missing_ids: Vec<String> = post_list
+        .posts
+        .values()
+        .map(|p| p.user_id.as_str())
+        .filter(|id| !id.is_empty() && !known_user_ids.contains(*id) && !users.contains_key(*id))
+        .map(str::to_string)
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
+
+    if !missing_ids.is_empty() {
+        users.extend(fetch_users_by_ids(session, &missing_ids));
+    }
+
+    Ok(ChannelPostsPayload {
+        post_list,
+        users,
+        stats: None,
+    })
+}
+
+#[derive(Serialize)]
+struct ViewChannelRequest<'a> {
+    channel_id: &'a str,
+    prev_channel_id: &'a str,
+}
+
+pub fn mark_channel_viewed(
+    session: &LoginSuccess,
+    channel_id: &str,
+    prev_channel_id: Option<&str>,
+) -> Result<(), String> {
+    let body = ViewChannelRequest {
+        channel_id,
+        prev_channel_id: prev_channel_id.unwrap_or(""),
+    };
+    let _: serde_json::Value = auth_post_json(session, "/api/v4/channels/members/me/view", &body)?;
+    Ok(())
+}
+
+pub fn update_sidebar_category(
+    session: &LoginSuccess,
+    team_id: &str,
+    category: &SidebarCategory,
+) -> Result<SidebarCategory, String> {
+    let path = format!(
+        "/api/v4/users/me/teams/{team_id}/channels/categories/{}",
+        category.id
+    );
+    auth_put_json(session, &path, category)
+}
+
+pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadResult, String> {
+    let teams = fetch_teams(session)?;
+    let preferences = fetch_preferences(session).unwrap_or_default();
+    let active_team_id = teams.first().map(|t| t.id.clone());
+
+    let sidebar = match active_team_id.as_deref() {
+        Some(team_id) => Some(fetch_team_sidebar(session, team_id, &preferences)?),
+        None => None,
+    };
+
+    Ok(WorkspaceLoadResult {
+        teams,
+        active_team_id,
+        preferences,
+        sidebar,
+    })
+}
+
+pub fn get_user_id_from_channel_name(current_user_id: &str, channel_name: &str) -> Option<String> {
+    let mut parts = channel_name.split("__");
+    let first = parts.next()?.trim();
+    let second = parts.next()?.trim();
+    if first.is_empty() || second.is_empty() {
+        return None;
+    }
+    if first == current_user_id {
+        Some(second.to_string())
+    } else {
+        Some(first.to_string())
+    }
+}
+
+fn find_preference<'a>(
+    preferences: &'a [Preference],
+    category: &str,
+    name: &str,
+) -> Option<&'a str> {
+    preferences
+        .iter()
+        .find(|p| p.category == category && p.name == name)
+        .map(|p| p.value.as_str())
+}
+
+pub fn is_crt_enabled(preferences: &[Preference]) -> bool {
+    find_preference(preferences, "display_settings", "collapsed_reply_threads")
+        .map(|v| v == "on" || v == "true")
+        .unwrap_or(false)
+}
+
+pub fn teammate_name_display(preferences: &[Preference]) -> &str {
+    find_preference(preferences, "display_settings", "name_format").unwrap_or("nickname_full_name")
+}
+
+pub fn use_military_time(preferences: &[Preference]) -> bool {
+    find_preference(preferences, "display_settings", "use_military_time")
+        .map(|v| v == "true")
+        .unwrap_or(false)
+}
+
+fn visible_dm_limit(preferences: &[Preference]) -> usize {
+    find_preference(preferences, "sidebar_settings", "limit_visible_dms_gms")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(20)
+}
+
+fn calculate_unread(
+    channel: &Channel,
+    member: Option<&ChannelMember>,
+    crt_enabled: bool,
+    category_muted: bool,
+) -> (bool, i64, bool, bool) {
+    let Some(member) = member else {
+        return (false, 0, false, category_muted);
+    };
+
+    let is_muted = category_muted || member.notify_props.mark_unread == "mention";
+    let (messages, mentions) = if crt_enabled {
+        (
+            (channel.total_msg_count_root - member.msg_count_root).max(0),
+            member.mention_count_root.max(0),
+        )
+    } else {
+        (
+            (channel.total_msg_count - member.msg_count).max(0),
+            member.mention_count.max(0),
+        )
+    };
+    let has_urgent = member.urgent_mention_count > 0;
+    let is_unread = mentions > 0 || (!is_muted && messages > 0);
+
+    (is_unread, mentions, has_urgent, is_muted)
+}
+
+fn resolve_channel_display(
+    channel: &Channel,
+    current_user: &MattermostUser,
+    data: &TeamSidebarData,
+    name_format: &str,
+) -> (String, SidebarChannelKind) {
+    match channel.channel_type.as_str() {
+        "P" => {
+            let name = if !channel.display_name.trim().is_empty() {
+                channel.display_name.clone()
+            } else {
+                channel.name.clone()
+            };
+            (name, SidebarChannelKind::Private)
+        }
+        "D" => {
+            let teammate_id = get_user_id_from_channel_name(&current_user.id, &channel.name)
+                .unwrap_or_else(|| current_user.id.clone());
+            let is_self = teammate_id == current_user.id;
+            let teammate = data.users_by_id.get(&teammate_id);
+            let base_name = teammate
+                .map(|u| u.formatted_name(name_format))
+                .filter(|n| !n.is_empty())
+                .or_else(|| {
+                    if !channel.display_name.trim().is_empty() {
+                        Some(channel.display_name.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| teammate_id.clone());
+
+            let display_name = if is_self {
+                format!("{base_name} (you)")
+            } else {
+                base_name
+            };
+
+            let status = data
+                .statuses_by_user_id
+                .get(&teammate_id)
+                .cloned()
+                .unwrap_or_else(|| "offline".to_string());
+            let initials = teammate
+                .map(MattermostUser::initials)
+                .filter(|i| !i.is_empty())
+                .unwrap_or_else(|| "DM".to_string());
+
+            (
+                display_name,
+                SidebarChannelKind::Direct {
+                    teammate_id,
+                    status,
+                    is_self,
+                    initials,
+                },
+            )
+        }
+        "G" => {
+            let parts: Vec<&str> = channel
+                .display_name
+                .split(", ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let member_count = parts.len().max(2);
+            let mut names: Vec<String> = parts
+                .into_iter()
+                .filter(|username| *username != current_user.username)
+                .map(|username| {
+                    data.users_by_id
+                        .values()
+                        .find(|u| u.username == username)
+                        .map(|u| u.formatted_name(name_format))
+                        .unwrap_or_else(|| username.to_string())
+                })
+                .collect();
+            names.sort_by_key(|a| a.to_lowercase());
+            let display_name = if names.is_empty() {
+                if !channel.display_name.trim().is_empty() {
+                    channel.display_name.clone()
+                } else {
+                    "Group Message".to_string()
+                }
+            } else {
+                names.join(", ")
+            };
+            (display_name, SidebarChannelKind::Group { member_count })
+        }
+        _ => {
+            let name = if !channel.display_name.trim().is_empty() {
+                channel.display_name.clone()
+            } else {
+                channel.name.clone()
+            };
+            (name, SidebarChannelKind::Public)
+        }
+    }
+}
+
+fn default_section_title(category: &SidebarCategory) -> String {
+    if !category.display_name.trim().is_empty() {
+        return category.display_name.clone();
+    }
+    match category.category_type.as_str() {
+        "favorites" => "Favorites".to_string(),
+        "channels" => "Channels".to_string(),
+        "direct_messages" => "Direct Messages".to_string(),
+        _ => "Category".to_string(),
+    }
+}
+
+fn dm_last_viewed_at(
+    channel_id: &str,
+    member: Option<&ChannelMember>,
+    preferences: &[Preference],
+) -> i64 {
+    let member_ts = member.map(|m| m.last_viewed_at).unwrap_or(0);
+    let approx_ts = find_preference(preferences, "channel_approximate_view_time", channel_id)
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let open_ts = find_preference(preferences, "channel_open_time", channel_id)
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    member_ts.max(approx_ts).max(open_ts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_show_dm_or_gm(
+    channel: &Channel,
+    category_type: &str,
+    current_user: &MattermostUser,
+    data: &TeamSidebarData,
+    selected_channel_id: Option<&str>,
+    is_unread: bool,
+    has_dm_show_prefs: bool,
+    has_gm_show_prefs: bool,
+) -> bool {
+    if is_unread || selected_channel_id == Some(channel.id.as_str()) {
+        return true;
+    }
+
+    if channel.channel_type == "D" {
+        let teammate_id = get_user_id_from_channel_name(&current_user.id, &channel.name);
+        if category_type == "direct_messages"
+            && let Some(tid) = teammate_id.as_deref()
+            && let Some(teammate) = data.users_by_id.get(tid)
+        {
+            let last_viewed = dm_last_viewed_at(
+                &channel.id,
+                data.members_by_channel.get(&channel.id),
+                &data.preferences,
+            );
+            if teammate.delete_at > 0 && teammate.delete_at > last_viewed {
+                return false;
+            }
+        }
+
+        if has_dm_show_prefs && let Some(tid) = teammate_id.as_deref() {
+            return matches!(
+                find_preference(&data.preferences, "direct_channel_show", tid),
+                Some(val) if val != "false"
+            );
+        }
+    } else if channel.channel_type == "G" && has_gm_show_prefs {
+        return matches!(
+            find_preference(&data.preferences, "group_channel_show", &channel.id),
+            Some(val) if val != "false"
+        );
+    }
+
+    true
+}
+
+pub fn build_sidebar_sections(
+    data: &TeamSidebarData,
+    current_user: &MattermostUser,
+    selected_channel_id: Option<&str>,
+    filter_query: &str,
+    unread_only: bool,
+) -> Vec<SidebarSection> {
+    let crt_enabled = is_crt_enabled(&data.preferences);
+    let name_format = teammate_name_display(&data.preferences);
+    let dm_limit = visible_dm_limit(&data.preferences);
+    let query = filter_query.trim().to_lowercase();
+
+    let has_dm_show_prefs = data
+        .preferences
+        .iter()
+        .any(|p| p.category == "direct_channel_show");
+    let has_gm_show_prefs = data
+        .preferences
+        .iter()
+        .any(|p| p.category == "group_channel_show");
+
+    let channels_by_id: HashMap<&str, &Channel> =
+        data.channels.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    // Order categories using OrderedSidebarCategories.order, appending any remaining by sort_order.
+    let by_cat_id: HashMap<&str, &SidebarCategory> = data
+        .categories
+        .categories
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+
+    let mut ordered_categories: Vec<SidebarCategory> = Vec::new();
+    let mut seen_cat_ids: HashSet<String> = HashSet::new();
+
+    for cat_id in &data.categories.order {
+        if let Some(cat) = by_cat_id.get(cat_id.as_str())
+            && seen_cat_ids.insert(cat.id.clone())
+        {
+            ordered_categories.push((*cat).clone());
+        }
+    }
+
+    let mut remaining: Vec<&SidebarCategory> = data
+        .categories
+        .categories
+        .iter()
+        .filter(|c| !seen_cat_ids.contains(&c.id))
+        .collect();
+    remaining.sort_by_key(|c| c.sort_order);
+    for cat in remaining {
+        ordered_categories.push(cat.clone());
+    }
+
+    // Ensure Favorites, Channels, and Direct Messages sections always exist.
+    if !ordered_categories
+        .iter()
+        .any(|c| c.category_type == "favorites")
+    {
+        ordered_categories.insert(
+            0,
+            SidebarCategory {
+                id: format!("local_favorites_{}", data.team_id),
+                user_id: current_user.id.clone(),
+                team_id: data.team_id.clone(),
+                sort_order: 0,
+                sorting: String::new(),
+                category_type: "favorites".to_string(),
+                display_name: "Favorites".to_string(),
+                muted: false,
+                collapsed: false,
+                channel_ids: Vec::new(),
+            },
+        );
+    }
+    if !ordered_categories
+        .iter()
+        .any(|c| c.category_type == "channels")
+    {
+        ordered_categories.push(SidebarCategory {
+            id: format!("local_channels_{}", data.team_id),
+            user_id: current_user.id.clone(),
+            team_id: data.team_id.clone(),
+            sort_order: 10,
+            sorting: String::new(),
+            category_type: "channels".to_string(),
+            display_name: "Channels".to_string(),
+            muted: false,
+            collapsed: false,
+            channel_ids: Vec::new(),
+        });
+    }
+    if !ordered_categories
+        .iter()
+        .any(|c| c.category_type == "direct_messages")
+    {
+        ordered_categories.push(SidebarCategory {
+            id: format!("local_direct_messages_{}", data.team_id),
+            user_id: current_user.id.clone(),
+            team_id: data.team_id.clone(),
+            sort_order: 20,
+            sorting: "recent".to_string(),
+            category_type: "direct_messages".to_string(),
+            display_name: "Direct Messages".to_string(),
+            muted: false,
+            collapsed: false,
+            channel_ids: Vec::new(),
+        });
+    }
+
+    // Collect favorite channel IDs and track all categorized channel IDs for orphan fallback.
+    let favorite_ids: HashSet<String> = ordered_categories
+        .iter()
+        .filter(|c| c.category_type == "favorites")
+        .flat_map(|c| c.channel_ids.iter().cloned())
+        .collect();
+
+    let categorized_ids: HashSet<String> = ordered_categories
+        .iter()
+        .flat_map(|c| c.channel_ids.iter().cloned())
+        .collect();
+
+    let mut orphan_regular_ids: Vec<String> = Vec::new();
+    let mut orphan_dm_ids: Vec<String> = Vec::new();
+    for ch in &data.channels {
+        if !categorized_ids.contains(&ch.id) {
+            if ch.channel_type == "D" || ch.channel_type == "G" {
+                orphan_dm_ids.push(ch.id.clone());
+            } else {
+                orphan_regular_ids.push(ch.id.clone());
+            }
+        }
+    }
+
+    ordered_categories
+        .into_iter()
+        .map(|mut category| {
+            if category.category_type == "channels" && !orphan_regular_ids.is_empty() {
+                category.channel_ids.append(&mut orphan_regular_ids);
+            } else if category.category_type == "direct_messages" && !orphan_dm_ids.is_empty() {
+                category.channel_ids.append(&mut orphan_dm_ids);
+            }
+
+            let mut resolved_items: Vec<SidebarChannelItem> = Vec::new();
+            let mut dm_unread_count = 0usize;
+
+            for channel_id in &category.channel_ids {
+                let Some(&channel) = channels_by_id.get(channel_id.as_str()) else {
+                    continue;
+                };
+                if channel.delete_at != 0 && selected_channel_id != Some(channel.id.as_str()) {
+                    continue;
+                }
+
+                let member = data.members_by_channel.get(&channel.id);
+                let (is_unread, mentions, has_urgent, is_muted) =
+                    calculate_unread(channel, member, crt_enabled, category.muted);
+
+                if (channel.channel_type == "D" || channel.channel_type == "G")
+                    && !should_show_dm_or_gm(
+                        channel,
+                        &category.category_type,
+                        current_user,
+                        data,
+                        selected_channel_id,
+                        is_unread,
+                        has_dm_show_prefs,
+                        has_gm_show_prefs,
+                    )
+                {
+                    continue;
+                }
+
+                if is_unread {
+                    dm_unread_count += 1;
+                }
+
+                let (display_name, kind) =
+                    resolve_channel_display(channel, current_user, data, name_format);
+
+                resolved_items.push(SidebarChannelItem {
+                    channel: channel.clone(),
+                    display_name,
+                    kind,
+                    is_unread,
+                    mentions,
+                    has_urgent,
+                    is_muted,
+                    is_favorite: favorite_ids.contains(&channel.id),
+                });
+            }
+
+            // Apply Mattermost's autoclose DM limit in the Direct Messages category.
+            if category.category_type == "direct_messages" {
+                let max_visible = dm_limit.max(dm_unread_count);
+                if resolved_items.len() > max_visible {
+                    resolved_items.sort_by(|a, b| {
+                        let a_sel = selected_channel_id == Some(a.channel.id.as_str());
+                        let b_sel = selected_channel_id == Some(b.channel.id.as_str());
+                        b_sel
+                            .cmp(&a_sel)
+                            .then_with(|| b.is_unread.cmp(&a.is_unread))
+                            .then_with(|| {
+                                let a_lv = dm_last_viewed_at(
+                                    &a.channel.id,
+                                    data.members_by_channel.get(&a.channel.id),
+                                    &data.preferences,
+                                );
+                                let b_lv = dm_last_viewed_at(
+                                    &b.channel.id,
+                                    data.members_by_channel.get(&b.channel.id),
+                                    &data.preferences,
+                                );
+                                b_lv.cmp(&a_lv)
+                            })
+                    });
+                    resolved_items.truncate(max_visible);
+                }
+            }
+
+            // Sort items according to category.sorting.
+            match category.sorting.as_str() {
+                "recent" => {
+                    resolved_items.sort_by(|a, b| {
+                        let a_ts = if crt_enabled && a.channel.last_root_post_at > 0 {
+                            a.channel.last_root_post_at
+                        } else {
+                            a.channel.last_post_at
+                        }
+                        .max(a.channel.create_at);
+                        let b_ts = if crt_enabled && b.channel.last_root_post_at > 0 {
+                            b.channel.last_root_post_at
+                        } else {
+                            b.channel.last_post_at
+                        }
+                        .max(b.channel.create_at);
+                        b_ts.cmp(&a_ts)
+                    });
+                }
+                "manual" => {
+                    // Keep category.channel_ids order.
+                }
+                _ => {
+                    // "alpha" or default: muted channels last, then alphabetical.
+                    resolved_items.sort_by(|a, b| {
+                        a.is_muted
+                            .cmp(&b.is_muted)
+                            .then_with(|| {
+                                a.display_name
+                                    .to_lowercase()
+                                    .cmp(&b.display_name.to_lowercase())
+                            })
+                            .then_with(|| a.display_name.cmp(&b.display_name))
+                    });
+                }
+            }
+
+            // Apply search query and unread-only filter.
+            if !query.is_empty() || unread_only {
+                resolved_items.retain(|item| {
+                    if unread_only && !item.is_unread {
+                        return false;
+                    }
+                    if !query.is_empty() {
+                        let matches_display = item.display_name.to_lowercase().contains(&query);
+                        let matches_name = item.channel.name.to_lowercase().contains(&query);
+                        if !matches_display && !matches_name {
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+
+            SidebarSection {
+                category_id: category.id.clone(),
+                category_type: category.category_type.clone(),
+                title: default_section_title(&category),
+                collapsed: category.collapsed,
+                muted: category.muted,
+                items: resolved_items,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_user(id: &str, username: &str, first: &str, last: &str) -> MattermostUser {
+        MattermostUser {
+            id: id.into(),
+            username: username.into(),
+            email: format!("{username}@example.com"),
+            first_name: first.into(),
+            last_name: last.into(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_channel(id: &str, ch_type: &str, name: &str, display_name: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            team_id: if ch_type == "D" || ch_type == "G" {
+                String::new()
+            } else {
+                "team1".into()
+            },
+            channel_type: ch_type.into(),
+            display_name: display_name.into(),
+            name: name.into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        }
+    }
+
+    fn base_sidebar_data(current_user: &MattermostUser) -> TeamSidebarData {
+        let alice = sample_user("u_alice", "alice", "Alice", "Smith");
+        let bob = sample_user("u_bob", "bob", "Bob", "Jones");
+
+        let ch_town = sample_channel("c_town", "O", "town-square", "Town Square");
+        let ch_priv = sample_channel("c_priv", "P", "secret-ops", "Secret Ops");
+        let ch_fav = sample_channel("c_fav", "O", "announcements", "Announcements");
+        let mut ch_dm_alice = sample_channel("c_dm_alice", "D", "u_alice__u_me", "");
+        ch_dm_alice.last_post_at = 2000;
+        let mut ch_dm_self = sample_channel("c_dm_self", "D", "u_me__u_me", "");
+        ch_dm_self.last_post_at = 1000;
+        let mut ch_gm = sample_channel("c_gm", "G", "gm_hash", "alice, bob, me");
+        ch_gm.last_post_at = 3000;
+
+        let mut members_by_channel = HashMap::new();
+        members_by_channel.insert(
+            "c_town".to_string(),
+            ChannelMember {
+                channel_id: "c_town".into(),
+                msg_count: 8,
+                mention_count: 2,
+                ..Default::default()
+            },
+        );
+        members_by_channel.insert(
+            "c_priv".to_string(),
+            ChannelMember {
+                channel_id: "c_priv".into(),
+                msg_count: 10,
+                mention_count: 0,
+                ..Default::default()
+            },
+        );
+        members_by_channel.insert(
+            "c_fav".to_string(),
+            ChannelMember {
+                channel_id: "c_fav".into(),
+                msg_count: 10,
+                mention_count: 0,
+                ..Default::default()
+            },
+        );
+
+        let mut users_by_id = HashMap::new();
+        users_by_id.insert(current_user.id.clone(), current_user.clone());
+        users_by_id.insert(alice.id.clone(), alice);
+        users_by_id.insert(bob.id.clone(), bob);
+
+        let mut statuses_by_user_id = HashMap::new();
+        statuses_by_user_id.insert("u_alice".to_string(), "online".to_string());
+        statuses_by_user_id.insert("u_me".to_string(), "away".to_string());
+
+        let categories = OrderedSidebarCategories {
+            order: vec!["cat_fav".into(), "cat_chan".into(), "cat_dm".into()],
+            categories: vec![
+                SidebarCategory {
+                    id: "cat_dm".into(),
+                    team_id: "team1".into(),
+                    sorting: "recent".into(),
+                    category_type: "direct_messages".into(),
+                    display_name: "Direct Messages".into(),
+                    channel_ids: vec!["c_dm_alice".into(), "c_dm_self".into(), "c_gm".into()],
+                    ..Default::default()
+                },
+                SidebarCategory {
+                    id: "cat_fav".into(),
+                    team_id: "team1".into(),
+                    sorting: "alpha".into(),
+                    category_type: "favorites".into(),
+                    display_name: "Favorites".into(),
+                    channel_ids: vec!["c_fav".into()],
+                    ..Default::default()
+                },
+                SidebarCategory {
+                    id: "cat_chan".into(),
+                    team_id: "team1".into(),
+                    sorting: "alpha".into(),
+                    category_type: "channels".into(),
+                    display_name: "Channels".into(),
+                    channel_ids: vec!["c_town".into(), "c_priv".into()],
+                    ..Default::default()
+                },
+            ],
+        };
+
+        TeamSidebarData {
+            team_id: "team1".into(),
+            channels: vec![ch_town, ch_priv, ch_fav, ch_dm_alice, ch_dm_self, ch_gm],
+            members_by_channel,
+            categories,
+            users_by_id,
+            statuses_by_user_id,
+            preferences: Vec::new(),
+        }
+    }
 
     #[test]
     fn display_name_prefers_full_name_then_nickname_then_username() {
@@ -137,6 +1708,7 @@ mod tests {
             first_name: "John".into(),
             last_name: "Doe".into(),
             nickname: "Johnny".into(),
+            ..Default::default()
         };
         assert_eq!(user.display_name(), "John Doe");
 
@@ -162,5 +1734,252 @@ mod tests {
             login("https://mm.indianic.com", "user", "").unwrap_err(),
             "Password is required."
         );
+    }
+
+    #[test]
+    fn get_user_id_from_channel_name_handles_both_orders_and_self_dm() {
+        assert_eq!(
+            get_user_id_from_channel_name("u_me", "u_me__u_other").as_deref(),
+            Some("u_other")
+        );
+        assert_eq!(
+            get_user_id_from_channel_name("u_me", "u_other__u_me").as_deref(),
+            Some("u_other")
+        );
+        assert_eq!(
+            get_user_id_from_channel_name("u_me", "u_me__u_me").as_deref(),
+            Some("u_me")
+        );
+        assert_eq!(get_user_id_from_channel_name("u_me", "town-square"), None);
+    }
+
+    #[test]
+    fn build_sidebar_sections_orders_categories_and_resolves_channel_kinds() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let data = base_sidebar_data(&me);
+
+        let sections = build_sidebar_sections(&data, &me, None, "", false);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].category_type, "favorites");
+        assert_eq!(sections[1].category_type, "channels");
+        assert_eq!(sections[2].category_type, "direct_messages");
+
+        // Favorites
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].display_name, "Announcements");
+        assert!(sections[0].items[0].is_favorite);
+
+        // Channels (sorted alphabetically: Secret Ops, Town Square)
+        assert_eq!(sections[1].items.len(), 2);
+        assert_eq!(sections[1].items[0].display_name, "Secret Ops");
+        assert_eq!(sections[1].items[0].kind, SidebarChannelKind::Private);
+        assert_eq!(sections[1].items[1].display_name, "Town Square");
+        assert_eq!(sections[1].items[1].kind, SidebarChannelKind::Public);
+        assert!(sections[1].items[1].is_unread);
+        assert_eq!(sections[1].items[1].mentions, 2);
+
+        // Direct Messages (sorted by recency: GM 3000, Alice 2000, Self 1000)
+        assert_eq!(sections[2].items.len(), 3);
+        assert_eq!(sections[2].items[0].display_name, "Alice Smith, Bob Jones");
+        assert_eq!(
+            sections[2].items[0].kind,
+            SidebarChannelKind::Group { member_count: 3 }
+        );
+        assert_eq!(sections[2].items[1].display_name, "Alice Smith");
+        assert!(matches!(
+            sections[2].items[1].kind,
+            SidebarChannelKind::Direct {
+                ref status,
+                is_self: false,
+                ..
+            } if status == "online"
+        ));
+        assert_eq!(sections[2].items[2].display_name, "Me User (you)");
+        assert!(matches!(
+            sections[2].items[2].kind,
+            SidebarChannelKind::Direct { is_self: true, .. }
+        ));
+    }
+
+    #[test]
+    fn build_sidebar_sections_always_includes_favorites_even_when_omitted_by_server() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+        data.categories.order = vec!["cat_chan".into(), "cat_dm".into()];
+        data.categories
+            .categories
+            .retain(|c| c.category_type != "favorites");
+
+        let sections = build_sidebar_sections(&data, &me, None, "", false);
+        assert_eq!(sections[0].category_type, "favorites");
+        assert!(sections[0].items.is_empty());
+        assert_eq!(sections[1].category_type, "channels");
+        assert_eq!(sections[2].category_type, "direct_messages");
+    }
+
+    #[test]
+    fn build_sidebar_sections_filters_closed_dms_unless_unread_or_selected() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+        data.preferences.push(Preference {
+            user_id: "u_me".into(),
+            category: "direct_channel_show".into(),
+            name: "u_alice".into(),
+            value: "false".into(),
+        });
+        data.preferences.push(Preference {
+            user_id: "u_me".into(),
+            category: "direct_channel_show".into(),
+            name: "u_me".into(),
+            value: "true".into(),
+        });
+
+        // Closed DM (u_alice) is hidden when neither selected nor unread
+        let sections = build_sidebar_sections(&data, &me, None, "", false);
+        let dm_names: Vec<&str> = sections[2]
+            .items
+            .iter()
+            .map(|i| i.display_name.as_str())
+            .collect();
+        assert!(!dm_names.contains(&"Alice Smith"));
+        assert!(dm_names.contains(&"Me User (you)"));
+
+        // Closed DM reappears when selected
+        let sections_selected = build_sidebar_sections(&data, &me, Some("c_dm_alice"), "", false);
+        let dm_names_sel: Vec<&str> = sections_selected[2]
+            .items
+            .iter()
+            .map(|i| i.display_name.as_str())
+            .collect();
+        assert!(dm_names_sel.contains(&"Alice Smith"));
+    }
+
+    #[test]
+    fn build_sidebar_sections_applies_search_and_unread_filters_and_muted_sorting() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+        // Mute c_priv ("Secret Ops"): in alpha sort, muted channels sort after non-muted
+        data.members_by_channel.insert(
+            "c_priv".to_string(),
+            ChannelMember {
+                channel_id: "c_priv".into(),
+                msg_count: 5, // would be unread if not muted
+                mention_count: 0,
+                notify_props: ChannelNotifyProps {
+                    mark_unread: "mention".into(),
+                },
+                ..Default::default()
+            },
+        );
+
+        let sections = build_sidebar_sections(&data, &me, None, "", false);
+        assert_eq!(sections[1].items[0].display_name, "Town Square");
+        assert_eq!(sections[1].items[1].display_name, "Secret Ops");
+        assert!(sections[1].items[1].is_muted);
+        assert!(!sections[1].items[1].is_unread);
+
+        let unread_sections = build_sidebar_sections(&data, &me, None, "", true);
+        assert_eq!(unread_sections[1].items.len(), 1);
+        assert_eq!(unread_sections[1].items[0].display_name, "Town Square");
+
+        let searched_sections = build_sidebar_sections(&data, &me, None, "alice", false);
+        assert!(searched_sections[0].items.is_empty());
+        assert!(searched_sections[1].items.is_empty());
+        assert_eq!(searched_sections[2].items.len(), 2); // GM + Alice DM
+    }
+
+    #[test]
+    fn build_sidebar_sections_places_orphan_channels_into_default_sections() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+        data.channels
+            .push(sample_channel("c_orphan", "O", "off-topic", "Off-Topic"));
+
+        let sections = build_sidebar_sections(&data, &me, None, "", false);
+        assert!(
+            sections[1]
+                .items
+                .iter()
+                .any(|item| item.channel.id == "c_orphan" && item.display_name == "Off-Topic")
+        );
+    }
+
+    #[test]
+    fn post_list_deserializes_go_null_fields_safely() {
+        let raw = r#"{
+            "order": ["p1"],
+            "posts": {
+                "p1": {
+                    "id": "p1",
+                    "create_at": 1700000000000,
+                    "user_id": "u1",
+                    "channel_id": "c1",
+                    "message": "Hello world",
+                    "type": "",
+                    "props": null,
+                    "file_ids": null,
+                    "participants": null,
+                    "metadata": {
+                        "files": null,
+                        "reactions": null,
+                        "embeds": null
+                    }
+                }
+            },
+            "next_post_id": "",
+            "prev_post_id": "p0",
+            "has_next": false
+        }"#;
+
+        let list: PostList = serde_json::from_str(raw).expect("PostList should deserialize");
+        assert_eq!(list.order, vec!["p1"]);
+        assert_eq!(list.prev_post_id, "p0");
+        let post = &list.posts["p1"];
+        assert!(post.file_ids.is_empty());
+        assert!(post.participants.is_empty());
+        assert!(post.metadata.as_ref().unwrap().files.is_empty());
+        assert!(post.metadata.as_ref().unwrap().reactions.is_empty());
+    }
+
+    #[test]
+    fn post_helpers_detect_system_webhook_override_and_attachments() {
+        let mut sys = Post::default();
+        sys.post_type = "system_join_channel".into();
+        assert!(sys.is_system());
+
+        let mut hook = Post::default();
+        hook.props = serde_json::json!({
+            "from_webhook": "true",
+            "override_username": "GitHub Bot",
+            "attachments": [
+                {
+                    "color": "#36a64f",
+                    "title": "PR #42 merged",
+                    "text": "Fix chat timeline",
+                    "fields": [
+                        { "title": "Repo", "value": "matter_most", "short": true }
+                    ]
+                }
+            ]
+        });
+        assert!(!hook.is_system());
+        assert!(hook.is_from_webhook());
+        assert_eq!(hook.override_username(), Some("GitHub Bot"));
+        let atts = hook.attachments();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].title, "PR #42 merged");
+        assert_eq!(atts[0].fields.len(), 1);
+    }
+
+    #[test]
+    fn use_military_time_parses_display_preference() {
+        let prefs = vec![Preference {
+            user_id: "u1".into(),
+            category: "display_settings".into(),
+            name: "use_military_time".into(),
+            value: "true".into(),
+        }];
+        assert!(use_military_time(&prefs));
+        assert!(!use_military_time(&[]));
     }
 }
