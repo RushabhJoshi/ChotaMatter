@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
@@ -17,7 +18,7 @@ use crate::LoginApp;
 use crate::composer::{
     ComposerTarget, EmojiCategory, filter_emojis, render_composer, render_post_priority_badge,
 };
-use crate::icons::{icon, icon_filled};
+use crate::icons::{icon, icon_filled, render_avatar_image};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
     Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind,
@@ -121,6 +122,7 @@ pub enum TimelineRow {
     Post {
         post_id: String,
         root_id: String,
+        author_user_id: String,
         author_name: String,
         author_initials: String,
         author_is_bot: bool,
@@ -737,6 +739,7 @@ pub fn build_timeline_rows_with_tz(
         rows.push(TimelineRow::Post {
             post_id: post.id.clone(),
             root_id: post.root_id.clone(),
+            author_user_id: post.user_id.clone(),
             author_name,
             author_initials,
             author_is_bot,
@@ -762,7 +765,11 @@ pub fn build_timeline_rows_with_tz(
     rows
 }
 
-fn render_header_channel_icon(kind: &SidebarChannelKind, cx: &App) -> AnyElement {
+fn render_header_channel_icon(
+    kind: &SidebarChannelKind,
+    avatar: Option<Arc<gpui_kit::Image>>,
+    cx: &App,
+) -> AnyElement {
     match kind {
         SidebarChannelKind::Public => icon(AssetIconName::Globe, 17., cx.theme().foreground, cx),
         SidebarChannelKind::Private => icon(AssetIconName::Lock, 17., cx.theme().foreground, cx),
@@ -781,12 +788,14 @@ fn render_header_channel_icon(kind: &SidebarChannelKind, cx: &App) -> AnyElement
                 .border_1()
                 .border_color(cx.theme().border)
                 .flex_shrink_0()
-                .child(
-                    Label::new(initials.clone())
+                .child(match avatar {
+                    Some(image) => render_avatar_image(image),
+                    None => Label::new(initials.clone())
                         .text_xs()
                         .font_semibold()
-                        .text_color(cx.theme().foreground),
-                )
+                        .text_color(cx.theme().foreground)
+                        .into_any_element(),
+                })
                 .child(
                     div()
                         .absolute()
@@ -925,7 +934,16 @@ fn render_channel_header(
                             this.toggle_favorite_channel(channel_id.clone(), cx);
                         })),
                 )
-                .child(render_header_channel_icon(&item.kind, cx))
+                .child(render_header_channel_icon(
+                    &item.kind,
+                    match &item.kind {
+                        SidebarChannelKind::Direct { teammate_id, .. } => {
+                            app.avatar_image(teammate_id)
+                        }
+                        _ => None,
+                    },
+                    cx,
+                ))
                 .child(
                     div().flex_shrink_0().child(
                         Label::new(item.display_name.clone())
@@ -1727,6 +1745,7 @@ fn render_post_row_element(
     root_id: &str,
     author_name: &str,
     author_initials: &str,
+    author_avatar: Option<Arc<gpui_kit::Image>>,
     author_is_bot: bool,
     timestamp: &str,
     short_timestamp: &str,
@@ -1848,7 +1867,9 @@ fn render_post_row_element(
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)
-                            .child(if author_is_bot {
+                            .child(if let Some(image) = author_avatar {
+                                render_avatar_image(image)
+                            } else if author_is_bot {
                                 icon(AssetIconName::Bot, 16., cx.theme().primary, cx)
                             } else {
                                 Label::new(author_initials.to_string())
@@ -2216,7 +2237,16 @@ fn render_timeline_row(
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)
-                            .child(render_header_channel_icon(kind, cx)),
+                            .child(render_header_channel_icon(
+                                kind,
+                                match kind {
+                                    SidebarChannelKind::Direct { teammate_id, .. } => app_weak
+                                        .upgrade()
+                                        .and_then(|e| e.read(cx).avatar_image(teammate_id)),
+                                    _ => None,
+                                },
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -2334,6 +2364,7 @@ fn render_timeline_row(
         TimelineRow::Post {
             post_id,
             root_id,
+            author_user_id,
             author_name,
             author_initials,
             author_is_bot,
@@ -2351,36 +2382,42 @@ fn render_timeline_row(
             reactions,
             priority,
             ..
-        } => render_post_row_element(
-            post_id,
-            &format!("chat:{post_id}"),
-            post_id,
-            channel_id,
-            root_id,
-            author_name,
-            author_initials,
-            *author_is_bot,
-            timestamp,
-            short_timestamp,
-            *consecutive,
-            *is_pinned,
-            *is_edited,
-            *is_deleted,
-            expanded_post_ids.contains(post_id),
-            message,
-            reply_context.as_ref(),
-            *reply_count,
-            files,
-            attachments,
-            reactions,
-            priority.as_ref(),
-            true,
-            crt_enabled,
-            None,
-            Some(app_weak.clone()),
-            is_last,
-            cx,
-        ),
+        } => {
+            let author_avatar = app_weak
+                .upgrade()
+                .and_then(|e| e.read(cx).avatar_image(author_user_id));
+            render_post_row_element(
+                post_id,
+                &format!("chat:{post_id}"),
+                post_id,
+                channel_id,
+                root_id,
+                author_name,
+                author_initials,
+                author_avatar,
+                *author_is_bot,
+                timestamp,
+                short_timestamp,
+                *consecutive,
+                *is_pinned,
+                *is_edited,
+                *is_deleted,
+                expanded_post_ids.contains(post_id),
+                message,
+                reply_context.as_ref(),
+                *reply_count,
+                files,
+                attachments,
+                reactions,
+                priority.as_ref(),
+                true,
+                crt_enabled,
+                None,
+                Some(app_weak.clone()),
+                is_last,
+                cx,
+            )
+        }
     }
 }
 
@@ -2426,6 +2463,7 @@ fn render_thread_panel(
 
         let thread_post_id = format!("thread-{}", post.id);
         let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
+        let author_avatar = app.avatar_image(&post.user_id);
         post_elements.push(render_post_row_element(
             &post.id,
             &format!("thread:{}", post.id),
@@ -2434,6 +2472,7 @@ fn render_thread_panel(
             "",
             &author_name,
             &author_initials,
+            author_avatar,
             author_is_bot,
             &timestamp,
             &short_timestamp,

@@ -22,24 +22,37 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+fn deserialize_vec_skip_nulls<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt: Option<Vec<Option<T>>> = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default().into_iter().flatten().collect())
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct MattermostUser {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub email: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub first_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub last_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub nickname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub position: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_bot: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub delete_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_picture_update: i64,
 }
 
 impl MattermostUser {
@@ -334,58 +347,63 @@ pub struct SidebarSection {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct FileInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub extension: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mime_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub width: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub height: i32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Reaction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub post_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub emoji_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub create_at: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PostEmbed {
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub embed_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct PostPriorityMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub priority: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub requested_ack: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub persistent_notifications: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PostMetadata {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub files: Vec<FileInfo>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub reactions: Vec<Reaction>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub embeds: Vec<PostEmbed>,
     #[serde(default)]
     pub priority: Option<PostPriorityMetadata>,
@@ -456,36 +474,41 @@ pub struct MessageAttachment {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Post {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub create_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub update_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub edit_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub delete_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_pinned: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub channel_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub root_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub post_type: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub props: serde_json::Value,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub file_ids: Vec<String>,
-    #[serde(default)]
-    pub reply_count: i64,
-    #[serde(default)]
-    pub last_reply_at: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub reply_count: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub last_reply_at: i64,
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub participants: Vec<MattermostUser>,
     #[serde(default)]
     pub metadata: Option<PostMetadata>,
@@ -523,17 +546,17 @@ impl Post {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PostList {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
     pub order: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub posts: HashMap<String, Post>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub matches: HashMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub next_post_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub prev_post_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub has_next: bool,
 }
 
@@ -637,6 +660,8 @@ pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSu
 
     let response_text = response
         .body_mut()
+        .with_config()
+        .limit(50 * 1024 * 1024)
         .read_to_string()
         .map_err(|err| format!("Failed to read server response: {err}"))?;
 
@@ -731,6 +756,8 @@ fn parse_json_response<T: DeserializeOwned>(
     let status = response.status().as_u16();
     let response_text = response
         .body_mut()
+        .with_config()
+        .limit(50 * 1024 * 1024)
         .read_to_string()
         .map_err(|err| format!("Failed to read server response: {err}"))?;
 
@@ -1953,6 +1980,55 @@ pub fn build_sidebar_sections(
         .collect()
 }
 
+#[derive(Debug, Clone)]
+pub struct FetchedImage {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<FetchedImage, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required".to_string());
+    }
+    let token = require_token(session)?;
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+    let agent = build_agent();
+    let response = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .call()
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("Failed to load avatar (HTTP {status})"));
+    }
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
+
+    let bytes = response
+        .into_body()
+        .read_to_vec()
+        .map_err(|err| format!("Failed to read avatar bytes: {err}"))?;
+
+    if bytes.is_empty() {
+        return Err("Empty avatar response".to_string());
+    }
+
+    Ok(FetchedImage {
+        bytes,
+        content_type,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2501,5 +2577,96 @@ mod tests {
         let null_matches = r#"{"order": [], "posts": {}, "matches": null}"#;
         let parsed_null: PostList = serde_json::from_str(null_matches).unwrap();
         assert!(parsed_null.matches.is_empty());
+    }
+
+    #[test]
+    fn post_list_deserializes_null_priority_embed_user_and_list_fields() {
+        let raw = r#"{
+            "order": ["p1", null],
+            "posts": {
+                "p1": {
+                    "id": "p1",
+                    "create_at": null,
+                    "user_id": null,
+                    "channel_id": "c1",
+                    "root_id": null,
+                    "message": null,
+                    "type": null,
+                    "participants": [
+                        null,
+                        {
+                            "id": "u1",
+                            "username": null,
+                            "email": null,
+                            "first_name": null,
+                            "last_name": null
+                        }
+                    ],
+                    "metadata": {
+                        "files": [
+                            {
+                                "id": "f1",
+                                "name": null,
+                                "extension": null,
+                                "size": null,
+                                "mime_type": null,
+                                "width": null,
+                                "height": null
+                            }
+                        ],
+                        "reactions": [
+                            {
+                                "user_id": "u1",
+                                "post_id": "p1",
+                                "emoji_name": "+1",
+                                "create_at": null
+                            }
+                        ],
+                        "embeds": [
+                            {
+                                "type": "message_attachment",
+                                "url": null
+                            }
+                        ],
+                        "priority": {
+                            "priority": null,
+                            "requested_ack": null,
+                            "persistent_notifications": true
+                        }
+                    }
+                }
+            },
+            "next_post_id": null,
+            "prev_post_id": null,
+            "has_next": null
+        }"#;
+
+        let list: PostList = serde_json::from_str(raw).expect("PostList with nulls should parse");
+        assert_eq!(list.order, vec!["p1"]);
+        assert_eq!(list.next_post_id, "");
+        assert_eq!(list.prev_post_id, "");
+        assert!(!list.has_next);
+
+        let post = &list.posts["p1"];
+        assert_eq!(post.participants.len(), 1);
+        assert_eq!(post.participants[0].id, "u1");
+        let meta = post.metadata.as_ref().unwrap();
+        assert_eq!(meta.files.len(), 1);
+        assert_eq!(meta.embeds.len(), 1);
+        let priority = meta.priority.as_ref().unwrap();
+        assert_eq!(priority.priority, "");
+        assert!(!priority.requested_ack);
+        assert!(priority.persistent_notifications);
+    }
+
+    #[test]
+    fn fetch_user_avatar_rejects_empty_user_id() {
+        let session = LoginSuccess {
+            user: sample_user("u1", "alice", "Alice", "Smith"),
+            token: Some("tok".to_string()),
+            server_url: "https://mm.example.com".to_string(),
+        };
+        let err = fetch_user_avatar(&session, "   ").unwrap_err();
+        assert_eq!(err, "User ID is required");
     }
 }

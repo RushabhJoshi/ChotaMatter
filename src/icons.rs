@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use gpui_kit::assets::{AllAssets, IconName as AssetIconName};
 use gpui_kit::{
-    AnyElement, App, AssetSource as _, Hsla, IntoElement as _, ObjectFit, RenderImage, Rgba,
-    Styled as _, StyledImage as _, SvgRenderer, div, img, px,
+    AnyElement, App, AssetSource as _, Hsla, Image, IntoElement as _, ObjectFit,
+    ParentElement as _, RenderImage, Rgba, Styled as _, StyledImage as _, SvgRenderer, div, img,
+    px,
 };
 
 thread_local! {
@@ -88,6 +89,20 @@ pub fn icon_filled(
             .into_any_element(),
         None => div().size(px(size_px)).flex_shrink_0().into_any_element(),
     }
+}
+
+pub(crate) fn render_avatar_image(image: Arc<Image>) -> AnyElement {
+    div()
+        .size_full()
+        .rounded_full()
+        .overflow_hidden()
+        .child(
+            img(image)
+                .size_full()
+                .rounded_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

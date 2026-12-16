@@ -23,6 +23,34 @@ use mattermost::{
     build_sidebar_sections,
 };
 
+#[derive(Clone)]
+pub(crate) enum AvatarState {
+    Loading,
+    Ready(Arc<gpui_kit::Image>),
+    Failed,
+}
+
+fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
+    if let Some(mime) = content_type
+        && let Some(fmt) = gpui_kit::ImageFormat::from_mime_type(mime)
+    {
+        return Some(fmt);
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(gpui_kit::ImageFormat::Png)
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(gpui_kit::ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(gpui_kit::ImageFormat::Gif)
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(gpui_kit::ImageFormat::Webp)
+    } else if bytes.starts_with(b"BM") {
+        Some(gpui_kit::ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct LoginApp {
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
@@ -44,6 +72,7 @@ pub(crate) struct LoginApp {
     pub(crate) unread_only: bool,
     pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
+    pub(crate) avatars: HashMap<String, AvatarState>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
@@ -169,6 +198,7 @@ impl LoginApp {
             unread_only: false,
             chat_caches: HashMap::new(),
             users_by_id: HashMap::new(),
+            avatars: HashMap::new(),
             active_timeline: Arc::new(Vec::new()),
             message_scroller,
             thread_scroller: ScrollHandle::new(),
@@ -209,10 +239,12 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let user_id = session.user.id.clone();
         self.error_message = None;
         self.session = Some(session);
         self.sidebar_loading = true;
         self.sidebar_error = None;
+        self.ensure_avatar_loaded(&user_id, cx);
         window.resize(size(px(1200.0), px(780.0)));
         self.load_initial_workspace(cx);
     }
@@ -512,7 +544,7 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users);
+                        this.merge_users(users, cx);
                         let post_list = payload.post_list;
                         let returned_count = post_list.order.len();
                         let mut new_items = Vec::with_capacity(returned_count);
@@ -661,6 +693,7 @@ impl LoginApp {
                                     .users_by_id
                                     .iter()
                                     .map(|(k, v)| (k.clone(), v.clone())),
+                                cx,
                             );
                         }
                         let initial_channel = match (&workspace.sidebar, &this.session) {
@@ -732,6 +765,7 @@ impl LoginApp {
                                 .users_by_id
                                 .iter()
                                 .map(|(k, v)| (k.clone(), v.clone())),
+                            cx,
                         );
                         let keep_selected = this
                             .selected_channel_id
@@ -892,13 +926,81 @@ impl LoginApp {
         cx.notify();
     }
 
-    fn merge_users(&mut self, users: impl IntoIterator<Item = (String, MattermostUser)>) {
+    pub(crate) fn avatar_image(&self, user_id: &str) -> Option<Arc<gpui_kit::Image>> {
+        match self.avatars.get(user_id) {
+            Some(AvatarState::Ready(image)) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ensure_avatar_loaded(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        let trimmed = user_id.trim();
+        if trimmed.is_empty() || self.avatars.contains_key(trimmed) {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let target_id = trimmed.to_string();
+        self.avatars.insert(target_id.clone(), AvatarState::Loading);
+
+        cx.spawn(async move |this, cx| {
+            let fetch_id = target_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_user_avatar(&session, &fetch_id) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let next_state = match result {
+                    Ok(fetched) => {
+                        match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
+                            Some(format) => AvatarState::Ready(Arc::new(
+                                gpui_kit::Image::from_bytes(format, fetched.bytes),
+                            )),
+                            None => AvatarState::Failed,
+                        }
+                    }
+                    Err(_) => AvatarState::Failed,
+                };
+                this.avatars.insert(target_id, next_state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_avatars_loaded(
+        &mut self,
+        user_ids: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        for user_id in user_ids {
+            self.ensure_avatar_loaded(&user_id, cx);
+        }
+    }
+
+    fn merge_users(
+        &mut self,
+        users: impl IntoIterator<Item = (String, MattermostUser)>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut user_ids_to_load = Vec::new();
         for (id, user) in users {
+            let picture_updated = self.users_by_id.get(&id).is_some_and(|existing| {
+                user.last_picture_update > 0
+                    && existing.last_picture_update != user.last_picture_update
+            });
+            if picture_updated {
+                self.avatars.remove(&id);
+            }
             if let Some(sidebar) = self.sidebar_data.as_mut() {
                 sidebar.users_by_id.insert(id.clone(), user.clone());
             }
-            self.users_by_id.insert(id, user);
+            self.users_by_id.insert(id.clone(), user);
+            user_ids_to_load.push(id);
         }
+        self.ensure_avatars_loaded(user_ids_to_load, cx);
     }
 
     fn resolve_selected_channel_item(
@@ -1106,7 +1208,7 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users);
+                        this.merge_users(users, cx);
                         let cache = this.chat_caches.entry(channel_id.clone()).or_default();
                         if is_older_page {
                             cache.is_loading_older = false;
@@ -1205,7 +1307,7 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users);
+                        this.merge_users(users, cx);
                         let reply_count = payload
                             .post_list
                             .posts
@@ -1997,6 +2099,7 @@ impl LoginApp {
         self.selected_channel_id = None;
         self.chat_caches.clear();
         self.users_by_id.clear();
+        self.avatars.clear();
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
@@ -3124,4 +3227,38 @@ fn main() {
         )
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_image_format;
+    use gpui_kit::ImageFormat;
+
+    #[test]
+    fn detect_image_format_prefers_mime_then_magic_bytes() {
+        assert_eq!(
+            detect_image_format(Some("image/png"), b""),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format(Some("image/jpg"), b""),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format(None, b"\x89PNG\r\n\x1a\nrest"),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format(Some("application/octet-stream"), b"\xff\xd8\xff\xe0"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format(None, b"RIFF1234WEBP"),
+            Some(ImageFormat::Webp)
+        );
+        assert_eq!(
+            detect_image_format(None, b"<html>not an image</html>"),
+            None
+        );
+    }
 }

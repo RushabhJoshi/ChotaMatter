@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _, button::Button, input::Input, label::Label,
@@ -7,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::LoginApp;
-use crate::icons::icon;
+use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
     LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, build_sidebar_sections,
 };
@@ -54,7 +56,12 @@ fn empty_section_placeholder(category_type: &str, filter_active: bool) -> &'stat
     }
 }
 
-fn render_channel_icon(kind: &SidebarChannelKind, color: Hsla, cx: &App) -> AnyElement {
+fn render_channel_icon(
+    kind: &SidebarChannelKind,
+    avatar: Option<Arc<gpui_kit::Image>>,
+    color: Hsla,
+    cx: &App,
+) -> AnyElement {
     match kind {
         SidebarChannelKind::Public => icon(AssetIconName::Globe, 15., color, cx),
         SidebarChannelKind::Private => icon(AssetIconName::Lock, 15., color, cx),
@@ -71,12 +78,14 @@ fn render_channel_icon(kind: &SidebarChannelKind, color: Hsla, cx: &App) -> AnyE
                 .rounded_full()
                 .bg(rgba(0xffffff22))
                 .flex_shrink_0()
-                .child(
-                    Label::new(initials.clone())
+                .child(match avatar {
+                    Some(image) => render_avatar_image(image),
+                    None => Label::new(initials.clone())
                         .text_xs()
                         .font_semibold()
-                        .text_color(rgb(SIDEBAR_TEXT_BRIGHT)),
-                )
+                        .text_color(rgb(SIDEBAR_TEXT_BRIGHT))
+                        .into_any_element(),
+                })
                 .child(
                     div()
                         .absolute()
@@ -338,6 +347,7 @@ fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl In
 }
 
 fn render_channel_row(
+    app: &LoginApp,
     item: &SidebarChannelItem,
     is_selected: bool,
     cx: &mut Context<LoginApp>,
@@ -387,7 +397,15 @@ fn render_channel_row(
         .when(!is_selected, |this| {
             this.hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
         })
-        .child(render_channel_icon(&item.kind, icon_color, cx))
+        .child(render_channel_icon(
+            &item.kind,
+            match &item.kind {
+                SidebarChannelKind::Direct { teammate_id, .. } => app.avatar_image(teammate_id),
+                _ => None,
+            },
+            icon_color,
+            cx,
+        ))
         .child(
             div()
                 .flex_1()
@@ -441,6 +459,7 @@ fn render_channel_row(
 }
 
 fn render_section(
+    app: &LoginApp,
     section: &SidebarSection,
     selected_channel_id: Option<&str>,
     filter_active: bool,
@@ -462,7 +481,7 @@ fn render_section(
     let mut channel_rows: Vec<AnyElement> = Vec::with_capacity(visible_items.len());
     for item in &visible_items {
         let is_selected = selected_channel_id == Some(item.channel.id.as_str());
-        channel_rows.push(render_channel_row(item, is_selected, cx).into_any_element());
+        channel_rows.push(render_channel_row(app, item, is_selected, cx).into_any_element());
     }
 
     div()
@@ -596,12 +615,14 @@ fn render_sidebar_footer(
                         .rounded_full()
                         .bg(rgba(0xffffff24))
                         .flex_shrink_0()
-                        .child(
-                            Label::new(session.user.initials())
+                        .child(match app.avatar_image(&session.user.id) {
+                            Some(image) => render_avatar_image(image),
+                            None => Label::new(session.user.initials())
                                 .text_xs()
                                 .font_bold()
-                                .text_color(rgb(SIDEBAR_TEXT_BRIGHT)),
-                        )
+                                .text_color(rgb(SIDEBAR_TEXT_BRIGHT))
+                                .into_any_element(),
+                        })
                         .child(
                             div()
                                 .absolute()
@@ -665,6 +686,7 @@ fn render_sidebar(
         for section in sections {
             section_elements.push(
                 render_section(
+                    app,
                     section,
                     app.selected_channel_id.as_deref(),
                     filter_active,

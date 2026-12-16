@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use crate::LoginApp;
 use crate::chat::{format_date_separator, format_post_time, resolve_post_author};
-use crate::icons::icon;
+use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
     Channel, LoginSuccess, MattermostUser, Post, get_user_id_from_channel_name,
     teammate_name_display, use_military_time,
@@ -1058,6 +1058,7 @@ fn render_search_result_card(
     cx: &mut Context<LoginApp>,
 ) -> AnyElement {
     let post = &item.post;
+    let author_avatar = app.avatar_image(&post.user_id);
     let (author_name, author_initials, _) =
         resolve_post_author(post, &app.users_by_id, name_format);
     let author_username = app
@@ -1160,12 +1161,14 @@ fn render_search_result_card(
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
-                                .child(
-                                    Label::new(author_initials)
+                                .child(match author_avatar {
+                                    Some(image) => render_avatar_image(image),
+                                    None => Label::new(author_initials)
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(cx.theme().primary_foreground),
-                                ),
+                                        .text_color(cx.theme().primary_foreground)
+                                        .into_any_element(),
+                                }),
                         )
                         .child(
                             Label::new(author_name)
