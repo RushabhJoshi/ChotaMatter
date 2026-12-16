@@ -527,12 +527,30 @@ pub struct PostList {
     pub order: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub posts: HashMap<String, Post>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub matches: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub next_post_id: String,
     #[serde(default)]
     pub prev_post_id: String,
     #[serde(default)]
     pub has_next: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PostSearchRequest {
+    pub terms: String,
+    pub is_or_search: bool,
+    pub time_zone_offset: i32,
+    pub include_deleted_channels: bool,
+    pub page: usize,
+    pub per_page: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostSearchPayload {
+    pub post_list: PostList,
+    pub users: HashMap<String, MattermostUser>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1102,6 +1120,49 @@ pub fn fetch_post_thread(
         users,
         stats: None,
     })
+}
+
+pub fn search_posts(
+    session: &LoginSuccess,
+    team_id: Option<&str>,
+    request: &PostSearchRequest,
+    known_user_ids: &HashSet<String>,
+) -> Result<PostSearchPayload, String> {
+    if request.terms.trim().is_empty() {
+        return Err("Enter a search query or filter.".to_string());
+    }
+
+    let path = match team_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(tid) => format!("/api/v4/teams/{tid}/posts/search"),
+        None => "/api/v4/posts/search".to_string(),
+    };
+
+    let post_list: PostList = auth_post_json(session, &path, request)?;
+    let mut users = HashMap::new();
+
+    for post in post_list.posts.values() {
+        for participant in &post.participants {
+            if !participant.id.is_empty() {
+                users.insert(participant.id.clone(), participant.clone());
+            }
+        }
+    }
+
+    let missing_ids: Vec<String> = post_list
+        .posts
+        .values()
+        .map(|p| p.user_id.as_str())
+        .filter(|id| !id.is_empty() && !known_user_ids.contains(*id) && !users.contains_key(*id))
+        .map(str::to_string)
+        .collect::<HashSet<String>>()
+        .into_iter()
+        .collect();
+
+    if !missing_ids.is_empty() {
+        users.extend(fetch_users_by_ids(session, &missing_ids));
+    }
+
+    Ok(PostSearchPayload { post_list, users })
 }
 
 #[derive(Serialize)]
@@ -2399,5 +2460,46 @@ mod tests {
         assert_eq!(parsed.channel_id, "c1");
         assert_eq!(parsed.msg_count, 4);
         assert_eq!(parsed.last_viewed_at, 1700000000000);
+    }
+
+    #[test]
+    fn post_search_request_serializes_and_search_results_deserialize_matches() {
+        let req = PostSearchRequest {
+            terms: "from:alice in:town-square after:2026-01-01 \"deploy fix\"".to_string(),
+            is_or_search: false,
+            time_zone_offset: 19800,
+            include_deleted_channels: true,
+            page: 0,
+            per_page: 25,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            json["terms"],
+            "from:alice in:town-square after:2026-01-01 \"deploy fix\""
+        );
+        assert_eq!(json["is_or_search"], false);
+        assert_eq!(json["time_zone_offset"], 19800);
+        assert_eq!(json["include_deleted_channels"], true);
+        assert_eq!(json["page"], 0);
+        assert_eq!(json["per_page"], 25);
+
+        let raw_response = r#"{
+            "order": ["p2", "p1"],
+            "posts": {
+                "p1": {"id": "p1", "channel_id": "c1", "user_id": "u1", "message": "deploy fix"},
+                "p2": {"id": "p2", "channel_id": "c1", "user_id": "u2", "message": "another deploy"}
+            },
+            "matches": {
+                "p1": ["deploy", "fix"],
+                "p2": ["deploy"]
+            }
+        }"#;
+        let parsed: PostList = serde_json::from_str(raw_response).unwrap();
+        assert_eq!(parsed.order, vec!["p2", "p1"]);
+        assert_eq!(parsed.matches.get("p1").unwrap(), &vec!["deploy", "fix"]);
+
+        let null_matches = r#"{"order": [], "posts": {}, "matches": null}"#;
+        let parsed_null: PostList = serde_json::from_str(null_matches).unwrap();
+        assert!(parsed_null.matches.is_empty());
     }
 }

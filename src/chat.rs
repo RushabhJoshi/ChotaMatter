@@ -381,7 +381,7 @@ pub fn emoji_display(name: &str) -> String {
     }
 }
 
-fn initials_from_name(name: &str) -> String {
+pub(crate) fn initials_from_name(name: &str) -> String {
     let words: Vec<&str> = name.split_whitespace().collect();
     if words.len() >= 2 {
         let a = words[0].chars().next().unwrap_or('?');
@@ -401,7 +401,7 @@ fn initials_from_name(name: &str) -> String {
     }
 }
 
-fn resolve_post_author(
+pub(crate) fn resolve_post_author(
     post: &Post,
     users_by_id: &HashMap<String, MattermostUser>,
     name_format: &str,
@@ -2589,7 +2589,7 @@ pub fn render_chat_session(
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let Some(item) = selected_item else {
-        return div()
+        let welcome = div()
             .v_flex()
             .flex_1()
             .min_w_0()
@@ -2608,7 +2608,16 @@ pub fn render_chat_session(
                 Label::new("Select a channel, group message, or direct message from the sidebar.")
                     .text_sm()
                     .text_color(cx.theme().muted_foreground),
-            )
+            );
+        return div()
+            .h_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(welcome)
+            .when(app.search.is_open, |this| {
+                this.child(crate::search::render_search_panel(app, session, cx))
+            })
             .into_any_element();
     };
 
@@ -2803,11 +2812,14 @@ pub fn render_chat_session(
         .min_w_0()
         .h_full()
         .child(main_pane)
-        .when_some(
-            app.active_thread
+        .map(|this| {
+            if app.search.is_open {
+                this.child(crate::search::render_search_panel(app, session, cx))
+            } else if let Some(thread) = app
+                .active_thread
                 .as_ref()
-                .filter(|t| t.channel_id == channel_id),
-            |this, thread| {
+                .filter(|t| t.channel_id == channel_id)
+            {
                 this.child(render_thread_panel(
                     app,
                     session,
@@ -2815,8 +2827,10 @@ pub fn render_chat_session(
                     &item.display_name,
                     cx,
                 ))
-            },
-        )
+            } else {
+                this
+            }
+        })
         .into_any_element()
 }
 

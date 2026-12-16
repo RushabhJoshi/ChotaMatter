@@ -2,6 +2,7 @@ mod chat;
 mod composer;
 mod icons;
 mod mattermost;
+mod search;
 mod session_store;
 mod sidebar;
 
@@ -64,6 +65,7 @@ pub(crate) struct LoginApp {
     pub(crate) forward_channel_filter_input: Entity<InputState>,
     pub(crate) forward_channel_filter: String,
     pub(crate) forward_comment_input: Entity<InputState>,
+    pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
     _subscriptions: Vec<Subscription>,
@@ -95,6 +97,7 @@ impl LoginApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search channels or people..."));
         let forward_comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add an optional message..."));
+        let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
             cx.subscribe_in(&server_input, window, Self::on_input_event),
@@ -141,6 +144,7 @@ impl LoginApp {
                 window,
                 Self::on_forward_filter_event,
             ),
+            cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
         ];
 
@@ -190,6 +194,7 @@ impl LoginApp {
             forward_channel_filter_input,
             forward_channel_filter: String::new(),
             forward_comment_input,
+            search,
             toast_message: None,
             toast_seq: 0,
             _subscriptions: subscriptions,
@@ -307,6 +312,255 @@ impl LoginApp {
             self.filter_query = state.read(cx).value().to_string();
             cx.notify();
         }
+    }
+
+    fn on_search_input_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Focus => {
+                self.search.dropdown_open = true;
+                cx.notify();
+            }
+            InputEvent::Change => {
+                self.search.query = state.read(cx).value().to_string();
+                self.search.dropdown_open = true;
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                self.search.query = state.read(cx).value().to_string();
+                self.search.dropdown_open = false;
+                self.submit_search(0, Some(window), cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn open_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.search.dropdown_open = true;
+        if let Some(window) = window {
+            self.search
+                .input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.search.dropdown_open {
+            self.search.dropdown_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.search.is_open || self.search.dropdown_open {
+            self.search.is_open = false;
+            self.search.dropdown_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.query.clear();
+        self.search.error = None;
+        self.search.results.clear();
+        self.search.has_searched = false;
+        self.search.has_more = false;
+        self.search.page = 0;
+        self.search.last_submitted_query = None;
+        self.search.input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn insert_search_modifier(
+        &mut self,
+        prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let updated = search::insert_modifier_prefix(&self.search.query, prefix);
+        self.search.query = updated.clone();
+        self.search.input.update(cx, |state, cx| {
+            state.set_value(updated, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn apply_search_autocomplete(
+        &mut self,
+        completed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let updated = search::apply_autocomplete_suggestion(&self.search.query, completed);
+        self.search.query = updated.clone();
+        self.search.input.update(cx, |state, cx| {
+            state.set_value(updated, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn remove_search_filter(
+        &mut self,
+        token_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let updated = search::remove_token_at(&self.search.query, token_index);
+        self.search.query = updated.clone();
+        self.search.input.update(cx, |state, cx| {
+            state.set_value(updated.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        if updated.trim().is_empty() {
+            self.search.results.clear();
+            self.search.has_searched = false;
+            self.search.has_more = false;
+            self.search.error = None;
+            cx.notify();
+        } else if self.search.has_searched {
+            self.submit_search(0, Some(window), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_search_query_and_run(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.query = query.clone();
+        self.search.input.update(cx, |state, cx| {
+            state.set_value(query, window, cx);
+            state.focus(window, cx);
+        });
+        self.submit_search(0, Some(window), cx);
+    }
+
+    pub(crate) fn submit_search(
+        &mut self,
+        page: usize,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let terms = self.search.query.trim().to_string();
+        if terms.is_empty() {
+            self.search.error =
+                Some("Enter a search term or filter (e.g. from:, in:, on:).".into());
+            cx.notify();
+            return;
+        }
+
+        self.search.is_open = true;
+        self.search.dropdown_open = false;
+        self.search.is_loading = true;
+        self.search.error = None;
+        self.search.has_searched = true;
+        self.search.page = page;
+        if page == 0 {
+            self.search.results.clear();
+            self.search.has_more = false;
+            self.search.last_submitted_query = Some(terms.clone());
+            self.search.push_recent_query(&terms);
+        }
+        cx.notify();
+
+        let team_id = self.active_team_id.clone();
+        let request = mattermost::PostSearchRequest {
+            terms: terms.clone(),
+            is_or_search: self.search.is_or_search,
+            time_zone_offset: search::local_time_zone_offset_seconds(),
+            include_deleted_channels: self.search.include_deleted_channels,
+            page,
+            per_page: search::SEARCH_PAGE_SIZE,
+        };
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::search_posts(
+                        &session,
+                        team_id.as_deref(),
+                        &request,
+                        &known_user_ids,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.search.last_submitted_query.as_deref() != Some(terms.as_str()) {
+                    return;
+                }
+                this.search.is_loading = false;
+                match result {
+                    Ok(mut payload) => {
+                        let users = std::mem::take(&mut payload.users);
+                        this.merge_users(users);
+                        let post_list = payload.post_list;
+                        let returned_count = post_list.order.len();
+                        let mut new_items = Vec::with_capacity(returned_count);
+                        for post_id in &post_list.order {
+                            if let Some(post) = post_list.posts.get(post_id) {
+                                let matches =
+                                    post_list.matches.get(post_id).cloned().unwrap_or_default();
+                                new_items.push(search::SearchResultItem {
+                                    post: post.clone(),
+                                    matches,
+                                });
+                            }
+                        }
+                        if page == 0 {
+                            this.search.results = new_items;
+                        } else {
+                            this.search.results.extend(new_items);
+                        }
+                        this.search.has_more = returned_count >= search::SEARCH_PAGE_SIZE;
+                        this.search.error = None;
+                    }
+                    Err(err) => {
+                        this.search.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_to_search_result(
+        &mut self,
+        post: mattermost::Post,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let channel_id = post.channel_id.clone();
+        if self.selected_channel_id.as_deref() != Some(channel_id.as_str()) {
+            self.select_channel(channel_id, cx);
+        }
+        if !post.root_id.is_empty() {
+            self.search.is_open = false;
+            self.open_thread(post.root_id, window, cx);
+        } else {
+            self.show_toast("Jumped to channel", false, cx);
+        }
+        cx.notify();
     }
 
     fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2439,6 +2693,12 @@ impl LoginApp {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .search
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .forward_channel_filter_input
                 .read(cx)
                 .focus_handle(cx)
@@ -2680,6 +2940,10 @@ impl Render for LoginApp {
                         .update(cx, |state, cx| state.focus(window, cx));
                     return;
                 }
+                if ks.modifiers.secondary(cx) && ks.key == "f" {
+                    this.open_search(Some(window), cx);
+                    return;
+                }
                 if ks.modifiers.control && ks.modifiers.shift && ks.key == "m" {
                     this.channel_composer
                         .input
@@ -2713,6 +2977,10 @@ impl Render for LoginApp {
                         this.channel_composer.active_popover = None;
                         this.thread_composer.active_popover = None;
                         cx.notify();
+                    } else if this.search.dropdown_open {
+                        this.close_search_dropdown(cx);
+                    } else if this.search.is_open {
+                        this.close_search(cx);
                     } else if this.active_thread.is_some() {
                         this.close_thread(cx);
                     }
@@ -2808,7 +3076,8 @@ impl Render for LoginApp {
             .map(|this| match &self.session {
                 Some(session) => {
                     let session = session.clone();
-                    this.child(sidebar::render_workspace(self, &session, cx))
+                    this.child(search::render_top_nav_bar(self, &session, cx))
+                        .child(sidebar::render_workspace(self, &session, cx))
                 }
                 None => this.child(
                     div()
@@ -2820,6 +3089,13 @@ impl Render for LoginApp {
                         .p_6()
                         .child(self.render_login(cx)),
                 ),
+            })
+            .when(self.search.dropdown_open, |this| {
+                if let Some(session) = self.session.as_ref() {
+                    this.child(search::render_search_popover(self, session, cx))
+                } else {
+                    this
+                }
             })
             .when_some(self.post_overlay.as_ref(), |this, overlay| {
                 this.child(chat::render_post_overlay(self, overlay, cx))

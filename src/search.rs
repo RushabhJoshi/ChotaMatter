@@ -1,0 +1,2094 @@
+use std::collections::HashMap;
+
+use gpui_kit::assets::IconName as AssetIconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputState},
+    label::Label,
+    scroll::ScrollableElement as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::LoginApp;
+use crate::chat::{format_date_separator, format_post_time, resolve_post_author};
+use crate::icons::icon;
+use crate::mattermost::{
+    Channel, LoginSuccess, MattermostUser, Post, get_user_id_from_channel_name,
+    teammate_name_display, use_military_time,
+};
+
+pub const SEARCH_PAGE_SIZE: usize = 20;
+const MAX_RECENT_QUERIES: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct SearchResultItem {
+    pub post: Post,
+    pub matches: Vec<String>,
+}
+
+pub struct SearchState {
+    pub is_open: bool,
+    pub dropdown_open: bool,
+    pub input: Entity<InputState>,
+    pub query: String,
+    pub is_or_search: bool,
+    pub include_deleted_channels: bool,
+    pub is_loading: bool,
+    pub error: Option<SharedString>,
+    pub last_submitted_query: Option<String>,
+    pub results: Vec<SearchResultItem>,
+    pub has_searched: bool,
+    pub page: usize,
+    pub has_more: bool,
+    pub scroller: ScrollHandle,
+    pub recent_queries: Vec<String>,
+}
+
+impl SearchState {
+    pub fn new(window: &mut Window, cx: &mut Context<LoginApp>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search messages (from:, in:, on:, before:, after:)")
+        });
+        Self {
+            is_open: false,
+            dropdown_open: false,
+            input,
+            query: String::new(),
+            is_or_search: false,
+            include_deleted_channels: false,
+            is_loading: false,
+            error: None,
+            last_submitted_query: None,
+            results: Vec::new(),
+            has_searched: false,
+            page: 0,
+            has_more: false,
+            scroller: ScrollHandle::new(),
+            recent_queries: Vec::new(),
+        }
+    }
+
+    pub fn push_recent_query(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_queries.retain(|q| q != trimmed);
+        self.recent_queries.insert(0, trimmed.to_string());
+        self.recent_queries.truncate(MAX_RECENT_QUERIES);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateModifier {
+    On,
+    Before,
+    After,
+}
+
+impl DateModifier {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::On => "on:",
+            Self::Before => "before:",
+            Self::After => "after:",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchTokenKind {
+    From { value: String, negated: bool },
+    In { value: String, negated: bool },
+    On { date: String, negated: bool },
+    Before { date: String, negated: bool },
+    After { date: String, negated: bool },
+    Phrase { value: String, negated: bool },
+    Hashtag { value: String, negated: bool },
+    Term { value: String, negated: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchToken {
+    pub raw: String,
+    pub kind: SearchTokenKind,
+}
+
+impl SearchToken {
+    pub fn is_filter(&self) -> bool {
+        match &self.kind {
+            SearchTokenKind::From { .. }
+            | SearchTokenKind::In { .. }
+            | SearchTokenKind::On { .. }
+            | SearchTokenKind::Before { .. }
+            | SearchTokenKind::After { .. } => true,
+            SearchTokenKind::Phrase { negated, .. }
+            | SearchTokenKind::Hashtag { negated, .. }
+            | SearchTokenKind::Term { negated, .. } => *negated,
+        }
+    }
+
+    pub fn chip_label(&self) -> String {
+        self.raw.clone()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSearchQuery {
+    pub tokens: Vec<SearchToken>,
+}
+
+impl ParsedSearchQuery {
+    pub fn filter_tokens(&self) -> Vec<(usize, &SearchToken)> {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| token.is_filter())
+            .collect()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn positive_terms(&self) -> Vec<String> {
+        self.tokens
+            .iter()
+            .filter_map(|token| match &token.kind {
+                SearchTokenKind::Phrase {
+                    value,
+                    negated: false,
+                } => Some(value.clone()),
+                SearchTokenKind::Hashtag {
+                    value,
+                    negated: false,
+                } => Some(format!("#{value}")),
+                SearchTokenKind::Term {
+                    value,
+                    negated: false,
+                } => Some(value.trim_end_matches('*').to_string()),
+                _ => None,
+            })
+            .filter(|term| !term.is_empty())
+            .collect()
+    }
+}
+
+/// Tokenizes a Mattermost search query, respecting double-quoted phrases and `-` exclusions.
+pub fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let mut raw_tokens = Vec::new();
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+
+        let mut end = start;
+        let mut in_quotes = false;
+        while let Some(&(idx, c)) = chars.peek() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+                chars.next();
+                end = idx + c.len_utf8();
+                continue;
+            }
+            if c.is_whitespace() && !in_quotes {
+                break;
+            }
+            chars.next();
+            end = idx + c.len_utf8();
+        }
+
+        let slice = raw[start..end].trim();
+        if !slice.is_empty() {
+            raw_tokens.push(slice.to_string());
+        }
+    }
+
+    let tokens = raw_tokens
+        .into_iter()
+        .filter_map(|token_raw| classify_token(&token_raw))
+        .collect();
+
+    ParsedSearchQuery { tokens }
+}
+
+fn classify_token(raw: &str) -> Option<SearchToken> {
+    let (negated, body) = if let Some(rest) = raw.strip_prefix('-') {
+        if rest.is_empty() {
+            return None;
+        }
+        (true, rest)
+    } else {
+        (false, raw)
+    };
+
+    if let Some(quoted) = body.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let value = quoted.trim().to_string();
+        if value.is_empty() {
+            return None;
+        }
+        return Some(SearchToken {
+            raw: raw.to_string(),
+            kind: SearchTokenKind::Phrase { value, negated },
+        });
+    }
+
+    if let Some((key, val)) = body.split_once(':') {
+        let lower_key = key.to_ascii_lowercase();
+        let trimmed_val = val.trim().trim_matches('"').to_string();
+        match lower_key.as_str() {
+            "from" => {
+                let value = trimmed_val.trim_start_matches('@').to_string();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(SearchToken {
+                    raw: raw.to_string(),
+                    kind: SearchTokenKind::From { value, negated },
+                });
+            }
+            "in" => {
+                if trimmed_val.is_empty() {
+                    return None;
+                }
+                return Some(SearchToken {
+                    raw: raw.to_string(),
+                    kind: SearchTokenKind::In {
+                        value: trimmed_val,
+                        negated,
+                    },
+                });
+            }
+            "on" => {
+                if trimmed_val.is_empty() {
+                    return None;
+                }
+                return Some(SearchToken {
+                    raw: raw.to_string(),
+                    kind: SearchTokenKind::On {
+                        date: trimmed_val,
+                        negated,
+                    },
+                });
+            }
+            "before" => {
+                if trimmed_val.is_empty() {
+                    return None;
+                }
+                return Some(SearchToken {
+                    raw: raw.to_string(),
+                    kind: SearchTokenKind::Before {
+                        date: trimmed_val,
+                        negated,
+                    },
+                });
+            }
+            "after" => {
+                if trimmed_val.is_empty() {
+                    return None;
+                }
+                return Some(SearchToken {
+                    raw: raw.to_string(),
+                    kind: SearchTokenKind::After {
+                        date: trimmed_val,
+                        negated,
+                    },
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(tag) = body.strip_prefix('#')
+        && !tag.is_empty()
+    {
+        return Some(SearchToken {
+            raw: raw.to_string(),
+            kind: SearchTokenKind::Hashtag {
+                value: tag.to_string(),
+                negated,
+            },
+        });
+    }
+
+    Some(SearchToken {
+        raw: raw.to_string(),
+        kind: SearchTokenKind::Term {
+            value: body.to_string(),
+            negated,
+        },
+    })
+}
+
+pub fn remove_token_at(raw: &str, token_index: usize) -> String {
+    let parsed = parse_search_query(raw);
+    parsed
+        .tokens
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != token_index)
+        .map(|(_, tok)| tok.raw)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn insert_modifier_prefix(raw: &str, prefix: &str) -> String {
+    let trimmed_end = raw.trim_end();
+    if trimmed_end.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{trimmed_end} {prefix}")
+    }
+}
+
+pub fn apply_autocomplete_suggestion(raw: &str, completed_token: &str) -> String {
+    if raw.ends_with(char::is_whitespace) || raw.is_empty() {
+        let trimmed = raw.trim_end();
+        if trimmed.is_empty() {
+            return format!("{completed_token} ");
+        }
+        return format!("{trimmed} {completed_token} ");
+    }
+
+    match raw.rfind(char::is_whitespace) {
+        Some(ws_idx) => {
+            let prefix = &raw[..=ws_idx];
+            format!("{prefix}{completed_token} ")
+        }
+        None => format!("{completed_token} "),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutocompleteContext {
+    From {
+        prefix: String,
+        negated: bool,
+    },
+    In {
+        prefix: String,
+        negated: bool,
+    },
+    Date {
+        modifier: DateModifier,
+        prefix: String,
+        negated: bool,
+    },
+}
+
+/// Detects if the trailing token in `raw` is an active filter modifier (`from:`, `in:`, `on:`, `before:`, `after:`).
+pub fn detect_autocomplete_context(raw: &str) -> Option<AutocompleteContext> {
+    if raw.is_empty() || raw.ends_with(char::is_whitespace) {
+        return None;
+    }
+
+    let last = raw.split_whitespace().last()?;
+    let (negated, body) = match last.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, last),
+    };
+
+    let (key, val) = body.split_once(':')?;
+    match key.to_ascii_lowercase().as_str() {
+        "from" => Some(AutocompleteContext::From {
+            prefix: val.trim_start_matches('@').to_string(),
+            negated,
+        }),
+        "in" => Some(AutocompleteContext::In {
+            prefix: val.to_string(),
+            negated,
+        }),
+        "on" => Some(AutocompleteContext::Date {
+            modifier: DateModifier::On,
+            prefix: val.to_string(),
+            negated,
+        }),
+        "before" => Some(AutocompleteContext::Date {
+            modifier: DateModifier::Before,
+            prefix: val.to_string(),
+            negated,
+        }),
+        "after" => Some(AutocompleteContext::Date {
+            modifier: DateModifier::After,
+            prefix: val.to_string(),
+            negated,
+        }),
+        _ => None,
+    }
+}
+
+pub fn date_presets(today: jiff::civil::Date) -> Vec<(&'static str, String)> {
+    let yesterday = today
+        .checked_sub(jiff::Span::new().days(1))
+        .unwrap_or(today);
+    let week_ago = today
+        .checked_sub(jiff::Span::new().days(7))
+        .unwrap_or(today);
+    let month_ago = today
+        .checked_sub(jiff::Span::new().days(30))
+        .unwrap_or(today);
+    let month_start = jiff::civil::date(today.year(), today.month(), 1);
+
+    vec![
+        ("Today", today.to_string()),
+        ("Yesterday", yesterday.to_string()),
+        ("7 days ago", week_ago.to_string()),
+        ("30 days ago", month_ago.to_string()),
+        ("Start of month", month_start.to_string()),
+    ]
+}
+
+pub fn local_time_zone_offset_seconds() -> i32 {
+    jiff::ZonedDateTime::now().offset().seconds()
+}
+
+fn post_local_date(create_at_ms: i64, tz: &jiff::tz::TimeZone) -> Option<jiff::civil::Date> {
+    let ts = jiff::Timestamp::from_millisecond(create_at_ms).ok()?;
+    Some(ts.to_zoned_datetime(tz.clone()).date())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_civil_date(raw: &str) -> Option<jiff::civil::Date> {
+    raw.trim().parse::<jiff::civil::Date>().ok()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn matches_term(haystack_lower: &str, term: &str) -> bool {
+    let needle = term.to_lowercase();
+    if let Some(prefix) = needle.strip_suffix('*') {
+        if prefix.is_empty() {
+            return true;
+        }
+        haystack_lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .any(|word| word.starts_with(prefix))
+    } else {
+        haystack_lower.contains(&needle)
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn matches_hashtag(haystack_lower: &str, tag: &str) -> bool {
+    let needle = format!("#{}", tag.to_lowercase());
+    haystack_lower.split_whitespace().any(|word| {
+        word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '_' && c != '-')
+            == needle
+    })
+}
+
+/// Evaluates a `Post` against a `ParsedSearchQuery` using Mattermost's search filter rules.
+/// Strict modifiers (`from:`, `in:`, `on:`, `before:`, `after:`) and `-` exclusions always constrain
+/// the result; `is_or_search` controls whether positive text/phrase/hashtag terms use OR vs AND.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn matches_parsed_query(
+    post: &Post,
+    parsed: &ParsedSearchQuery,
+    users_by_id: &HashMap<String, MattermostUser>,
+    channels_by_id: &HashMap<String, Channel>,
+    current_user_id: &str,
+    tz: &jiff::tz::TimeZone,
+    is_or_search: bool,
+) -> bool {
+    if post.delete_at > 0 {
+        return false;
+    }
+
+    let message_lower = post.message.to_lowercase();
+    let author = users_by_id.get(&post.user_id);
+    let channel = channels_by_id.get(&post.channel_id);
+    let post_date = post_local_date(post.create_at, tz);
+
+    let mut positive_text_checks = Vec::new();
+
+    for token in &parsed.tokens {
+        match &token.kind {
+            SearchTokenKind::From { value, negated } => {
+                let target = value.to_lowercase();
+                let matched = author.is_some_and(|u| {
+                    u.username.eq_ignore_ascii_case(&target)
+                        || u.id == *value
+                        || u.display_name().to_lowercase() == target
+                });
+                if (*negated && matched) || (!*negated && !matched) {
+                    return false;
+                }
+            }
+            SearchTokenKind::In { value, negated } => {
+                let target = value.trim_start_matches('@').to_lowercase();
+                let matched = channel.is_some_and(|ch| {
+                    if ch.name.eq_ignore_ascii_case(&target)
+                        || ch.display_name.eq_ignore_ascii_case(&target)
+                        || ch.id == *value
+                    {
+                        return true;
+                    }
+                    if ch.channel_type == "D"
+                        && let Some(teammate_id) =
+                            get_user_id_from_channel_name(current_user_id, &ch.name)
+                        && let Some(teammate) = users_by_id.get(&teammate_id)
+                    {
+                        return teammate.username.eq_ignore_ascii_case(&target);
+                    }
+                    false
+                });
+                if (*negated && matched) || (!*negated && !matched) {
+                    return false;
+                }
+            }
+            SearchTokenKind::On { date, negated } => {
+                let Some(target_date) = parse_civil_date(date) else {
+                    return false;
+                };
+                let matched = post_date == Some(target_date);
+                if (*negated && matched) || (!*negated && !matched) {
+                    return false;
+                }
+            }
+            SearchTokenKind::Before { date, negated } => {
+                let Some(target_date) = parse_civil_date(date) else {
+                    return false;
+                };
+                let matched = post_date.is_some_and(|d| d < target_date);
+                if (*negated && matched) || (!*negated && !matched) {
+                    return false;
+                }
+            }
+            SearchTokenKind::After { date, negated } => {
+                let Some(target_date) = parse_civil_date(date) else {
+                    return false;
+                };
+                let matched = post_date.is_some_and(|d| d > target_date);
+                if (*negated && matched) || (!*negated && !matched) {
+                    return false;
+                }
+            }
+            SearchTokenKind::Phrase { value, negated } => {
+                let matched = message_lower.contains(&value.to_lowercase());
+                if *negated {
+                    if matched {
+                        return false;
+                    }
+                } else {
+                    positive_text_checks.push(matched);
+                }
+            }
+            SearchTokenKind::Hashtag { value, negated } => {
+                let matched = matches_hashtag(&message_lower, value);
+                if *negated {
+                    if matched {
+                        return false;
+                    }
+                } else {
+                    positive_text_checks.push(matched);
+                }
+            }
+            SearchTokenKind::Term { value, negated } => {
+                let matched = matches_term(&message_lower, value);
+                if *negated {
+                    if matched {
+                        return false;
+                    }
+                } else {
+                    positive_text_checks.push(matched);
+                }
+            }
+        }
+    }
+
+    if positive_text_checks.is_empty() {
+        return true;
+    }
+    if is_or_search {
+        positive_text_checks.into_iter().any(|m| m)
+    } else {
+        positive_text_checks.into_iter().all(|m| m)
+    }
+}
+
+fn channel_label_for_post(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    channel_id: &str,
+) -> (String, bool) {
+    let Some(data) = app.sidebar_data.as_ref() else {
+        return ("Channel".to_string(), false);
+    };
+    let Some(ch) = data.channels.iter().find(|c| c.id == channel_id) else {
+        return ("Channel".to_string(), false);
+    };
+    match ch.channel_type.as_str() {
+        "D" => {
+            if let Some(teammate_id) = get_user_id_from_channel_name(&session.user.id, &ch.name)
+                && let Some(user) = app.users_by_id.get(&teammate_id)
+            {
+                return (format!("@{}", user.username), false);
+            }
+            ("Direct Message".to_string(), false)
+        }
+        "G" => (
+            if ch.display_name.is_empty() {
+                "Group Message".to_string()
+            } else {
+                ch.display_name.clone()
+            },
+            false,
+        ),
+        "P" => (
+            if ch.display_name.is_empty() {
+                ch.name.clone()
+            } else {
+                ch.display_name.clone()
+            },
+            true,
+        ),
+        _ => (
+            if ch.display_name.is_empty() {
+                ch.name.clone()
+            } else {
+                ch.display_name.clone()
+            },
+            false,
+        ),
+    }
+}
+
+fn channel_autocomplete_candidates(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    prefix: &str,
+) -> Vec<(String, String, String)> {
+    let Some(data) = app.sidebar_data.as_ref() else {
+        return Vec::new();
+    };
+    let needle = prefix.trim_start_matches('@').to_lowercase();
+    let mut out = Vec::new();
+
+    for ch in &data.channels {
+        if ch.delete_at > 0 && !app.search.include_deleted_channels {
+            continue;
+        }
+        let (display, slug, badge) = match ch.channel_type.as_str() {
+            "D" => {
+                let Some(teammate_id) = get_user_id_from_channel_name(&session.user.id, &ch.name)
+                else {
+                    continue;
+                };
+                let Some(user) = app.users_by_id.get(&teammate_id) else {
+                    continue;
+                };
+                (
+                    user.display_name(),
+                    format!("@{}", user.username),
+                    "DM".to_string(),
+                )
+            }
+            "P" => (
+                ch.display_name.clone(),
+                ch.name.clone(),
+                "Private".to_string(),
+            ),
+            "G" => (ch.display_name.clone(), ch.name.clone(), "GM".to_string()),
+            _ => (
+                ch.display_name.clone(),
+                ch.name.clone(),
+                "Public".to_string(),
+            ),
+        };
+
+        if !needle.is_empty()
+            && !display.to_lowercase().contains(&needle)
+            && !slug.to_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        out.push((display, slug, badge));
+        if out.len() >= 6 {
+            break;
+        }
+    }
+
+    out
+}
+
+fn user_autocomplete_candidates(app: &LoginApp, prefix: &str) -> Vec<(String, String)> {
+    let needle = prefix.to_lowercase();
+    let mut users: Vec<&MattermostUser> = app
+        .users_by_id
+        .values()
+        .filter(|u| !u.username.is_empty())
+        .filter(|u| {
+            needle.is_empty()
+                || u.username.to_lowercase().contains(&needle)
+                || u.display_name().to_lowercase().contains(&needle)
+        })
+        .collect();
+    users.sort_by(|a, b| a.username.cmp(&b.username));
+    users
+        .into_iter()
+        .take(6)
+        .map(|u| (u.display_name(), u.username.clone()))
+        .collect()
+}
+
+fn render_autocomplete_dropdown(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    ctx: AutocompleteContext,
+    cx: &mut Context<LoginApp>,
+) -> Option<AnyElement> {
+    let items: Vec<AnyElement> = match ctx {
+        AutocompleteContext::From { prefix, negated } => {
+            let candidates = user_autocomplete_candidates(app, &prefix);
+            if candidates.is_empty() {
+                return None;
+            }
+            candidates
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (display, username))| {
+                    let prefix_str = if negated { "-from:" } else { "from:" };
+                    let completed = format!("{prefix_str}{username}");
+                    div()
+                        .id(("search-ac-from", idx))
+                        .h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_search_autocomplete(&completed, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(icon(
+                                    AssetIconName::User,
+                                    13.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .child(
+                                    Label::new(display)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .child(
+                            Label::new(format!("@{username}"))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        }
+        AutocompleteContext::In { prefix, negated } => {
+            let candidates = channel_autocomplete_candidates(app, session, &prefix);
+            if candidates.is_empty() {
+                return None;
+            }
+            candidates
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (display, slug, badge))| {
+                    let prefix_str = if negated { "-in:" } else { "in:" };
+                    let completed = format!("{prefix_str}{slug}");
+                    div()
+                        .id(("search-ac-in", idx))
+                        .h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_search_autocomplete(&completed, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(icon(
+                                    if badge == "Private" {
+                                        AssetIconName::Lock
+                                    } else {
+                                        AssetIconName::Globe
+                                    },
+                                    13.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .child(
+                                    Label::new(display)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .child(
+                            Label::new(slug)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        }
+        AutocompleteContext::Date {
+            modifier,
+            prefix,
+            negated,
+        } => {
+            let today = jiff::ZonedDateTime::now().date();
+            let presets: Vec<_> = date_presets(today)
+                .into_iter()
+                .filter(|(label, date)| {
+                    prefix.is_empty()
+                        || date.starts_with(&prefix)
+                        || label.to_lowercase().contains(&prefix.to_lowercase())
+                })
+                .collect();
+            if presets.is_empty() {
+                return None;
+            }
+            presets
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (label, date))| {
+                    let neg = if negated { "-" } else { "" };
+                    let completed = format!("{neg}{}{date}", modifier.prefix());
+                    div()
+                        .id(("search-ac-date", idx))
+                        .h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_search_autocomplete(&completed, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(
+                                    AssetIconName::Clock,
+                                    13.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .child(
+                                    Label::new(label)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .child(
+                            Label::new(date)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        }
+    };
+
+    Some(
+        div()
+            .v_flex()
+            .w_full()
+            .p_1()
+            .gap_0p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .children(items)
+            .into_any_element(),
+    )
+}
+
+fn render_search_help(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElement {
+    let hints = [
+        ("from:@username", "Messages from a specific person"),
+        ("in:channel-name", "Messages in a channel or DM"),
+        ("on:YYYY-MM-DD", "Messages on an exact date"),
+        ("before:YYYY-MM-DD", "Messages before a date"),
+        ("after:YYYY-MM-DD", "Messages after a date"),
+        ("-term / -from:user", "Exclude words, users, or channels"),
+        ("\"exact phrase\"", "Match an exact phrase"),
+        ("deploy*", "Wildcard prefix match"),
+    ];
+
+    div()
+        .v_flex()
+        .w_full()
+        .p_4()
+        .gap_4()
+        .when(!app.search.recent_queries.is_empty(), |this| {
+            this.child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .child(
+                        Label::new("Recent Searches")
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .children(
+                        app.search
+                            .recent_queries
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, query)| {
+                                let q = query.clone();
+                                div()
+                                    .id(("recent-search", idx))
+                                    .h_flex()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(cx.theme().secondary)
+                                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_search_query_and_run(q.clone(), window, cx);
+                                    }))
+                                    .child(icon(
+                                        AssetIconName::Clock,
+                                        12.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Label::new(query.clone())
+                                            .text_xs()
+                                            .text_color(cx.theme().foreground),
+                                    )
+                            }),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().secondary)
+                .child(
+                    Label::new("Search Modifiers")
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground),
+                )
+                .children(hints.into_iter().map(|(syntax, desc)| {
+                    div()
+                        .h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    Label::new(syntax)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .child(
+                            Label::new(desc)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                })),
+        )
+}
+
+fn render_search_result_card(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    item: &SearchResultItem,
+    idx: usize,
+    tz: &jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+    name_format: &str,
+    military_time: bool,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let post = &item.post;
+    let (author_name, author_initials, _) =
+        resolve_post_author(post, &app.users_by_id, name_format);
+    let author_username = app
+        .users_by_id
+        .get(&post.user_id)
+        .map(|u| format!("@{}", u.username));
+    let (channel_name, is_private) = channel_label_for_post(app, session, &post.channel_id);
+    let time_str = format_post_time(post.create_at, tz, military_time);
+    let date_str = post_local_date(post.create_at, tz)
+        .map(|d| format_date_separator(d, today))
+        .unwrap_or_default();
+    let file_count = post
+        .metadata
+        .as_ref()
+        .map(|m| m.files.len())
+        .unwrap_or(post.file_ids.len());
+    let is_reply = !post.root_id.is_empty();
+    let jump_post = post.clone();
+    let jump_post_btn = post.clone();
+
+    let message_preview = if post.message.trim().is_empty() && file_count > 0 {
+        format!("[{file_count} attached file(s)]")
+    } else {
+        post.message.clone()
+    };
+
+    div()
+        .id(("search-result-card", idx))
+        .v_flex()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .hover(|s| s.bg(cx.theme().secondary))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.jump_to_search_result(jump_post.clone(), Some(window), cx);
+        }))
+        .child(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(cx.theme().secondary)
+                        .child(icon(
+                            if is_private {
+                                AssetIconName::Lock
+                            } else {
+                                AssetIconName::Globe
+                            },
+                            11.,
+                            cx.theme().muted_foreground,
+                            cx,
+                        ))
+                        .child(
+                            Label::new(channel_name)
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+                .child(
+                    Label::new(format!("{date_str} · {time_str}"))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .size(px(22.))
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Label::new(author_initials)
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().primary_foreground),
+                                ),
+                        )
+                        .child(
+                            Label::new(author_name)
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .when_some(author_username, |this, uname| {
+                            this.child(
+                                Label::new(uname)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new(("search-jump-btn", idx))
+                        .xsmall()
+                        .label("Jump")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.jump_to_search_result(jump_post_btn.clone(), Some(window), cx);
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_xs()
+                .text_color(cx.theme().foreground)
+                .child(message_preview),
+        )
+        .when(
+            is_reply || file_count > 0 || !item.matches.is_empty(),
+            |this| {
+                this.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .when(is_reply, |this| {
+                            this.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().secondary)
+                                    .child(icon(
+                                        AssetIconName::CornerDownRight,
+                                        10.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Label::new("Reply")
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                        })
+                        .when(file_count > 0, |this| {
+                            this.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().secondary)
+                                    .child(icon(
+                                        AssetIconName::FileText,
+                                        10.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Label::new(format!("{file_count} file(s)"))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                        }),
+                )
+            },
+        )
+        .into_any_element()
+}
+
+pub fn render_top_nav_bar(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let team_name = app
+        .active_team_id
+        .as_deref()
+        .and_then(|id| app.teams.iter().find(|t| t.id == id))
+        .map(|t| {
+            if t.display_name.is_empty() {
+                t.name.clone()
+            } else {
+                t.display_name.clone()
+            }
+        })
+        .unwrap_or_else(|| "Mattermost".to_string());
+
+    div()
+        .h_flex()
+        .w_full()
+        .h(px(44.))
+        .px_3()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .flex_shrink_0()
+        .bg(cx.theme().secondary)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .h_flex()
+                .w(px(220.))
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(icon(
+                            AssetIconName::MessageSquare,
+                            13.,
+                            cx.theme().foreground,
+                            cx,
+                        ))
+                        .child(
+                            Label::new(team_name)
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("topnav-search-box")
+                .h_flex()
+                .w(px(480.))
+                .max_w(px(540.))
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded(px(8.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(if app.search.dropdown_open {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.open_search(Some(window), cx);
+                    }),
+                )
+                .child(icon(
+                    AssetIconName::Search,
+                    14.,
+                    cx.theme().muted_foreground,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&app.search.input).small().appearance(false)),
+                )
+                .when(!app.search.query.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .id("topnav-clear-search-btn")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                            .child(icon(AssetIconName::X, 12., cx.theme().muted_foreground, cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.clear_search(window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .id("topnav-search-or-toggle")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if app.search.is_or_search {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if app.search.is_or_search {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().secondary
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.search.is_or_search = !this.search.is_or_search;
+                            if this.search.has_searched && !this.search.query.trim().is_empty() {
+                                this.submit_search(0, Some(window), cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            Label::new(if app.search.is_or_search { "OR" } else { "AND" })
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(if app.search.is_or_search {
+                                    cx.theme().primary_foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .h_flex()
+                .w(px(220.))
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .when(app.search.has_searched, |this| {
+                    let count = app.search.results.len();
+                    let label = if app.search.is_loading {
+                        "Searching...".to_string()
+                    } else if app.search.has_more {
+                        format!("{count}+ results")
+                    } else {
+                        format!("{count} results")
+                    };
+                    this.child(
+                        Button::new("topnav-toggle-results-btn")
+                            .xsmall()
+                            .label(label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search.is_open = !this.search.is_open;
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Label::new(format!("@{}", session.user.username))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+}
+
+pub fn render_search_popover(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let parsed = parse_search_query(&app.search.query);
+    let active_filters = parsed.filter_tokens();
+    let autocomplete = detect_autocomplete_context(&app.search.query);
+
+    let quick_modifiers = [
+        ("from:", "from:"),
+        ("in:", "in:"),
+        ("on:", "on:"),
+        ("before:", "before:"),
+        ("after:", "after:"),
+        ("-exclude", "-"),
+        ("\"phrase\"", "\""),
+    ];
+
+    div()
+        .id("search-popover-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_search_dropdown(cx);
+            }),
+        )
+        .child(
+            div()
+                .v_flex()
+                .w_full()
+                .items_center()
+                .pt(TITLE_BAR_HEIGHT + px(42.))
+                .child(
+                    div()
+                        .id("search-popover-card")
+                        .v_flex()
+                        .w(px(520.))
+                        .max_h(px(460.))
+                        .p_3()
+                        .gap_2p5()
+                        .rounded(cx.theme().radius_lg)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().popover)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().h_flex().flex_wrap().items_center().gap_1().children(
+                                    quick_modifiers.into_iter().enumerate().map(
+                                        |(idx, (label, prefix))| {
+                                            div()
+                                                .id(("popover-mod-chip", idx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(cx.theme().secondary)
+                                                .border_1()
+                                                .border_color(cx.theme().border)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.insert_search_modifier(
+                                                            prefix, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    Label::new(label)
+                                                        .text_xs()
+                                                        .text_color(cx.theme().foreground),
+                                                )
+                                        },
+                                    ),
+                                ))
+                                .child(
+                                    Button::new("popover-submit-search-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Search")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_search(0, Some(window), cx);
+                                        })),
+                                ),
+                        )
+                        .when(!active_filters.is_empty(), |this| {
+                            this.child(div().h_flex().flex_wrap().items_center().gap_1().children(
+                                active_filters.into_iter().map(|(tok_idx, tok)| {
+                                    div()
+                                        .id(("popover-active-filter", tok_idx))
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(12.))
+                                        .bg(cx.theme().primary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_search_filter(tok_idx, window, cx);
+                                        }))
+                                        .child(
+                                            Label::new(tok.chip_label())
+                                                .text_xs()
+                                                .text_color(cx.theme().primary_foreground),
+                                        )
+                                        .child(icon(
+                                            AssetIconName::X,
+                                            10.,
+                                            cx.theme().primary_foreground,
+                                            cx,
+                                        ))
+                                }),
+                            ))
+                        })
+                        .map(|this| {
+                            if let Some(dropdown) = autocomplete
+                                .and_then(|ctx| render_autocomplete_dropdown(app, session, ctx, cx))
+                            {
+                                this.child(dropdown)
+                            } else {
+                                this.child(render_search_help(app, cx))
+                            }
+                        }),
+                ),
+        )
+}
+
+pub fn render_search_panel(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let parsed = parse_search_query(&app.search.query);
+    let active_filters = parsed.filter_tokens();
+    let tz = jiff::tz::TimeZone::system();
+    let today = jiff::ZonedDateTime::now().date();
+    let name_format = teammate_name_display(&app.preferences);
+    let military_time = use_military_time(&app.preferences);
+
+    div()
+        .v_flex()
+        .w(px(390.))
+        .h_full()
+        .flex_shrink_0()
+        .bg(cx.theme().background)
+        .border_l_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .h_flex()
+                .w_full()
+                .h(px(56.))
+                .px_4()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(
+                            AssetIconName::Search,
+                            15.,
+                            cx.theme().foreground,
+                            cx,
+                        ))
+                        .child(
+                            Label::new("Search Results")
+                                .text_base()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("rhs-edit-search-btn")
+                                .xsmall()
+                                .label("Edit")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_search(Some(window), cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("close-search-btn")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .child(icon(
+                                    AssetIconName::X,
+                                    15.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_search(cx);
+                                })),
+                        ),
+                ),
+        )
+        .when(
+            app.search.last_submitted_query.is_some() || !active_filters.is_empty(),
+            |this| {
+                this.child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .when_some(app.search.last_submitted_query.as_ref(), |this, q| {
+                            this.child(
+                                Label::new(format!("Query: {q}"))
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground),
+                            )
+                        })
+                        .when(!active_filters.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(active_filters.into_iter().map(
+                                        |(tok_idx, tok)| {
+                                            div()
+                                                .id(("search-active-filter", tok_idx))
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(12.))
+                                                .bg(cx.theme().primary)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.remove_search_filter(
+                                                            tok_idx, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    Label::new(tok.chip_label())
+                                                        .text_xs()
+                                                        .text_color(cx.theme().primary_foreground),
+                                                )
+                                                .child(icon(
+                                                    AssetIconName::X,
+                                                    10.,
+                                                    cx.theme().primary_foreground,
+                                                    cx,
+                                                ))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            },
+        )
+        .child(
+            div()
+                .id("search-results-scroll")
+                .v_flex()
+                .flex_1()
+                .min_h_0()
+                .track_scroll(&app.search.scroller)
+                .overflow_y_scrollbar()
+                .map(|this| {
+                    if app.search.is_loading && app.search.results.is_empty() {
+                        this.items_center()
+                            .justify_center()
+                            .py_8()
+                            .gap_2()
+                            .child(icon(
+                                AssetIconName::LoaderCircle,
+                                18.,
+                                cx.theme().muted_foreground,
+                                cx,
+                            ))
+                            .child(
+                                Label::new("Searching messages...")
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                    } else if let Some(err) = app.search.error.as_ref() {
+                        this.child(
+                            div()
+                                .v_flex()
+                                .m_4()
+                                .p_3()
+                                .gap_2()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().danger)
+                                .bg(cx.theme().secondary)
+                                .child(
+                                    Label::new(err.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    Button::new("retry-search-btn")
+                                        .xsmall()
+                                        .label("Retry")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_search(0, Some(window), cx);
+                                        })),
+                                ),
+                        )
+                    } else if !app.search.has_searched {
+                        this.child(render_search_help(app, cx))
+                    } else if app.search.results.is_empty() {
+                        this.items_center()
+                            .justify_center()
+                            .p_6()
+                            .gap_2()
+                            .child(icon(
+                                AssetIconName::Search,
+                                22.,
+                                cx.theme().muted_foreground,
+                                cx,
+                            ))
+                            .child(
+                                Label::new("No results found")
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                Label::new("Try different keywords or adjust your from:, in:, or date filters.")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                    } else {
+                        let count = app.search.results.len();
+                        let count_label = if app.search.has_more {
+                            format!("{count}+ results")
+                        } else if count == 1 {
+                            "1 result".to_string()
+                        } else {
+                            format!("{count} results")
+                        };
+
+                        this.p_3()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_1()
+                                    .child(
+                                        Label::new(count_label)
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().muted_foreground),
+                                    ),
+                            )
+                            .children(app.search.results.iter().enumerate().map(|(idx, item)| {
+                                render_search_result_card(
+                                    app,
+                                    session,
+                                    item,
+                                    idx,
+                                    &tz,
+                                    today,
+                                    name_format,
+                                    military_time,
+                                    cx,
+                                )
+                            }))
+                            .when(app.search.has_more, |this| {
+                                let next_page = app.search.page + 1;
+                                this.child(
+                                    div().pt_1().pb_3().child(
+                                        Button::new("load-more-search-btn")
+                                            .small()
+                                            .label(if app.search.is_loading {
+                                                "Loading..."
+                                            } else {
+                                                "Load more results"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if !this.search.is_loading {
+                                                    this.submit_search(next_page, Some(window), cx);
+                                                }
+                                            })),
+                                    ),
+                                )
+                            })
+                    }
+                }),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{
+        AutocompleteContext, DateModifier, SearchTokenKind, apply_autocomplete_suggestion,
+        detect_autocomplete_context, insert_modifier_prefix, matches_parsed_query,
+        parse_search_query, remove_token_at,
+    };
+    use crate::mattermost::{Channel, MattermostUser, Post};
+
+    fn sample_user(id: &str, username: &str, first: &str, last: &str) -> MattermostUser {
+        MattermostUser {
+            id: id.into(),
+            username: username.into(),
+            first_name: first.into(),
+            last_name: last.into(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_channel(id: &str, name: &str, display_name: &str, channel_type: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            name: name.into(),
+            display_name: display_name.into(),
+            channel_type: channel_type.into(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_post(
+        id: &str,
+        user_id: &str,
+        channel_id: &str,
+        create_at: i64,
+        message: &str,
+    ) -> Post {
+        Post {
+            id: id.into(),
+            user_id: user_id.into(),
+            channel_id: channel_id.into(),
+            create_at,
+            message: message.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parse_search_query_handles_all_modifiers_phrases_and_exclusions() {
+        let q = r#"from:@alice -in:off-topic on:2026-12-01 before:2026-12-31 after:2026-11-01 "deploy fix" -rollback #release warn*"#;
+        let parsed = parse_search_query(q);
+        assert_eq!(parsed.tokens.len(), 9);
+        assert_eq!(
+            parsed.tokens[0].kind,
+            SearchTokenKind::From {
+                value: "alice".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[1].kind,
+            SearchTokenKind::In {
+                value: "off-topic".into(),
+                negated: true
+            }
+        );
+        assert_eq!(
+            parsed.tokens[2].kind,
+            SearchTokenKind::On {
+                date: "2026-12-01".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[3].kind,
+            SearchTokenKind::Before {
+                date: "2026-12-31".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[4].kind,
+            SearchTokenKind::After {
+                date: "2026-11-01".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[5].kind,
+            SearchTokenKind::Phrase {
+                value: "deploy fix".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[6].kind,
+            SearchTokenKind::Term {
+                value: "rollback".into(),
+                negated: true
+            }
+        );
+        assert_eq!(
+            parsed.tokens[7].kind,
+            SearchTokenKind::Hashtag {
+                value: "release".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.tokens[8].kind,
+            SearchTokenKind::Term {
+                value: "warn*".into(),
+                negated: false
+            }
+        );
+        assert_eq!(
+            parsed.positive_terms(),
+            vec!["deploy fix", "#release", "warn"]
+        );
+    }
+
+    #[test]
+    fn query_manipulation_and_autocomplete_detection() {
+        assert_eq!(
+            detect_autocomplete_context("deploy from:ali"),
+            Some(AutocompleteContext::From {
+                prefix: "ali".into(),
+                negated: false
+            })
+        );
+        assert_eq!(
+            detect_autocomplete_context("-in:town"),
+            Some(AutocompleteContext::In {
+                prefix: "town".into(),
+                negated: true
+            })
+        );
+        assert_eq!(
+            detect_autocomplete_context("after:2026-12"),
+            Some(AutocompleteContext::Date {
+                modifier: DateModifier::After,
+                prefix: "2026-12".into(),
+                negated: false
+            })
+        );
+        assert_eq!(detect_autocomplete_context("from:alice "), None);
+
+        assert_eq!(
+            apply_autocomplete_suggestion("deploy from:ali", "from:alice"),
+            "deploy from:alice "
+        );
+        assert_eq!(insert_modifier_prefix("deploy", "in:"), "deploy in:");
+        assert_eq!(
+            remove_token_at("from:alice deploy in:town-square", 0),
+            "deploy in:town-square"
+        );
+    }
+
+    #[test]
+    fn matches_parsed_query_enforces_from_in_dates_exclusions_and_or() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let mut users = HashMap::new();
+        users.insert("u1".into(), sample_user("u1", "alice", "Alice", "Smith"));
+        users.insert("u2".into(), sample_user("u2", "bob", "Bob", "Jones"));
+
+        let mut channels = HashMap::new();
+        channels.insert(
+            "c1".into(),
+            sample_channel("c1", "town-square", "Town Square", "O"),
+        );
+        channels.insert("c2".into(), sample_channel("c2", "u1__u2", "", "D"));
+
+        let dec_10 = jiff::civil::date(2026, 12, 10)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        let dec_15 = jiff::civil::date(2026, 12, 15)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let p1 = sample_post("p1", "u1", "c1", dec_10, "Deploy fix for #release");
+        let p2 = sample_post("p2", "u2", "c2", dec_15, "Rollback planned tomorrow");
+
+        let q1 = parse_search_query("from:alice in:town-square on:2026-12-10 \"Deploy fix\"");
+        assert!(matches_parsed_query(
+            &p1, &q1, &users, &channels, "u2", &tz, false
+        ));
+        assert!(!matches_parsed_query(
+            &p2, &q1, &users, &channels, "u2", &tz, false
+        ));
+
+        let q_dates = parse_search_query("after:2026-12-09 before:2026-12-12 -rollback");
+        assert!(matches_parsed_query(
+            &p1, &q_dates, &users, &channels, "u2", &tz, false
+        ));
+        assert!(!matches_parsed_query(
+            &p2, &q_dates, &users, &channels, "u2", &tz, false
+        ));
+
+        let q_dm = parse_search_query("in:@alice");
+        assert!(matches_parsed_query(
+            &p2, &q_dm, &users, &channels, "u2", &tz, false
+        ));
+
+        let q_or = parse_search_query("missingword rollback");
+        assert!(!matches_parsed_query(
+            &p2, &q_or, &users, &channels, "u2", &tz, false
+        ));
+        assert!(matches_parsed_query(
+            &p2, &q_or, &users, &channels, "u2", &tz, true
+        ));
+    }
+}
