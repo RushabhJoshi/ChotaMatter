@@ -13,10 +13,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::LoginApp;
+use crate::composer::{ComposerTarget, render_composer, render_post_priority_badge};
 use crate::icons::{icon, icon_filled};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
-    Post, Preference, SidebarChannelItem, SidebarChannelKind, is_crt_enabled,
+    Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind, is_crt_enabled,
     teammate_name_display, use_military_time,
 };
 use crate::sidebar::{GOLD_STAR, status_color};
@@ -102,6 +103,7 @@ pub enum TimelineRow {
         files: Vec<FileInfo>,
         attachments: Vec<MessageAttachment>,
         reactions: Vec<GroupedReaction>,
+        priority: Option<PostPriorityMetadata>,
     },
 }
 
@@ -585,6 +587,7 @@ pub fn build_timeline_rows_with_tz(
             .as_ref()
             .map(|m| m.files.clone())
             .unwrap_or_default();
+        let priority = post.metadata.as_ref().and_then(|m| m.priority.clone());
         let attachments = post.attachments();
         let reactions = group_reactions(post, &current_user.id);
         let is_edited = post.edit_at > post.create_at && post.delete_at == 0;
@@ -613,6 +616,7 @@ pub fn build_timeline_rows_with_tz(
             files,
             attachments,
             reactions,
+            priority,
         });
 
         prev_post_id = Some(post.id.clone());
@@ -1180,6 +1184,7 @@ fn render_post_row_element(
     files: &[FileInfo],
     attachments: &[MessageAttachment],
     reactions: &[GroupedReaction],
+    priority: Option<&PostPriorityMetadata>,
     show_thread_chip: bool,
     app_weak: Option<WeakEntity<LoginApp>>,
     is_last: bool,
@@ -1294,7 +1299,11 @@ fn render_post_row_element(
                                                 .text_color(rgb(PIN_BADGE_COLOR)),
                                         ),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                priority.and_then(|p| render_post_priority_badge(p, cx)),
+                                |this, badge| this.child(badge),
+                            ),
                     )
                 })
                 .when_some(reply_context, |this, reply| {
@@ -1645,6 +1654,7 @@ fn render_timeline_row(
             files,
             attachments,
             reactions,
+            priority,
             ..
         } => render_post_row_element(
             post_id,
@@ -1663,6 +1673,7 @@ fn render_timeline_row(
             files,
             attachments,
             reactions,
+            priority.as_ref(),
             true,
             Some(app_weak.clone()),
             is_last,
@@ -1705,6 +1716,7 @@ fn render_thread_panel(
             .as_ref()
             .map(|m| m.files.clone())
             .unwrap_or_default();
+        let priority = post.metadata.as_ref().and_then(|m| m.priority.as_ref());
         let attachments = post.attachments();
         let reactions = group_reactions(post, &session.user.id);
         let is_edited = post.edit_at > post.create_at && post.delete_at == 0;
@@ -1727,6 +1739,7 @@ fn render_thread_panel(
             &files,
             &attachments,
             &reactions,
+            priority,
             false,
             None,
             idx + 1 == total,
@@ -1870,6 +1883,16 @@ fn render_thread_panel(
                 })
                 .children(post_elements),
         )
+        .child(render_composer(
+            app,
+            &app.thread_composer,
+            ComposerTarget::Thread {
+                channel_id: thread.channel_id.clone(),
+                root_id: thread.root_post_id.clone(),
+            },
+            "Reply to this thread...",
+            cx,
+        ))
 }
 
 pub fn render_chat_session(
@@ -2072,7 +2095,16 @@ pub fn render_chat_session(
                         })
                     }
                 }),
-        );
+        )
+        .child(render_composer(
+            app,
+            &app.channel_composer,
+            ComposerTarget::Channel {
+                channel_id: channel_id.clone(),
+            },
+            &format!("Write to {}", item.display_name),
+            cx,
+        ));
 
     div()
         .h_flex()

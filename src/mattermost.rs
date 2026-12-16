@@ -369,6 +369,16 @@ pub struct PostEmbed {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct PostPriorityMetadata {
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub requested_ack: bool,
+    #[serde(default)]
+    pub persistent_notifications: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PostMetadata {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -377,6 +387,39 @@ pub struct PostMetadata {
     pub reactions: Vec<Reaction>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub embeds: Vec<PostEmbed>,
+    #[serde(default)]
+    pub priority: Option<PostPriorityMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CreatePostMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<PostPriorityMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CreatePostRequest {
+    pub channel_id: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<CreatePostMetadata>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FileUploadResponse {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_infos: Vec<FileInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct CustomEmoji {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1015,6 +1058,77 @@ pub fn update_sidebar_category(
         category.id
     );
     auth_put_json(session, &path, category)
+}
+
+pub fn create_post(session: &LoginSuccess, request: &CreatePostRequest) -> Result<Post, String> {
+    auth_post_json(session, "/api/v4/posts", request)
+}
+
+pub fn fetch_custom_emojis(session: &LoginSuccess) -> Result<Vec<CustomEmoji>, String> {
+    auth_get_json(session, "/api/v4/emoji?page=0&per_page=100")
+}
+
+pub(crate) fn build_multipart_file_body(
+    boundary: &str,
+    channel_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"channel_id\"\r\n\r\n{channel_id}\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+pub fn upload_file(
+    session: &LoginSuccess,
+    channel_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<FileInfo, String> {
+    let token = require_token(session)?;
+    let boundary = format!(
+        "----MattermostUploadBoundary{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let body = build_multipart_file_body(&boundary, channel_id, filename, bytes);
+    let url = format!("{}/api/v4/files", session.server_url);
+    let agent = build_agent();
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send(&body[..])
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    let parsed: FileUploadResponse = parse_json_response(response)?;
+    parsed
+        .file_infos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Server did not return uploaded file metadata.".to_string())
 }
 
 pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadResult, String> {
@@ -1981,5 +2095,63 @@ mod tests {
         }];
         assert!(use_military_time(&prefs));
         assert!(!use_military_time(&[]));
+    }
+
+    #[test]
+    fn create_post_request_serializes_priority_files_and_root_id() {
+        let req = CreatePostRequest {
+            channel_id: "ch1".into(),
+            message: "Server alert".into(),
+            root_id: Some("root1".into()),
+            file_ids: vec!["f1".into(), "f2".into()],
+            metadata: Some(CreatePostMetadata {
+                priority: Some(PostPriorityMetadata {
+                    priority: "urgent".into(),
+                    requested_ack: true,
+                    persistent_notifications: true,
+                }),
+            }),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["channel_id"], "ch1");
+        assert_eq!(json["root_id"], "root1");
+        assert_eq!(json["file_ids"], serde_json::json!(["f1", "f2"]));
+        assert_eq!(json["metadata"]["priority"]["priority"], "urgent");
+        assert_eq!(json["metadata"]["priority"]["requested_ack"], true);
+        assert_eq!(
+            json["metadata"]["priority"]["persistent_notifications"],
+            true
+        );
+    }
+
+    #[test]
+    fn file_upload_response_and_custom_emoji_deserialize() {
+        let upload_raw = r#"{
+            "file_infos": [{
+                "id": "file123",
+                "name": "report.pdf",
+                "extension": "pdf",
+                "size": 2048,
+                "mime_type": "application/pdf"
+            }]
+        }"#;
+        let parsed: FileUploadResponse = serde_json::from_str(upload_raw).unwrap();
+        assert_eq!(parsed.file_infos.len(), 1);
+        assert_eq!(parsed.file_infos[0].id, "file123");
+        assert_eq!(parsed.file_infos[0].name, "report.pdf");
+
+        let emoji_raw = r#"[{"id":"e1","name":"shipit"}]"#;
+        let emojis: Vec<CustomEmoji> = serde_json::from_str(emoji_raw).unwrap();
+        assert_eq!(emojis[0].name, "shipit");
+    }
+
+    #[test]
+    fn build_multipart_file_body_contains_channel_and_file_parts() {
+        let body = build_multipart_file_body("bound1", "ch1", "hello\"world.txt", b"abc");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--bound1\r\n"));
+        assert!(text.contains("name=\"channel_id\"\r\n\r\nch1\r\n"));
+        assert!(text.contains("filename=\"hello_world.txt\""));
+        assert!(text.contains("abc\r\n--bound1--\r\n"));
     }
 }

@@ -1,4 +1,5 @@
 mod chat;
+mod composer;
 mod icons;
 mod mattermost;
 mod sidebar;
@@ -43,6 +44,12 @@ pub(crate) struct LoginApp {
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) active_thread: Option<chat::ActiveThreadState>,
+    pub(crate) channel_composer: composer::ComposerState,
+    pub(crate) thread_composer: composer::ComposerState,
+    pub(crate) channel_composer_key: Option<String>,
+    pub(crate) thread_composer_key: Option<String>,
+    pub(crate) composer_drafts: HashMap<String, composer::ComposerDraft>,
+    pub(crate) custom_emojis: Vec<mattermost::CustomEmoji>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,12 +71,44 @@ impl LoginApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Find channels or DMs..."));
         let message_scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let channel_composer = composer::ComposerState::new("Write a message...", window, cx);
+        let thread_composer = composer::ComposerState::new("Reply to this thread...", window, cx);
 
         let subscriptions = vec![
             cx.subscribe_in(&server_input, window, Self::on_input_event),
             cx.subscribe_in(&login_id_input, window, Self::on_input_event),
             cx.subscribe_in(&password_input, window, Self::on_input_event),
             cx.subscribe_in(&filter_input, window, Self::on_filter_event),
+            cx.subscribe_in(
+                &channel_composer.input,
+                window,
+                Self::on_channel_composer_event,
+            ),
+            cx.subscribe_in(
+                &thread_composer.input,
+                window,
+                Self::on_thread_composer_event,
+            ),
+            cx.subscribe_in(
+                &channel_composer.emoji_query_input,
+                window,
+                Self::on_channel_emoji_query_event,
+            ),
+            cx.subscribe_in(
+                &thread_composer.emoji_query_input,
+                window,
+                Self::on_thread_emoji_query_event,
+            ),
+            cx.subscribe_in(
+                &channel_composer.gif_query_input,
+                window,
+                Self::on_channel_gif_query_event,
+            ),
+            cx.subscribe_in(
+                &thread_composer.gif_query_input,
+                window,
+                Self::on_thread_gif_query_event,
+            ),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
         ];
 
@@ -96,6 +135,12 @@ impl LoginApp {
             active_timeline: Arc::new(Vec::new()),
             message_scroller,
             active_thread: None,
+            channel_composer,
+            thread_composer,
+            channel_composer_key: None,
+            thread_composer_key: None,
+            composer_drafts: HashMap::new(),
+            custom_emojis: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -229,6 +274,7 @@ impl LoginApp {
                             this.selected_channel_id = None;
                             this.rebuild_active_timeline(false, cx);
                         }
+                        this.load_custom_emojis(cx);
                     }
                     Err(err) => {
                         this.sidebar_error = Some(err.into());
@@ -788,6 +834,677 @@ impl LoginApp {
             .update(cx, |s, cx| s.scroll_to_end(cx));
     }
 
+    fn load_custom_emojis(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_custom_emojis(&session) })
+                .await;
+            if let Ok(emojis) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.custom_emojis = emojis;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn composer_for(&self, target: &composer::ComposerTarget) -> &composer::ComposerState {
+        if target.is_thread() {
+            &self.thread_composer
+        } else {
+            &self.channel_composer
+        }
+    }
+
+    fn composer_for_mut(
+        &mut self,
+        target: &composer::ComposerTarget,
+    ) -> &mut composer::ComposerState {
+        if target.is_thread() {
+            &mut self.thread_composer
+        } else {
+            &mut self.channel_composer
+        }
+    }
+
+    fn on_channel_composer_event(
+        &mut self,
+        _state: &Entity<gpui_kit::component::input::TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } => {
+                if let Some(channel_id) = self.selected_channel_id.clone() {
+                    let target = composer::ComposerTarget::Channel { channel_id };
+                    self.send_composer_message(target, window, cx);
+                }
+            }
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: true,
+            } => {
+                self.channel_composer.handle_shift_enter(window, cx);
+                cx.notify();
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }
+    }
+
+    fn on_thread_composer_event(
+        &mut self,
+        _state: &Entity<gpui_kit::component::input::TextareaState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } => {
+                if let Some(thread) = &self.active_thread {
+                    let target = composer::ComposerTarget::Thread {
+                        channel_id: thread.channel_id.clone(),
+                        root_id: thread.root_post_id.clone(),
+                    };
+                    self.send_composer_message(target, window, cx);
+                }
+            }
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: true,
+            } => {
+                self.thread_composer.handle_shift_enter(window, cx);
+                cx.notify();
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        }
+    }
+
+    fn on_channel_emoji_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.channel_composer.emoji_query = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_thread_emoji_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.thread_composer.emoji_query = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_channel_gif_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            let query = state.read(cx).value().to_string();
+            self.update_gif_query(false, query, cx);
+        }
+    }
+
+    fn on_thread_gif_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            let query = state.read(cx).value().to_string();
+            self.update_gif_query(true, query, cx);
+        }
+    }
+
+    fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
+        {
+            let comp = if is_thread {
+                &mut self.thread_composer
+            } else {
+                &mut self.channel_composer
+            };
+            comp.gif_query = query.clone();
+            comp.gif_error = None;
+            if !composer::has_giphy_api_key() {
+                comp.gif_results = composer::filter_curated_gifs(&query);
+                cx.notify();
+                return;
+            }
+            comp.gif_loading = true;
+        }
+        cx.notify();
+
+        let expected_query = query.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { composer::search_gifs(&query) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let comp = if is_thread {
+                    &mut this.thread_composer
+                } else {
+                    &mut this.channel_composer
+                };
+                if comp.gif_query != expected_query {
+                    return;
+                }
+                comp.gif_loading = false;
+                match result {
+                    Ok(items) => {
+                        comp.gif_results = items;
+                        comp.gif_error = None;
+                    }
+                    Err(err) => {
+                        comp.gif_results = composer::filter_curated_gifs(&expected_query);
+                        comp.gif_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_composer_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_channel_key = self
+            .selected_channel_id
+            .as_ref()
+            .map(|id| format!("channel:{id}"));
+        if self.channel_composer_key != next_channel_key {
+            if let Some(prev_key) = self.channel_composer_key.take() {
+                let draft = self.channel_composer.to_draft(cx);
+                self.composer_drafts.insert(prev_key, draft);
+            }
+            if let Some(new_key) = next_channel_key.clone() {
+                let draft = self.composer_drafts.remove(&new_key);
+                self.channel_composer.apply_draft(draft, window, cx);
+                self.channel_composer_key = Some(new_key);
+            }
+        }
+
+        let next_thread_key = self
+            .active_thread
+            .as_ref()
+            .map(|t| format!("thread:{}", t.root_post_id));
+        if self.thread_composer_key != next_thread_key {
+            if let Some(prev_key) = self.thread_composer_key.take() {
+                let draft = self.thread_composer.to_draft(cx);
+                self.composer_drafts.insert(prev_key, draft);
+            }
+            if let Some(new_key) = next_thread_key.clone() {
+                let draft = self.composer_drafts.remove(&new_key);
+                self.thread_composer.apply_draft(draft, window, cx);
+                self.thread_composer_key = Some(new_key);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_composer_formatting(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.show_formatting = !comp.show_formatting;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_composer_format(
+        &mut self,
+        target: &composer::ComposerTarget,
+        action: composer::FormatAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.apply_format(action, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_composer_popover(
+        &mut self,
+        target: &composer::ComposerTarget,
+        popover: composer::ComposerPopover,
+        cx: &mut Context<Self>,
+    ) {
+        let is_thread = target.is_thread();
+        let comp = self.composer_for_mut(target);
+        let opening_gif = match (comp.active_popover, popover) {
+            (Some(curr), next) if curr == next => {
+                comp.active_popover = None;
+                false
+            }
+            _ => {
+                comp.active_popover = Some(popover);
+                matches!(
+                    popover,
+                    composer::ComposerPopover::EmojiGif(composer::PickerTab::Gif)
+                )
+            }
+        };
+        let query = comp.gif_query.clone();
+        cx.notify();
+        if opening_gif && composer::has_giphy_api_key() {
+            self.update_gif_query(is_thread, query, cx);
+        }
+    }
+
+    pub(crate) fn close_composer_popover(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_for_mut(target).active_popover = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_composer_picker_tab(
+        &mut self,
+        target: &composer::ComposerTarget,
+        tab: composer::PickerTab,
+        cx: &mut Context<Self>,
+    ) {
+        let is_thread = target.is_thread();
+        let comp = self.composer_for_mut(target);
+        comp.active_popover = Some(composer::ComposerPopover::EmojiGif(tab));
+        let query = comp.gif_query.clone();
+        cx.notify();
+        if tab == composer::PickerTab::Gif && composer::has_giphy_api_key() {
+            self.update_gif_query(is_thread, query, cx);
+        }
+    }
+
+    pub(crate) fn set_composer_priority(
+        &mut self,
+        target: &composer::ComposerTarget,
+        level: composer::MessagePriorityLevel,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.priority.level = level;
+        if level == composer::MessagePriorityLevel::Standard {
+            comp.priority.requested_ack = false;
+            comp.priority.persistent_notifications = false;
+        } else if level != composer::MessagePriorityLevel::Urgent {
+            comp.priority.persistent_notifications = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_composer_ack(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.priority.requested_ack = !comp.priority.requested_ack;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_composer_persistent(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.priority.persistent_notifications = !comp.priority.persistent_notifications;
+        cx.notify();
+    }
+
+    pub(crate) fn reset_composer_priority(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_for_mut(target).priority.reset();
+        cx.notify();
+    }
+
+    pub(crate) fn set_emoji_category(
+        &mut self,
+        target: &composer::ComposerTarget,
+        category: Option<composer::EmojiCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_for_mut(target).emoji_category = category;
+        cx.notify();
+    }
+
+    pub(crate) fn insert_composer_emoji(
+        &mut self,
+        target: &composer::ComposerTarget,
+        glyph: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let comp = self.composer_for_mut(target);
+        comp.insert_text_at_cursor(&format!("{glyph} "), window, cx);
+        comp.active_popover = None;
+        cx.notify();
+    }
+
+    pub(crate) fn insert_composer_gif(
+        &mut self,
+        target: &composer::ComposerTarget,
+        title: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snippet = format!("![{title}]({url}) ");
+        let comp = self.composer_for_mut(target);
+        comp.insert_text_at_cursor(&snippet, window, cx);
+        comp.active_popover = None;
+        cx.notify();
+    }
+
+    pub(crate) fn insert_composer_gif_url(
+        &mut self,
+        target: &composer::ComposerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_url = self
+            .composer_for(target)
+            .gif_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw_url.is_empty() {
+            return;
+        }
+        let snippet = format!("![GIF]({raw_url}) ");
+        let comp = self.composer_for_mut(target);
+        comp.gif_url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        comp.insert_text_at_cursor(&snippet, window, cx);
+        comp.active_popover = None;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_composer_attachment(
+        &mut self,
+        target: &composer::ComposerTarget,
+        local_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_for_mut(target)
+            .attachments
+            .retain(|a| a.local_id != local_id);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_composer_error(
+        &mut self,
+        target: &composer::ComposerTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_for_mut(target).error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn pick_and_upload_files(
+        &mut self,
+        target: composer::ComposerTarget,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+
+        let channel_id = target.channel_id().to_string();
+        let is_thread = target.is_thread();
+        let target_key = target.draft_key();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            for path in paths {
+                let filename = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                let bytes_res = std::fs::read(&path);
+                let size_bytes = bytes_res.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+
+                let local_id = {
+                    let mut allocated = None;
+                    let _ = this.update(cx, |this, cx| {
+                        let current_key = if is_thread {
+                            this.thread_composer_key.as_deref()
+                        } else {
+                            this.channel_composer_key.as_deref()
+                        };
+                        if current_key != Some(target_key.as_str()) {
+                            return;
+                        }
+                        let comp = if is_thread {
+                            &mut this.thread_composer
+                        } else {
+                            &mut this.channel_composer
+                        };
+                        let id = comp.alloc_attachment_id();
+                        let status = match &bytes_res {
+                            Ok(_) => composer::AttachmentStatus::Uploading,
+                            Err(err) => composer::AttachmentStatus::Failed(err.to_string()),
+                        };
+                        comp.attachments.push(composer::PendingAttachment {
+                            local_id: id,
+                            filename: filename.clone(),
+                            size_bytes,
+                            status,
+                        });
+                        allocated = Some(id);
+                        cx.notify();
+                    });
+                    allocated
+                };
+
+                let (Some(local_id), Ok(bytes)) = (local_id, bytes_res) else {
+                    continue;
+                };
+
+                let session_clone = session.clone();
+                let ch_clone = channel_id.clone();
+                let fname_clone = filename.clone();
+                let upload_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        mattermost::upload_file(&session_clone, &ch_clone, &fname_clone, &bytes)
+                    })
+                    .await;
+
+                let _ = this.update(cx, |this, cx| {
+                    let current_key = if is_thread {
+                        this.thread_composer_key.as_deref()
+                    } else {
+                        this.channel_composer_key.as_deref()
+                    };
+                    let attachments = if current_key == Some(target_key.as_str()) {
+                        if is_thread {
+                            &mut this.thread_composer.attachments
+                        } else {
+                            &mut this.channel_composer.attachments
+                        }
+                    } else if let Some(draft) = this.composer_drafts.get_mut(&target_key) {
+                        &mut draft.attachments
+                    } else {
+                        return;
+                    };
+
+                    if let Some(att) = attachments.iter_mut().find(|a| a.local_id == local_id) {
+                        att.status = match upload_res {
+                            Ok(info) => composer::AttachmentStatus::Uploaded(info),
+                            Err(err) => composer::AttachmentStatus::Failed(err),
+                        };
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn send_composer_message(
+        &mut self,
+        target: composer::ComposerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let is_thread = target.is_thread();
+        let target_key = target.draft_key();
+        let (message, file_ids, priority_meta) = {
+            let comp = self.composer_for(&target);
+            if !comp.can_send(cx) {
+                return;
+            }
+            (
+                comp.input.read(cx).value().to_string(),
+                comp.uploaded_file_ids(),
+                comp.priority.to_post_metadata(),
+            )
+        };
+
+        {
+            let comp = self.composer_for_mut(&target);
+            comp.is_sending = true;
+            comp.error = None;
+            comp.active_popover = None;
+        }
+        cx.notify();
+
+        let request = mattermost::CreatePostRequest {
+            channel_id: target.channel_id().to_string(),
+            message,
+            root_id: target.root_id().map(str::to_string),
+            file_ids,
+            metadata: priority_meta.map(|p| mattermost::CreatePostMetadata { priority: Some(p) }),
+        };
+
+        let entity = cx.entity().downgrade();
+        let channel_id = target.channel_id().to_string();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { mattermost::create_post(&session, &request) })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        let current_key = if is_thread {
+                            this.thread_composer_key.as_deref()
+                        } else {
+                            this.channel_composer_key.as_deref()
+                        };
+
+                        match result {
+                            Ok(post) => {
+                                if current_key == Some(target_key.as_str()) {
+                                    if is_thread {
+                                        this.thread_composer.clear_after_send(window, cx);
+                                    } else {
+                                        this.channel_composer.clear_after_send(window, cx);
+                                    }
+                                }
+                                this.composer_drafts.remove(&target_key);
+
+                                let mut post_list = mattermost::PostList::default();
+                                post_list.order.push(post.id.clone());
+                                post_list.posts.insert(post.id.clone(), post.clone());
+
+                                let payload = mattermost::ChannelPostsPayload {
+                                    post_list,
+                                    users: HashMap::new(),
+                                    stats: None,
+                                };
+                                let cache = this.chat_caches.entry(channel_id.clone()).or_default();
+                                chat::merge_posts_into_cache(cache, payload, true);
+
+                                if let Some(thread) = this.active_thread.as_mut()
+                                    && thread.channel_id == channel_id
+                                    && (post.root_id == thread.root_post_id
+                                        || post.id == thread.root_post_id)
+                                {
+                                    if !thread.posts_by_id.contains_key(&post.id) {
+                                        thread.chronological_ids.push(post.id.clone());
+                                    }
+                                    thread.posts_by_id.insert(post.id.clone(), post);
+                                    thread.chronological_ids.sort_by(|a, b| {
+                                        let pa = &thread.posts_by_id[a];
+                                        let pb = &thread.posts_by_id[b];
+                                        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+                                    });
+                                }
+
+                                if this.selected_channel_id.as_deref() == Some(channel_id.as_str())
+                                {
+                                    this.rebuild_active_timeline(true, cx);
+                                    this.scroll_chat_to_bottom(cx);
+                                }
+                            }
+                            Err(err) => {
+                                if current_key == Some(target_key.as_str()) {
+                                    let comp = if is_thread {
+                                        &mut this.thread_composer
+                                    } else {
+                                        &mut this.channel_composer
+                                    };
+                                    comp.is_sending = false;
+                                    comp.error = Some(err);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session = None;
         self.error_message = None;
@@ -803,6 +1520,12 @@ impl LoginApp {
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
+        self.channel_composer_key = None;
+        self.thread_composer_key = None;
+        self.composer_drafts.clear();
+        self.custom_emojis.clear();
+        self.channel_composer.clear_after_send(window, cx);
+        self.thread_composer.clear_after_send(window, cx);
         self.filter_query.clear();
         self.unread_only = false;
         self.filter_input
@@ -1012,11 +1735,45 @@ impl LoginApp {
 }
 
 impl Render for LoginApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.session.is_some() {
+            self.sync_composer_drafts(window, cx);
+        }
+
         div()
             .v_flex()
             .size_full()
             .bg(cx.theme().secondary)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.session.is_none() {
+                    return;
+                }
+                let ks = &event.keystroke;
+                if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
+                    let thread_focused = this.active_thread.is_some()
+                        && this
+                            .thread_composer
+                            .input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window);
+                    if thread_focused {
+                        this.thread_composer.show_formatting =
+                            !this.thread_composer.show_formatting;
+                    } else {
+                        this.channel_composer.show_formatting =
+                            !this.channel_composer.show_formatting;
+                    }
+                    cx.notify();
+                } else if ks.key == "escape"
+                    && (this.channel_composer.active_popover.is_some()
+                        || this.thread_composer.active_popover.is_some())
+                {
+                    this.channel_composer.active_popover = None;
+                    this.thread_composer.active_popover = None;
+                    cx.notify();
+                }
+            }))
             .child(self.render_title_bar(cx))
             .map(|this| match &self.session {
                 Some(session) => {
