@@ -92,6 +92,7 @@ pub enum TimelineRow {
     },
     Post {
         post_id: String,
+        root_id: String,
         author_name: String,
         author_initials: String,
         author_is_bot: bool,
@@ -550,10 +551,13 @@ pub fn build_timeline_rows_with_tz(
 
         let consecutive = !prev_had_intervening_separator
             && prev_post.is_some_and(|prev| {
+                let same_thread_as_prev = prev.id == post.root_id
+                    || (!post.root_id.is_empty() && prev.root_id == post.root_id)
+                    || (post.root_id.is_empty() && prev.root_id.is_empty());
                 prev.user_id == post.user_id
                     && !prev.user_id.is_empty()
                     && (post.create_at - prev.create_at).abs() <= POST_COLLAPSE_TIMEOUT_MS
-                    && prev.root_id == post.root_id
+                    && same_thread_as_prev
                     && !post.is_from_webhook()
                     && !prev.is_from_webhook()
                     && !prev.is_system()
@@ -605,6 +609,7 @@ pub fn build_timeline_rows_with_tz(
 
         rows.push(TimelineRow::Post {
             post_id: post.id.clone(),
+            root_id: post.root_id.clone(),
             author_name,
             author_initials,
             author_is_bot,
@@ -1315,6 +1320,7 @@ fn render_post_message_body(
 #[allow(clippy::too_many_arguments)]
 fn render_post_row_element(
     post_id: &str,
+    root_id: &str,
     author_name: &str,
     author_initials: &str,
     author_is_bot: bool,
@@ -1332,16 +1338,26 @@ fn render_post_row_element(
     attachments: &[MessageAttachment],
     reactions: &[GroupedReaction],
     priority: Option<&PostPriorityMetadata>,
+    allow_reply_action: bool,
     show_thread_chip: bool,
     app_weak: Option<WeakEntity<LoginApp>>,
     is_last: bool,
     cx: &App,
 ) -> AnyElement {
     let post_id_owned = post_id.to_string();
+    let is_inline_reply = allow_reply_action && !root_id.is_empty();
+    let thread_root_id = if root_id.is_empty() {
+        post_id.to_string()
+    } else {
+        root_id.to_string()
+    };
     let row_id = SharedString::from(format!("chat-post-{post_id}"));
+    let row_group = SharedString::from(format!("post-row-{post_id}"));
 
     div()
         .id(row_id)
+        .group(row_group.clone())
+        .relative()
         .h_flex()
         .w_full()
         .min_w_0()
@@ -1453,76 +1469,109 @@ fn render_post_row_element(
                             ),
                     )
                 })
-                .when_some(reply_context, |this, reply| {
-                    this.child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .mb_1()
-                            .pl_2()
-                            .border_l_2()
-                            .border_color(cx.theme().border)
-                            .child(icon(
-                                AssetIconName::CornerDownRight,
-                                12.,
-                                cx.theme().muted_foreground,
-                                cx,
-                            ))
-                            .child(
-                                Label::new(format!("Replying to {}", reply.root_author_name))
-                                    .text_xs()
-                                    .font_medium()
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .when(is_inline_reply, |this| {
+                            this.mt_0p5()
+                                .pl_2p5()
+                                .border_l_2()
+                                .border_color(cx.theme().muted_foreground.opacity(0.45))
+                        })
+                        .when_some(reply_context, |this, reply| {
+                            let reply_root_id = reply.root_id.clone();
+                            let weak = app_weak.clone();
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("reply-context-{post_id}")))
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .mb_1()
+                                    .pr_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .when(allow_reply_action, |this| {
+                                        this.cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(weak) = &weak {
+                                                    let _ = weak.update(cx, |app, cx| {
+                                                        app.open_thread(
+                                                            reply_root_id.clone(),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            })
+                                    })
+                                    .child(icon(
+                                        AssetIconName::CornerDownRight,
+                                        12.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Label::new(format!(
+                                            "Replying to {}",
+                                            reply.root_author_name
+                                        ))
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .when(!reply.root_snippet.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(reply.root_snippet.clone()),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(is_deleted, |this| {
+                            this.child(
+                                Label::new("(message deleted)")
+                                    .text_sm()
+                                    .italic()
                                     .text_color(cx.theme().muted_foreground),
                             )
-                            .when(!reply.root_snippet.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(reply.root_snippet.clone()),
-                                )
-                            }),
-                    )
-                })
-                .when(is_deleted, |this| {
-                    this.child(
-                        Label::new("(message deleted)")
-                            .text_sm()
-                            .italic()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .when(!is_deleted && !message.trim().is_empty(), |this| {
-                    this.child(render_post_message_body(
-                        post_id,
-                        message,
-                        is_expanded,
-                        app_weak.as_ref(),
-                        cx,
-                    ))
-                })
-                .when(is_edited, |this| {
-                    this.child(
-                        Label::new("(edited)")
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                })
-                .when(!files.is_empty(), |this| {
-                    this.child(render_file_chips(files, cx))
-                })
-                .when(!attachments.is_empty(), |this| {
-                    this.child(render_message_attachments(attachments, cx))
-                })
-                .when(!reactions.is_empty(), |this| {
-                    this.child(render_reactions(reactions, cx))
-                })
+                        })
+                        .when(!is_deleted && !message.trim().is_empty(), |this| {
+                            this.child(render_post_message_body(
+                                post_id,
+                                message,
+                                is_expanded,
+                                app_weak.as_ref(),
+                                cx,
+                            ))
+                        })
+                        .when(is_edited, |this| {
+                            this.child(
+                                Label::new("(edited)")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        })
+                        .when(!files.is_empty(), |this| {
+                            this.child(render_file_chips(files, cx))
+                        })
+                        .when(!attachments.is_empty(), |this| {
+                            this.child(render_message_attachments(attachments, cx))
+                        })
+                        .when(!reactions.is_empty(), |this| {
+                            this.child(render_reactions(reactions, cx))
+                        }),
+                )
                 .when(show_thread_chip && reply_count > 0, |this| {
                     let reply_label = if reply_count == 1 {
                         "1 reply".to_string()
@@ -1558,16 +1607,73 @@ fn render_post_row_element(
                                     .font_medium()
                                     .text_color(cx.theme().primary),
                             )
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 if let Some(weak) = &weak {
                                     let _ = weak.update(cx, |app, cx| {
-                                        app.open_thread(pid.clone(), cx);
+                                        app.open_thread(pid.clone(), Some(window), cx);
                                     });
                                 }
                             }),
                     )
                 }),
         )
+        .when(allow_reply_action && !is_deleted, |this| {
+            let reply_target_id = thread_root_id.clone();
+            let weak = app_weak.clone();
+            let reply_label = if reply_count > 0 {
+                reply_count.to_string()
+            } else {
+                "Reply".to_string()
+            };
+            this.child(
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_5()
+                    .opacity(0.)
+                    .group_hover(row_group, |s| s.opacity(1.))
+                    .h_flex()
+                    .items_center()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .shadow_md()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("reply-btn-{post_id}")))
+                            .h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                            .child(icon(
+                                AssetIconName::Reply,
+                                13.,
+                                cx.theme().muted_foreground,
+                                cx,
+                            ))
+                            .child(
+                                Label::new(reply_label)
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .on_click(move |_, window, cx| {
+                                if let Some(weak) = &weak {
+                                    let _ = weak.update(cx, |app, cx| {
+                                        app.open_thread(reply_target_id.clone(), Some(window), cx);
+                                    });
+                                }
+                            }),
+                    ),
+            )
+        })
         .into_any_element()
 }
 
@@ -1575,6 +1681,7 @@ fn render_timeline_row(
     row: &TimelineRow,
     is_last: bool,
     channel_id: &str,
+    crt_enabled: bool,
     expanded_post_ids: &HashSet<String>,
     app_weak: &WeakEntity<LoginApp>,
     cx: &App,
@@ -1780,6 +1887,7 @@ fn render_timeline_row(
             .into_any_element(),
         TimelineRow::Post {
             post_id,
+            root_id,
             author_name,
             author_initials,
             author_is_bot,
@@ -1799,6 +1907,7 @@ fn render_timeline_row(
             ..
         } => render_post_row_element(
             post_id,
+            root_id,
             author_name,
             author_initials,
             *author_is_bot,
@@ -1817,6 +1926,7 @@ fn render_timeline_row(
             reactions,
             priority.as_ref(),
             true,
+            crt_enabled,
             Some(app_weak.clone()),
             is_last,
             cx,
@@ -1868,6 +1978,7 @@ fn render_thread_panel(
         let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
         post_elements.push(render_post_row_element(
             &thread_post_id,
+            "",
             &author_name,
             &author_initials,
             author_is_bot,
@@ -1885,6 +1996,7 @@ fn render_thread_panel(
             &attachments,
             &reactions,
             priority,
+            false,
             false,
             Some(cx.entity().downgrade()),
             idx + 1 == total,
@@ -1976,6 +2088,7 @@ fn render_thread_panel(
                 .v_flex()
                 .flex_1()
                 .min_h_0()
+                .track_scroll(&app.thread_scroller)
                 .overflow_y_scrollbar()
                 .when(thread.is_loading && post_elements.is_empty(), |this| {
                     this.child(
@@ -2020,8 +2133,8 @@ fn render_thread_panel(
                                 Button::new("retry-thread-btn")
                                     .xsmall()
                                     .label("Retry")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_thread(pid.clone(), cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_thread(pid.clone(), Some(window), cx);
                                     })),
                             ),
                     )
@@ -2082,6 +2195,7 @@ pub fn render_chat_session(
 
     let timeline = app.active_timeline.clone();
     let row_count = timeline.len();
+    let crt_enabled = is_crt_enabled(&app.preferences);
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
@@ -2188,6 +2302,7 @@ pub fn render_chat_session(
                                         row,
                                         is_last,
                                         &scroller_ch_id,
+                                        crt_enabled,
                                         &expanded_post_ids,
                                         &app_weak,
                                         cx,
@@ -2571,8 +2686,13 @@ mod tests {
         assert!(matches!(rows_no_crt[0], TimelineRow::LoadOlder { .. }));
         assert!(rows_no_crt.iter().any(|r| matches!(
             r,
-            TimelineRow::Post { post_id, reply_context: Some(ctx), .. }
-            if post_id == "reply" && ctx.root_id == "root"
+            TimelineRow::Post { post_id, root_id, reply_context: Some(ctx), .. }
+            if post_id == "reply" && root_id == "root" && ctx.root_id == "root"
+        )));
+        assert!(rows_no_crt.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post { post_id, root_id, .. }
+            if post_id == "root" && root_id.is_empty()
         )));
 
         // CRT enabled: inline reply is omitted.
@@ -2615,5 +2735,76 @@ mod tests {
 
         let long_single_paragraph = "word ".repeat(320);
         assert!(is_long_message(&long_single_paragraph));
+    }
+
+    #[test]
+    fn merge_posts_into_cache_preserves_has_older_when_appending_new_post() {
+        let mut cache = ChannelChatCache {
+            has_older: true,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let mut reply = sample_post("reply-1", "u_me", 2_000, "New reply");
+        reply.root_id = "root-1".into();
+
+        let mut post_list = crate::mattermost::PostList::default();
+        post_list.order.push(reply.id.clone());
+        post_list.posts.insert(reply.id.clone(), reply);
+
+        let payload = ChannelPostsPayload {
+            post_list,
+            users: HashMap::new(),
+            stats: None,
+        };
+
+        merge_posts_into_cache(&mut cache, payload, false);
+        assert!(cache.has_older);
+        assert_eq!(cache.chronological_ids, vec!["reply-1"]);
+    }
+
+    #[test]
+    fn build_timeline_rows_collapses_consecutive_inline_reply_after_root() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let today = jiff::civil::date(2026, 12, 16);
+        let me = sample_user("u_me", "me", "Rushabh", "Joshi");
+        let mut users = HashMap::new();
+        users.insert(me.id.clone(), me.clone());
+
+        let t0 = jiff::civil::date(2026, 12, 16)
+            .at(12, 45, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let mut root = sample_post("root", "u_me", t0, "Main message");
+        root.reply_count = 1;
+        let mut reply = sample_post("reply", "u_me", t0 + 10_000, "Replay");
+        reply.root_id = "root".into();
+
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("root".into(), root);
+        posts_by_id.insert("reply".into(), reply);
+
+        let cache = ChannelChatCache {
+            chronological_ids: vec!["root".into(), "reply".into()],
+            posts_by_id,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let rows =
+            build_timeline_rows_with_tz(&cache, &sample_item(), &users, &me, &[], &tz, today);
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post {
+                post_id,
+                root_id,
+                consecutive: true,
+                reply_context: None,
+                ..
+            } if post_id == "reply" && root_id == "root"
+        )));
     }
 }

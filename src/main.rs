@@ -45,6 +45,7 @@ pub(crate) struct LoginApp {
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
+    pub(crate) thread_scroller: ScrollHandle,
     pub(crate) active_thread: Option<chat::ActiveThreadState>,
     pub(crate) channel_composer: composer::ComposerState,
     pub(crate) thread_composer: composer::ComposerState,
@@ -138,6 +139,7 @@ impl LoginApp {
             users_by_id: HashMap::new(),
             active_timeline: Arc::new(Vec::new()),
             message_scroller,
+            thread_scroller: ScrollHandle::new(),
             active_thread: None,
             channel_composer,
             thread_composer,
@@ -854,7 +856,12 @@ impl LoginApp {
         self.load_channel_posts(channel_id, Some(oldest_id), false, cx);
     }
 
-    pub(crate) fn open_thread(&mut self, root_post_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_thread(
+        &mut self,
+        root_post_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(channel_id) = self.selected_channel_id.clone() else {
             return;
         };
@@ -879,6 +886,11 @@ impl LoginApp {
             is_loading: true,
             error: None,
         });
+        if let Some(window) = window {
+            self.thread_composer
+                .input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
 
         let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
@@ -896,6 +908,21 @@ impl LoginApp {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
                         this.merge_users(users);
+                        let reply_count = payload
+                            .post_list
+                            .posts
+                            .values()
+                            .filter(|p| p.id != root_post_id && p.delete_at == 0)
+                            .count() as i64;
+                        if let Some(cache) = this.chat_caches.get_mut(&channel_id)
+                            && let Some(root) = cache.posts_by_id.get_mut(&root_post_id)
+                            && root.reply_count != reply_count
+                        {
+                            root.reply_count = reply_count;
+                            if this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                                this.rebuild_active_timeline(false, cx);
+                            }
+                        }
                         if let Some(thread) = this.active_thread.as_mut()
                             && thread.root_post_id == root_post_id
                         {
@@ -909,6 +936,7 @@ impl LoginApp {
                                 pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
                             });
                             thread.chronological_ids = ids;
+                            this.thread_scroller.scroll_to_bottom();
                         }
                     }
                     Err(err) => {
@@ -1564,7 +1592,14 @@ impl LoginApp {
                                     stats: None,
                                 };
                                 let cache = this.chat_caches.entry(channel_id.clone()).or_default();
-                                chat::merge_posts_into_cache(cache, payload, true);
+                                let is_new_post = !cache.posts_by_id.contains_key(&post.id);
+                                chat::merge_posts_into_cache(cache, payload, false);
+                                if is_new_post
+                                    && !post.root_id.is_empty()
+                                    && let Some(root) = cache.posts_by_id.get_mut(&post.root_id)
+                                {
+                                    root.reply_count += 1;
+                                }
 
                                 if let Some(thread) = this.active_thread.as_mut()
                                     && thread.channel_id == channel_id
@@ -1580,12 +1615,17 @@ impl LoginApp {
                                         let pb = &thread.posts_by_id[b];
                                         pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
                                     });
+                                    if is_thread {
+                                        this.thread_scroller.scroll_to_bottom();
+                                    }
                                 }
 
                                 if this.selected_channel_id.as_deref() == Some(channel_id.as_str())
                                 {
-                                    this.rebuild_active_timeline(true, cx);
-                                    this.scroll_chat_to_bottom(cx);
+                                    this.rebuild_active_timeline(!is_thread, cx);
+                                    if !is_thread {
+                                        this.scroll_chat_to_bottom(cx);
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -1884,13 +1924,16 @@ impl Render for LoginApp {
                             !this.channel_composer.show_formatting;
                     }
                     cx.notify();
-                } else if ks.key == "escape"
-                    && (this.channel_composer.active_popover.is_some()
-                        || this.thread_composer.active_popover.is_some())
-                {
-                    this.channel_composer.active_popover = None;
-                    this.thread_composer.active_popover = None;
-                    cx.notify();
+                } else if ks.key == "escape" {
+                    if this.channel_composer.active_popover.is_some()
+                        || this.thread_composer.active_popover.is_some()
+                    {
+                        this.channel_composer.active_popover = None;
+                        this.thread_composer.active_popover = None;
+                        cx.notify();
+                    } else if this.active_thread.is_some() {
+                        this.close_thread(cx);
+                    }
                 }
             }))
             .child(self.render_title_bar(cx))
