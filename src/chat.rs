@@ -1702,6 +1702,22 @@ fn render_post_hover_actions(
         })
 }
 
+fn post_row_ui_state(
+    app: &LoginApp,
+    row_key: &str,
+    post_id: &str,
+) -> (bool, Option<PostOverlayKind>, bool, Vec<String>) {
+    let hovered = app.hovered_post_key.as_deref() == Some(row_key);
+    let overlay_kind = app
+        .post_overlay
+        .as_ref()
+        .filter(|o| o.row_key == row_key)
+        .map(|o| o.kind.clone());
+    let saved = is_post_saved(&app.preferences, post_id);
+    let quick = app.quick_reaction_emojis.clone();
+    (hovered, overlay_kind, saved, quick)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_post_row_element(
     post_id: &str,
@@ -1728,6 +1744,7 @@ fn render_post_row_element(
     priority: Option<&PostPriorityMetadata>,
     allow_reply_action: bool,
     show_thread_chip: bool,
+    app_ref: Option<&LoginApp>,
     app_weak: Option<WeakEntity<LoginApp>>,
     is_last: bool,
     cx: &App,
@@ -1742,29 +1759,22 @@ fn render_post_row_element(
     };
     let row_id = SharedString::from(format!("chat-post-{row_key}"));
 
-    let (is_hovered, open_overlay_kind, is_saved, quick_emojis) = app_weak
-        .as_ref()
-        .and_then(|w| w.upgrade())
-        .map(|entity| {
-            let app = entity.read(cx);
-            let hovered = app.hovered_post_key.as_deref() == Some(row_key);
-            let overlay_kind = app
-                .post_overlay
-                .as_ref()
-                .filter(|o| o.row_key == row_key)
-                .map(|o| o.kind.clone());
-            let saved = is_post_saved(&app.preferences, post_id);
-            let quick = app.quick_reaction_emojis.clone();
-            (hovered, overlay_kind, saved, quick)
-        })
-        .unwrap_or_else(|| {
-            (
-                false,
-                None,
-                false,
-                vec!["+1".into(), "birthday".into(), "tada".into()],
-            )
-        });
+    let (is_hovered, open_overlay_kind, is_saved, quick_emojis) = if let Some(app) = app_ref {
+        post_row_ui_state(app, row_key, post_id)
+    } else {
+        app_weak
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|entity| post_row_ui_state(entity.read(cx), row_key, post_id))
+            .unwrap_or_else(|| {
+                (
+                    false,
+                    None,
+                    false,
+                    vec!["+1".into(), "birthday".into(), "tada".into()],
+                )
+            })
+    };
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
 
     let hover_weak = app_weak.clone();
@@ -2366,6 +2376,7 @@ fn render_timeline_row(
             priority.as_ref(),
             true,
             crt_enabled,
+            None,
             Some(app_weak.clone()),
             is_last,
             cx,
@@ -2440,6 +2451,7 @@ fn render_thread_panel(
             priority,
             false,
             false,
+            Some(app),
             Some(cx.entity().downgrade()),
             idx + 1 == total,
             cx,
