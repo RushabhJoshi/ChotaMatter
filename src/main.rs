@@ -54,6 +54,18 @@ pub(crate) struct LoginApp {
     pub(crate) composer_drafts: HashMap<String, composer::ComposerDraft>,
     pub(crate) custom_emojis: Vec<mattermost::CustomEmoji>,
     pub(crate) expanded_post_ids: HashSet<String>,
+    pub(crate) hovered_post_key: Option<String>,
+    pub(crate) quick_reaction_emojis: Vec<String>,
+    pub(crate) post_overlay: Option<chat::PostOverlayState>,
+    pub(crate) post_emoji_query_input: Entity<InputState>,
+    pub(crate) post_emoji_query: String,
+    pub(crate) post_emoji_category: Option<composer::EmojiCategory>,
+    pub(crate) forward_modal: Option<chat::ForwardModalState>,
+    pub(crate) forward_channel_filter_input: Entity<InputState>,
+    pub(crate) forward_channel_filter: String,
+    pub(crate) forward_comment_input: Entity<InputState>,
+    pub(crate) toast_message: Option<(SharedString, bool, u64)>,
+    pub(crate) toast_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -77,6 +89,12 @@ impl LoginApp {
             cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         let channel_composer = composer::ComposerState::new("Write a message...", window, cx);
         let thread_composer = composer::ComposerState::new("Reply to this thread...", window, cx);
+        let post_emoji_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
+        let forward_channel_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search channels or people..."));
+        let forward_comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add an optional message..."));
 
         let subscriptions = vec![
             cx.subscribe_in(&server_input, window, Self::on_input_event),
@@ -113,6 +131,16 @@ impl LoginApp {
                 window,
                 Self::on_thread_gif_query_event,
             ),
+            cx.subscribe_in(
+                &post_emoji_query_input,
+                window,
+                Self::on_post_emoji_query_event,
+            ),
+            cx.subscribe_in(
+                &forward_channel_filter_input,
+                window,
+                Self::on_forward_filter_event,
+            ),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
         ];
 
@@ -148,6 +176,22 @@ impl LoginApp {
             composer_drafts: HashMap::new(),
             custom_emojis: Vec::new(),
             expanded_post_ids: HashSet::new(),
+            hovered_post_key: None,
+            quick_reaction_emojis: vec![
+                "+1".to_string(),
+                "birthday".to_string(),
+                "tada".to_string(),
+            ],
+            post_overlay: None,
+            post_emoji_query_input,
+            post_emoji_query: String::new(),
+            post_emoji_category: None,
+            forward_modal: None,
+            forward_channel_filter_input,
+            forward_channel_filter: String::new(),
+            forward_comment_input,
+            toast_message: None,
+            toast_seq: 0,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -1115,6 +1159,32 @@ impl LoginApp {
         }
     }
 
+    fn on_post_emoji_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.post_emoji_query = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_forward_filter_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.forward_channel_filter = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -1681,6 +1751,13 @@ impl LoginApp {
         self.composer_drafts.clear();
         self.custom_emojis.clear();
         self.expanded_post_ids.clear();
+        self.hovered_post_key = None;
+        self.post_overlay = None;
+        self.post_emoji_query.clear();
+        self.post_emoji_category = None;
+        self.forward_modal = None;
+        self.forward_channel_filter.clear();
+        self.toast_message = None;
         self.channel_composer.clear_after_send(window, cx);
         self.thread_composer.clear_after_send(window, cx);
         self.filter_query.clear();
@@ -1691,6 +1768,696 @@ impl LoginApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         window.resize(size(px(520.0), px(580.0)));
         cx.notify();
+    }
+
+    pub(crate) fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.toast_message = Some((message.into(), is_error, seq));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .toast_message
+                    .as_ref()
+                    .is_some_and(|(_, _, s)| *s == seq)
+                {
+                    this.toast_message = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn find_post(&self, post_id: &str) -> Option<&mattermost::Post> {
+        if let Some(thread) = &self.active_thread
+            && let Some(post) = thread.posts_by_id.get(post_id)
+        {
+            return Some(post);
+        }
+        for cache in self.chat_caches.values() {
+            if let Some(post) = cache.posts_by_id.get(post_id) {
+                return Some(post);
+            }
+        }
+        None
+    }
+
+    fn update_post_in_caches(
+        &mut self,
+        post_id: &str,
+        mut f: impl FnMut(&mut mattermost::Post),
+    ) -> bool {
+        let mut updated_active = false;
+        let active_channel = self.selected_channel_id.clone();
+
+        for (ch_id, cache) in &mut self.chat_caches {
+            if let Some(post) = cache.posts_by_id.get_mut(post_id) {
+                f(post);
+                if active_channel.as_deref() == Some(ch_id.as_str()) {
+                    updated_active = true;
+                }
+            }
+        }
+        if let Some(thread) = &mut self.active_thread
+            && let Some(post) = thread.posts_by_id.get_mut(post_id)
+        {
+            f(post);
+        }
+        updated_active
+    }
+
+    pub(crate) fn open_post_overlay(
+        &mut self,
+        post_id: String,
+        row_key: String,
+        channel_id: String,
+        kind: chat::PostOverlayKind,
+        anchor: Point<Pixels>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let same_overlay = self
+            .post_overlay
+            .as_ref()
+            .is_some_and(|o| o.post_id == post_id && o.row_key == row_key && o.kind == kind);
+        if same_overlay {
+            self.post_overlay = None;
+            cx.notify();
+            return;
+        }
+        if matches!(kind, chat::PostOverlayKind::EmojiPicker) {
+            self.post_emoji_query.clear();
+            self.post_emoji_category = None;
+            if let Some(window) = window {
+                let input = self.post_emoji_query_input.clone();
+                input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.focus(window, cx);
+                });
+            }
+        }
+        self.post_overlay = Some(chat::PostOverlayState {
+            post_id,
+            row_key,
+            channel_id,
+            kind,
+            anchor,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_post_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.post_overlay.is_some() {
+            self.post_overlay = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_post_emoji_category(
+        &mut self,
+        category: Option<composer::EmojiCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.post_emoji_category = category;
+        cx.notify();
+    }
+
+    fn is_thumbsup_alias(name: &str) -> bool {
+        matches!(name, "+1" | "thumbsup")
+    }
+
+    fn reactions_match(a: &str, b: &str) -> bool {
+        a == b || (Self::is_thumbsup_alias(a) && Self::is_thumbsup_alias(b))
+    }
+
+    pub(crate) fn toggle_post_reaction(
+        &mut self,
+        post_id: String,
+        emoji_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let user_id = session.user.id.clone();
+
+        let existing_emoji_name = self.find_post(&post_id).and_then(|post| {
+            post.metadata.as_ref().and_then(|m| {
+                m.reactions
+                    .iter()
+                    .find(|r| {
+                        r.user_id == user_id && Self::reactions_match(&r.emoji_name, &emoji_name)
+                    })
+                    .map(|r| r.emoji_name.clone())
+            })
+        });
+
+        let removing = existing_emoji_name.is_some();
+        let api_emoji_name = existing_emoji_name.unwrap_or_else(|| emoji_name.clone());
+
+        let updated_active = self.update_post_in_caches(&post_id, |post| {
+            let meta = post.metadata.get_or_insert_with(Default::default);
+            if removing {
+                meta.reactions.retain(|r| {
+                    !(r.user_id == user_id && Self::reactions_match(&r.emoji_name, &api_emoji_name))
+                });
+            } else {
+                meta.reactions.push(mattermost::Reaction {
+                    user_id: user_id.clone(),
+                    post_id: post_id.clone(),
+                    emoji_name: api_emoji_name.clone(),
+                    create_at: 0,
+                });
+            }
+        });
+        if updated_active {
+            self.rebuild_active_timeline(true, cx);
+        } else {
+            cx.notify();
+        }
+
+        let pid = post_id.clone();
+        let ename = api_emoji_name.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if removing {
+                        mattermost::remove_reaction(&session, &pid, &ename).map(|_| None)
+                    } else {
+                        mattermost::add_reaction(&session, &pid, &ename).map(Some)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(saved)) => {
+                        let rebuilt = this.update_post_in_caches(&post_id, |post| {
+                            let meta = post.metadata.get_or_insert_with(Default::default);
+                            if let Some(existing) = meta.reactions.iter_mut().find(|r| {
+                                r.user_id == saved.user_id
+                                    && Self::reactions_match(&r.emoji_name, &saved.emoji_name)
+                            }) {
+                                *existing = saved.clone();
+                            }
+                        });
+                        if rebuilt {
+                            this.rebuild_active_timeline(true, cx);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        // Revert optimistic reaction
+                        let rebuilt = this.update_post_in_caches(&post_id, |post| {
+                            let meta = post.metadata.get_or_insert_with(Default::default);
+                            if removing {
+                                meta.reactions.push(mattermost::Reaction {
+                                    user_id: user_id.clone(),
+                                    post_id: post_id.clone(),
+                                    emoji_name: api_emoji_name.clone(),
+                                    create_at: 0,
+                                });
+                            } else {
+                                meta.reactions.retain(|r| {
+                                    !(r.user_id == user_id
+                                        && Self::reactions_match(&r.emoji_name, &api_emoji_name))
+                                });
+                            }
+                        });
+                        if rebuilt {
+                            this.rebuild_active_timeline(true, cx);
+                        }
+                        this.show_toast(err, true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_save_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
+        if was_saved {
+            self.preferences
+                .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+        } else {
+            self.preferences.push(Preference {
+                user_id: session.user.id.clone(),
+                category: "flagged_post".to_string(),
+                name: post_id.clone(),
+                value: "true".to_string(),
+            });
+        }
+        cx.notify();
+
+        let pid = post_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if was_saved {
+                        mattermost::unsave_post(&session, &pid)
+                    } else {
+                        mattermost::save_post(&session, &pid)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.show_toast(
+                        if was_saved {
+                            "Removed from saved messages"
+                        } else {
+                            "Message saved"
+                        },
+                        false,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if was_saved {
+                        this.preferences.push(Preference {
+                            user_id: this
+                                .session
+                                .as_ref()
+                                .map(|s| s.user.id.clone())
+                                .unwrap_or_default(),
+                            category: "flagged_post".to_string(),
+                            name: post_id,
+                            value: "true".to_string(),
+                        });
+                    } else {
+                        this.preferences
+                            .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                    }
+                    this.show_toast(err, true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_pin_post(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(post) = self.find_post(&post_id) else {
+            return;
+        };
+        let was_pinned = post.is_pinned;
+        let channel_id = post.channel_id.clone();
+
+        let updated_active = self.update_post_in_caches(&post_id, |p| {
+            p.is_pinned = !was_pinned;
+        });
+        if let Some(cache) = self.chat_caches.get_mut(&channel_id)
+            && let Some(stats) = cache.stats.as_mut()
+        {
+            if was_pinned {
+                stats.pinnedpost_count = (stats.pinnedpost_count - 1).max(0);
+            } else {
+                stats.pinnedpost_count += 1;
+            }
+        }
+        if updated_active {
+            self.rebuild_active_timeline(true, cx);
+        } else {
+            cx.notify();
+        }
+
+        let pid = post_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if was_pinned {
+                        mattermost::unpin_post(&session, &pid)
+                    } else {
+                        mattermost::pin_post(&session, &pid)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.show_toast(
+                        if was_pinned {
+                            "Unpinned from channel"
+                        } else {
+                            "Pinned to channel"
+                        },
+                        false,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    let rebuilt = this.update_post_in_caches(&post_id, |p| {
+                        p.is_pinned = was_pinned;
+                    });
+                    if let Some(cache) = this.chat_caches.get_mut(&channel_id)
+                        && let Some(stats) = cache.stats.as_mut()
+                    {
+                        if was_pinned {
+                            stats.pinnedpost_count += 1;
+                        } else {
+                            stats.pinnedpost_count = (stats.pinnedpost_count - 1).max(0);
+                        }
+                    }
+                    if rebuilt {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    this.show_toast(err, true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn mark_post_as_unread(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let pid = post_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::mark_post_unread(&session, &pid) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(unread) => {
+                    if let Some(sidebar) = this.sidebar_data.as_mut()
+                        && let Some(member) = sidebar.members_by_channel.get_mut(&unread.channel_id)
+                    {
+                        member.last_viewed_at = unread.last_viewed_at;
+                        member.msg_count = unread.msg_count;
+                        member.mention_count = unread.mention_count;
+                        member.msg_count_root = unread.msg_count_root;
+                        member.mention_count_root = unread.mention_count_root;
+                    }
+                    if let Some(cache) = this.chat_caches.get_mut(&unread.channel_id) {
+                        cache.initial_last_viewed_at = unread.last_viewed_at;
+                    }
+                    if this.selected_channel_id.as_deref() == Some(unread.channel_id.as_str()) {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    this.show_toast("Marked as unread", false, cx);
+                }
+                Err(err) => this.show_toast(err, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_post_reminder(
+        &mut self,
+        post_id: String,
+        target_time_secs: i64,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let pid = post_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { mattermost::set_post_reminder(&session, &pid, target_time_secs) },
+                )
+                .await;
+
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.show_toast(format!("Reminder set: {label}"), false, cx),
+                Err(err) => this.show_toast(err, true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn current_team_name(&self) -> &str {
+        self.active_team_id
+            .as_deref()
+            .and_then(|id| self.teams.iter().find(|t| t.id == id))
+            .map(|t| t.name.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn copy_post_link(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let link =
+            mattermost::post_permalink(&session.server_url, self.current_team_name(), &post_id);
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.show_toast("Link copied to clipboard", false, cx);
+    }
+
+    pub(crate) fn copy_post_text(&mut self, post_id: String, cx: &mut Context<Self>) {
+        let Some(post) = self.find_post(&post_id) else {
+            return;
+        };
+        let text = post.message.clone();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast("Text copied to clipboard", false, cx);
+    }
+
+    pub(crate) fn reply_to_post(
+        &mut self,
+        post_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let root_id = self
+            .find_post(&post_id)
+            .map(|p| {
+                if p.root_id.is_empty() {
+                    p.id.clone()
+                } else {
+                    p.root_id.clone()
+                }
+            })
+            .unwrap_or(post_id);
+        self.post_overlay = None;
+        self.open_thread(root_id, window, cx);
+    }
+
+    pub(crate) fn open_forward_modal(
+        &mut self,
+        post_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.post_overlay = None;
+        self.forward_channel_filter.clear();
+        if let Some(window) = window {
+            self.forward_channel_filter_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+            self.forward_comment_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.forward_modal = Some(chat::ForwardModalState {
+            post_id,
+            selected_channel_id: None,
+            is_submitting: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_forward_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if let Some(modal) = &mut self.forward_modal {
+            modal.selected_channel_id = Some(channel_id);
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_forward_modal(&mut self, cx: &mut Context<Self>) {
+        if self.forward_modal.is_some() {
+            self.forward_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_forward_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(modal) = self.forward_modal.as_mut() else {
+            return;
+        };
+        let Some(target_channel_id) = modal.selected_channel_id.clone() else {
+            modal.error = Some("Select a channel or person to forward to.".into());
+            cx.notify();
+            return;
+        };
+        if modal.is_submitting {
+            return;
+        }
+        modal.is_submitting = true;
+        modal.error = None;
+
+        let post_id = modal.post_id.clone();
+        let comment = self
+            .forward_comment_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let permalink =
+            mattermost::post_permalink(&session.server_url, self.current_team_name(), &post_id);
+        let message = if comment.is_empty() {
+            permalink
+        } else {
+            format!("{comment}\n\n{permalink}")
+        };
+        self.forward_comment_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+
+        let request = mattermost::CreatePostRequest {
+            channel_id: target_channel_id.clone(),
+            message,
+            root_id: None,
+            file_ids: Vec::new(),
+            metadata: None,
+        };
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::create_post(&session, &request) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(created) => {
+                    this.forward_modal = None;
+                    if let Some(cache) = this.chat_caches.get_mut(&target_channel_id) {
+                        cache
+                            .posts_by_id
+                            .insert(created.id.clone(), created.clone());
+                        if !cache.chronological_ids.contains(&created.id) {
+                            cache.chronological_ids.push(created.id);
+                        }
+                    }
+                    if this.selected_channel_id.as_deref() == Some(target_channel_id.as_str()) {
+                        this.rebuild_active_timeline(false, cx);
+                    }
+                    this.show_toast("Message forwarded", false, cx);
+                }
+                Err(err) => {
+                    if let Some(modal) = &mut this.forward_modal {
+                        modal.is_submitting = false;
+                        modal.error = Some(err.into());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn is_any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.server_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .login_id_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .password_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .channel_composer
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .thread_composer
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .channel_composer
+                .emoji_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .thread_composer
+                .emoji_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .channel_composer
+                .gif_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .thread_composer
+                .gif_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .post_emoji_query_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .forward_channel_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .forward_comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn active_shortcut_post_id(&self) -> Option<String> {
+        if let Some(overlay) = &self.post_overlay {
+            return Some(overlay.post_id.clone());
+        }
+        self.hovered_post_key
+            .as_deref()
+            .and_then(|k| k.split_once(':'))
+            .map(|(_, id)| id.to_string())
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1908,6 +2675,17 @@ impl Render for LoginApp {
                     return;
                 }
                 let ks = &event.keystroke;
+                if ks.modifiers.secondary(cx) && ks.key == "k" {
+                    this.filter_input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                    return;
+                }
+                if ks.modifiers.control && ks.modifiers.shift && ks.key == "m" {
+                    this.channel_composer
+                        .input
+                        .update(cx, |state, cx| state.focus(window, cx));
+                    return;
+                }
                 if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
                     let thread_focused = this.active_thread.is_some()
                         && this
@@ -1925,7 +2703,11 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.channel_composer.active_popover.is_some()
+                    if this.forward_modal.is_some() {
+                        this.close_forward_modal(cx);
+                    } else if this.post_overlay.is_some() {
+                        this.close_post_overlay(cx);
+                    } else if this.channel_composer.active_popover.is_some()
                         || this.thread_composer.active_popover.is_some()
                     {
                         this.channel_composer.active_popover = None;
@@ -1933,6 +2715,92 @@ impl Render for LoginApp {
                         cx.notify();
                     } else if this.active_thread.is_some() {
                         this.close_thread(cx);
+                    }
+                } else if !this.is_any_input_focused(window, cx)
+                    && this.forward_modal.is_none()
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                {
+                    if let Some(post_id) = this.active_shortcut_post_id() {
+                        match ks.key.as_str() {
+                            "r" => this.reply_to_post(post_id, Some(window), cx),
+                            "f" => this.open_forward_modal(post_id, Some(window), cx),
+                            "u" => {
+                                this.close_post_overlay(cx);
+                                this.mark_post_as_unread(post_id, cx);
+                            }
+                            "s" => {
+                                this.close_post_overlay(cx);
+                                this.toggle_save_post(post_id, cx);
+                            }
+                            "p" => {
+                                this.close_post_overlay(cx);
+                                this.toggle_pin_post(post_id, cx);
+                            }
+                            "k" => {
+                                this.close_post_overlay(cx);
+                                this.copy_post_link(post_id, cx);
+                            }
+                            "c" => {
+                                this.close_post_overlay(cx);
+                                this.copy_post_text(post_id, cx);
+                            }
+                            "e" => {
+                                let row_key = this
+                                    .hovered_post_key
+                                    .clone()
+                                    .unwrap_or_else(|| format!("chat:{post_id}"));
+                                let channel_id = this
+                                    .find_post(&post_id)
+                                    .map(|p| p.channel_id.clone())
+                                    .or_else(|| this.selected_channel_id.clone())
+                                    .unwrap_or_default();
+                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
+                                this.open_post_overlay(
+                                    post_id,
+                                    row_key,
+                                    channel_id,
+                                    chat::PostOverlayKind::EmojiPicker,
+                                    anchor,
+                                    Some(window),
+                                    cx,
+                                );
+                            }
+                            "m" => {
+                                let row_key = this
+                                    .hovered_post_key
+                                    .clone()
+                                    .unwrap_or_else(|| format!("chat:{post_id}"));
+                                let channel_id = this
+                                    .find_post(&post_id)
+                                    .map(|p| p.channel_id.clone())
+                                    .or_else(|| this.selected_channel_id.clone())
+                                    .unwrap_or_default();
+                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
+                                this.open_post_overlay(
+                                    post_id,
+                                    row_key,
+                                    channel_id,
+                                    chat::PostOverlayKind::ActionMenu,
+                                    anchor,
+                                    Some(window),
+                                    cx,
+                                );
+                            }
+                            "1" | "2" | "3" => {
+                                let idx = match ks.key.as_str() {
+                                    "1" => 0,
+                                    "2" => 1,
+                                    _ => 2,
+                                };
+                                if let Some(emoji) = this.quick_reaction_emojis.get(idx).cloned() {
+                                    this.close_post_overlay(cx);
+                                    this.toggle_post_reaction(post_id, emoji, cx);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }))
@@ -1952,6 +2820,15 @@ impl Render for LoginApp {
                         .p_6()
                         .child(self.render_login(cx)),
                 ),
+            })
+            .when_some(self.post_overlay.as_ref(), |this, overlay| {
+                this.child(chat::render_post_overlay(self, overlay, cx))
+            })
+            .when_some(self.forward_modal.as_ref(), |this, modal| {
+                this.child(chat::render_forward_modal(self, modal, cx))
+            })
+            .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
+                this.child(chat::render_toast(msg.clone(), *is_error, cx))
             })
     }
 }

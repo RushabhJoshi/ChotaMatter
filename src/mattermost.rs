@@ -791,6 +791,22 @@ fn auth_put_json<B: Serialize, T: DeserializeOwned>(
     parse_json_response(response)
 }
 
+fn auth_delete_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> Result<T, String> {
+    let token = require_token(session)?;
+    let url = format!("{}{}", session.server_url, path);
+    let agent = build_agent();
+    let response = agent
+        .delete(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .call()
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    parse_json_response(response)
+}
+
 pub fn fetch_teams(session: &LoginSuccess) -> Result<Vec<Team>, String> {
     let teams: Vec<Team> = auth_get_json(session, "/api/v4/users/me/teams")?;
     Ok(teams.into_iter().filter(|t| t.delete_at == 0).collect())
@@ -1125,6 +1141,138 @@ pub fn create_post(session: &LoginSuccess, request: &CreatePostRequest) -> Resul
 
 pub fn fetch_custom_emojis(session: &LoginSuccess) -> Result<Vec<CustomEmoji>, String> {
     auth_get_json(session, "/api/v4/emoji?page=0&per_page=100")
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ChannelUnreadAt {
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub msg_count: i64,
+    #[serde(default)]
+    pub mention_count: i64,
+    #[serde(default)]
+    pub msg_count_root: i64,
+    #[serde(default)]
+    pub mention_count_root: i64,
+    #[serde(default)]
+    pub last_viewed_at: i64,
+}
+
+#[derive(Serialize)]
+struct AddReactionRequest<'a> {
+    user_id: &'a str,
+    post_id: &'a str,
+    emoji_name: &'a str,
+}
+
+pub fn add_reaction(
+    session: &LoginSuccess,
+    post_id: &str,
+    emoji_name: &str,
+) -> Result<Reaction, String> {
+    let body = AddReactionRequest {
+        user_id: &session.user.id,
+        post_id,
+        emoji_name,
+    };
+    auth_post_json(session, "/api/v4/reactions", &body)
+}
+
+pub fn remove_reaction(
+    session: &LoginSuccess,
+    post_id: &str,
+    emoji_name: &str,
+) -> Result<(), String> {
+    let encoded_emoji = percent_encode_path_segment(emoji_name);
+    let path = format!("/api/v4/users/me/posts/{post_id}/reactions/{encoded_emoji}");
+    let _: serde_json::Value = auth_delete_json(session, &path)?;
+    Ok(())
+}
+
+pub fn is_post_saved(preferences: &[Preference], post_id: &str) -> bool {
+    preferences
+        .iter()
+        .any(|p| p.category == "flagged_post" && p.name == post_id && p.value == "true")
+}
+
+pub fn save_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
+    let body = vec![Preference {
+        user_id: session.user.id.clone(),
+        category: "flagged_post".to_string(),
+        name: post_id.to_string(),
+        value: "true".to_string(),
+    }];
+    let _: serde_json::Value = auth_put_json(session, "/api/v4/users/me/preferences", &body)?;
+    Ok(())
+}
+
+pub fn unsave_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
+    let body = vec![Preference {
+        user_id: session.user.id.clone(),
+        category: "flagged_post".to_string(),
+        name: post_id.to_string(),
+        value: "true".to_string(),
+    }];
+    let _: serde_json::Value =
+        auth_post_json(session, "/api/v4/users/me/preferences/delete", &body)?;
+    Ok(())
+}
+
+pub fn pin_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
+    let path = format!("/api/v4/posts/{post_id}/pin");
+    let _: serde_json::Value = auth_post_json(session, &path, &serde_json::json!({}))?;
+    Ok(())
+}
+
+pub fn unpin_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
+    let path = format!("/api/v4/posts/{post_id}/unpin");
+    let _: serde_json::Value = auth_post_json(session, &path, &serde_json::json!({}))?;
+    Ok(())
+}
+
+pub fn mark_post_unread(session: &LoginSuccess, post_id: &str) -> Result<ChannelUnreadAt, String> {
+    let path = format!("/api/v4/users/me/posts/{post_id}/set_unread");
+    auth_post_json(session, &path, &serde_json::json!({}))
+}
+
+#[derive(Serialize)]
+struct PostReminderRequest {
+    target_time: i64,
+}
+
+pub fn set_post_reminder(
+    session: &LoginSuccess,
+    post_id: &str,
+    target_time_secs: i64,
+) -> Result<(), String> {
+    let path = format!("/api/v4/users/me/posts/{post_id}/reminder");
+    let body = PostReminderRequest {
+        target_time: target_time_secs,
+    };
+    let _: serde_json::Value = auth_post_json(session, &path, &body)?;
+    Ok(())
+}
+
+pub fn post_permalink(server_url: &str, team_name: &str, post_id: &str) -> String {
+    let base = server_url.trim_end_matches('/');
+    if team_name.trim().is_empty() {
+        format!("{base}/_redirect/pl/{post_id}")
+    } else {
+        format!("{base}/{}/pl/{post_id}", team_name.trim())
+    }
 }
 
 pub(crate) fn build_multipart_file_body(
@@ -2212,5 +2360,44 @@ mod tests {
         assert!(text.contains("name=\"channel_id\"\r\n\r\nch1\r\n"));
         assert!(text.contains("filename=\"hello_world.txt\""));
         assert!(text.contains("abc\r\n--bound1--\r\n"));
+    }
+
+    #[test]
+    fn saved_post_preferences_and_permalink_helpers() {
+        let prefs = vec![Preference {
+            user_id: "u1".into(),
+            category: "flagged_post".into(),
+            name: "p1".into(),
+            value: "true".into(),
+        }];
+        assert!(is_post_saved(&prefs, "p1"));
+        assert!(!is_post_saved(&prefs, "p2"));
+
+        assert_eq!(
+            post_permalink("https://mm.example.com/", "eng", "post123"),
+            "https://mm.example.com/eng/pl/post123"
+        );
+        assert_eq!(
+            post_permalink("https://mm.example.com", "", "post123"),
+            "https://mm.example.com/_redirect/pl/post123"
+        );
+        assert_eq!(percent_encode_path_segment("+1"), "%2B1");
+    }
+
+    #[test]
+    fn channel_unread_at_deserializes() {
+        let raw = r#"{
+            "team_id": "t1",
+            "channel_id": "c1",
+            "msg_count": 4,
+            "mention_count": 1,
+            "msg_count_root": 2,
+            "mention_count_root": 1,
+            "last_viewed_at": 1700000000000
+        }"#;
+        let parsed: ChannelUnreadAt = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.channel_id, "c1");
+        assert_eq!(parsed.msg_count, 4);
+        assert_eq!(parsed.last_viewed_at, 1700000000000);
     }
 }

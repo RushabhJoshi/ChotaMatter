@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    input::Input,
     label::Label,
     message_scroller::MessageScroller,
     scroll::ScrollableElement as _,
@@ -13,12 +14,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::LoginApp;
-use crate::composer::{ComposerTarget, render_composer, render_post_priority_badge};
+use crate::composer::{
+    ComposerTarget, EmojiCategory, filter_emojis, render_composer, render_post_priority_badge,
+};
 use crate::icons::{icon, icon_filled};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
-    Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind, is_crt_enabled,
-    teammate_name_display, use_military_time,
+    Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind,
+    build_sidebar_sections, is_crt_enabled, is_post_saved, teammate_name_display,
+    use_military_time,
 };
 use crate::sidebar::{GOLD_STAR, status_color};
 
@@ -52,6 +56,30 @@ pub struct ActiveThreadState {
     pub posts_by_id: HashMap<String, Post>,
     pub chronological_ids: Vec<String>,
     pub is_loading: bool,
+    pub error: Option<SharedString>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostOverlayKind {
+    ActionMenu,
+    EmojiPicker,
+    RemindMenu,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostOverlayState {
+    pub post_id: String,
+    pub row_key: String,
+    pub channel_id: String,
+    pub kind: PostOverlayKind,
+    pub anchor: Point<Pixels>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForwardModalState {
+    pub post_id: String,
+    pub selected_channel_id: Option<String>,
+    pub is_submitting: bool,
     pub error: Option<SharedString>,
 }
 
@@ -215,34 +243,133 @@ pub fn format_file_size(bytes: i64) -> String {
     }
 }
 
+fn resolved_emoji_font(cx: &App) -> Font {
+    static EMOJI_FONT: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
+    EMOJI_FONT
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                Font {
+                    family: cx.theme().font_family.clone(),
+                    fallbacks: Some(FontFallbacks::from_fonts(vec![
+                        "Apple Color Emoji".to_string(),
+                    ])),
+                    ..Font::default()
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                Font {
+                    family: cx.theme().font_family.clone(),
+                    fallbacks: Some(FontFallbacks::from_fonts(vec![
+                        "Segoe UI Emoji".to_string(),
+                    ])),
+                    ..Font::default()
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let installed = cx.text_system().all_font_names();
+                let primary = [
+                    "Cantarell",
+                    "Liberation Sans",
+                    "Carlito",
+                    "Ubuntu",
+                    "Noto Sans",
+                ]
+                .into_iter()
+                .find(|name| installed.iter().any(|f| f == name))
+                .map(SharedString::from)
+                .unwrap_or_else(|| cx.theme().font_family.clone());
+
+                let emoji_family = [
+                    "Noto Color Emoji",
+                    "Twemoji",
+                    "Twitter Color Emoji",
+                    "JoyPixels",
+                ]
+                .into_iter()
+                .find(|name| installed.iter().any(|f| f == name))
+                .unwrap_or("Noto Color Emoji")
+                .to_string();
+
+                Font {
+                    family: primary,
+                    fallbacks: Some(FontFallbacks::from_fonts(vec![emoji_family])),
+                    ..Font::default()
+                }
+            }
+        })
+        .clone()
+}
+
+pub(crate) fn render_emoji_glyph(
+    glyph: impl Into<SharedString>,
+    size_px: f32,
+    is_custom: bool,
+    cx: &App,
+) -> AnyElement {
+    let text = glyph.into();
+    if is_custom || (text.starts_with(':') && text.ends_with(':')) {
+        Label::new(text)
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .into_any_element()
+    } else {
+        div()
+            .font(resolved_emoji_font(cx))
+            .text_size(px(size_px))
+            .child(text)
+            .into_any_element()
+    }
+}
+
 pub fn emoji_display(name: &str) -> String {
     match name {
         "+1" | "thumbsup" => "👍".to_string(),
         "-1" | "thumbsdown" => "👎".to_string(),
         "heart" | "red_heart" => "❤️".to_string(),
+        "orange_heart" => "🧡".to_string(),
+        "yellow_heart" => "💛".to_string(),
+        "green_heart" => "💚".to_string(),
+        "blue_heart" => "💙".to_string(),
+        "purple_heart" => "💜".to_string(),
+        "sparkling_heart" => "💖".to_string(),
         "tada" => "🎉".to_string(),
+        "birthday" | "cake" => "🎂".to_string(),
         "smile" => "😄".to_string(),
+        "smiley" => "😃".to_string(),
         "grinning" => "😀".to_string(),
         "slightly_smiling_face" => "🙂".to_string(),
         "joy" => "😂".to_string(),
+        "rofl" => "🤣".to_string(),
+        "blush" => "😊".to_string(),
+        "wink" => "😉".to_string(),
+        "heart_eyes" => "😍".to_string(),
+        "sunglasses" => "😎".to_string(),
+        "sweat_smile" => "😅".to_string(),
         "laughing" | "satisfied" => "😆".to_string(),
         "eyes" => "👀".to_string(),
         "fire" => "🔥".to_string(),
         "rocket" => "🚀".to_string(),
         "100" => "💯".to_string(),
-        "white_check_mark" => "✅".to_string(),
+        "white_check_mark" | "check" => "✅".to_string(),
         "heavy_check_mark" => "✔️".to_string(),
         "x" => "❌".to_string(),
         "clap" => "👏".to_string(),
         "thinking" | "thinking_face" => "🤔".to_string(),
         "wave" => "👋".to_string(),
         "pray" => "🙏".to_string(),
+        "muscle" => "💪".to_string(),
         "sparkles" => "✨".to_string(),
         "star" => "⭐".to_string(),
         "warning" => "⚠️".to_string(),
+        "question" => "❓".to_string(),
+        "exclamation" => "❗".to_string(),
         "bulb" => "💡".to_string(),
         "wrench" => "🔧".to_string(),
         "bug" => "🐛".to_string(),
+        "package" => "📦".to_string(),
         "memo" => "📝".to_string(),
         "raised_hands" => "🙌".to_string(),
         "ok_hand" => "👌".to_string(),
@@ -1135,15 +1262,25 @@ fn render_message_attachments(attachments: &[MessageAttachment], cx: &App) -> im
         }))
 }
 
-fn render_reactions(reactions: &[GroupedReaction], cx: &App) -> impl IntoElement {
+fn render_reactions(
+    post_id: &str,
+    row_key: &str,
+    reactions: &[GroupedReaction],
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
     div()
         .h_flex()
         .flex_wrap()
         .gap_1p5()
         .mt_1p5()
-        .children(reactions.iter().map(|reaction| {
+        .children(reactions.iter().enumerate().map(|(idx, reaction)| {
             let active = reaction.reacted_by_me;
+            let pid = post_id.to_string();
+            let ename = reaction.emoji_name.clone();
+            let weak = app_weak.cloned();
             div()
+                .id(SharedString::from(format!("reaction-{row_key}-{idx}")))
                 .h_flex()
                 .items_center()
                 .gap_1()
@@ -1161,7 +1298,9 @@ fn render_reactions(reactions: &[GroupedReaction], cx: &App) -> impl IntoElement
                 } else {
                     cx.theme().secondary
                 })
-                .child(Label::new(reaction.display.clone()).text_xs())
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(render_emoji_glyph(reaction.display.clone(), 13., false, cx))
                 .child(
                     Label::new(reaction.count.to_string())
                         .text_xs()
@@ -1172,6 +1311,14 @@ fn render_reactions(reactions: &[GroupedReaction], cx: &App) -> impl IntoElement
                             cx.theme().muted_foreground
                         }),
                 )
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.toggle_post_reaction(pid.clone(), ename.clone(), cx);
+                        });
+                    }
+                })
         }))
 }
 
@@ -1318,9 +1465,236 @@ fn render_post_message_body(
     }
 }
 
+fn click_anchor(event: &ClickEvent) -> Point<Pixels> {
+    match event {
+        ClickEvent::Mouse(mouse) => point(mouse.down.position.x, mouse.down.position.y + px(14.)),
+        _ => point(px(480.), px(160.)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_post_hover_actions(
+    post_id: &str,
+    row_key: &str,
+    channel_id: &str,
+    quick_emojis: &[String],
+    reactions: &[GroupedReaction],
+    is_saved: bool,
+    open_overlay_kind: Option<&PostOverlayKind>,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
+    let emoji_active = matches!(open_overlay_kind, Some(PostOverlayKind::EmojiPicker));
+    let menu_active = matches!(
+        open_overlay_kind,
+        Some(PostOverlayKind::ActionMenu | PostOverlayKind::RemindMenu)
+    );
+
+    div()
+        .id(SharedString::from(format!("post-actions-{row_key}")))
+        .absolute()
+        .top(px(2.))
+        .right(px(16.))
+        .h_flex()
+        .items_center()
+        .gap_0p5()
+        .px_1()
+        .py_0p5()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background)
+        .shadow_md()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .children(quick_emojis.iter().enumerate().map(|(idx, emoji_name)| {
+            let reacted = reactions.iter().any(|r| {
+                r.reacted_by_me
+                    && (r.emoji_name == *emoji_name
+                        || (matches!(r.emoji_name.as_str(), "+1" | "thumbsup")
+                            && matches!(emoji_name.as_str(), "+1" | "thumbsup")))
+            });
+            let pid = post_id.to_string();
+            let ename = emoji_name.clone();
+            let weak = app_weak.cloned();
+            div()
+                .id(SharedString::from(format!("quick-react-{row_key}-{idx}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(reacted, |s| s.bg(cx.theme().accent))
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(render_emoji_glyph(
+                    emoji_display(emoji_name),
+                    15.,
+                    false,
+                    cx,
+                ))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.toggle_post_reaction(pid.clone(), ename.clone(), cx);
+                        });
+                    }
+                })
+        }))
+        .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border).mx_0p5())
+        .child({
+            let pid = post_id.to_string();
+            let rkey = row_key.to_string();
+            let ch_id = channel_id.to_string();
+            let weak = app_weak.cloned();
+            div()
+                .id(SharedString::from(format!("post-emoji-btn-{row_key}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(emoji_active, |s| s.bg(cx.theme().secondary_hover))
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(icon(
+                    AssetIconName::Sticker,
+                    14.,
+                    if emoji_active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    },
+                    cx,
+                ))
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    let anchor = click_anchor(event);
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.open_post_overlay(
+                                pid.clone(),
+                                rkey.clone(),
+                                ch_id.clone(),
+                                PostOverlayKind::EmojiPicker,
+                                anchor,
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }
+                })
+        })
+        .child({
+            let pid = post_id.to_string();
+            let weak = app_weak.cloned();
+            div()
+                .id(SharedString::from(format!("post-save-btn-{row_key}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(icon_filled(
+                    AssetIconName::Bookmark,
+                    14.,
+                    if is_saved {
+                        rgb(GOLD_STAR).into()
+                    } else {
+                        cx.theme().muted_foreground
+                    },
+                    is_saved,
+                    cx,
+                ))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.toggle_save_post(pid.clone(), cx);
+                        });
+                    }
+                })
+        })
+        .child({
+            let pid = post_id.to_string();
+            let weak = app_weak.cloned();
+            div()
+                .id(SharedString::from(format!("post-reply-btn-{row_key}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(icon(
+                    AssetIconName::Reply,
+                    14.,
+                    cx.theme().muted_foreground,
+                    cx,
+                ))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.reply_to_post(pid.clone(), Some(window), cx);
+                        });
+                    }
+                })
+        })
+        .child({
+            let pid = post_id.to_string();
+            let rkey = row_key.to_string();
+            let ch_id = channel_id.to_string();
+            let weak = app_weak.cloned();
+            div()
+                .id(SharedString::from(format!("post-more-btn-{row_key}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .when(menu_active, |s| s.bg(cx.theme().secondary_hover))
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(icon(
+                    AssetIconName::Ellipsis,
+                    14.,
+                    if menu_active {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    },
+                    cx,
+                ))
+                .on_click(move |event, window, cx| {
+                    cx.stop_propagation();
+                    let anchor = click_anchor(event);
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.open_post_overlay(
+                                pid.clone(),
+                                rkey.clone(),
+                                ch_id.clone(),
+                                PostOverlayKind::ActionMenu,
+                                anchor,
+                                Some(window),
+                                cx,
+                            );
+                        });
+                    }
+                })
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_post_row_element(
     post_id: &str,
+    row_key: &str,
+    expand_key: &str,
+    channel_id: &str,
     root_id: &str,
     author_name: &str,
     author_initials: &str,
@@ -1346,13 +1720,42 @@ fn render_post_row_element(
     cx: &App,
 ) -> AnyElement {
     let post_id_owned = post_id.to_string();
+    let row_key_owned = row_key.to_string();
     let is_inline_reply = allow_reply_action && !root_id.is_empty();
     let thread_root_id = if root_id.is_empty() {
         post_id.to_string()
     } else {
         root_id.to_string()
     };
-    let row_id = SharedString::from(format!("chat-post-{post_id}"));
+    let row_id = SharedString::from(format!("chat-post-{row_key}"));
+
+    let (is_hovered, open_overlay_kind, is_saved, quick_emojis) = app_weak
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .map(|entity| {
+            let app = entity.read(cx);
+            let hovered = app.hovered_post_key.as_deref() == Some(row_key);
+            let overlay_kind = app
+                .post_overlay
+                .as_ref()
+                .filter(|o| o.row_key == row_key)
+                .map(|o| o.kind.clone());
+            let saved = is_post_saved(&app.preferences, post_id);
+            let quick = app.quick_reaction_emojis.clone();
+            (hovered, overlay_kind, saved, quick)
+        })
+        .unwrap_or_else(|| {
+            (
+                false,
+                None,
+                false,
+                vec!["+1".into(), "birthday".into(), "tada".into()],
+            )
+        });
+    let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
+
+    let hover_weak = app_weak.clone();
+    let hover_row_key = row_key_owned.clone();
 
     div()
         .id(row_id)
@@ -1366,7 +1769,25 @@ fn render_post_row_element(
         .when(consecutive, |this| this.pt_0p5())
         .pb(if is_last { px(20.) } else { px(4.) })
         .gap_3()
+        .when(show_hover_bar, |this| {
+            this.bg(cx.theme().secondary.opacity(0.45))
+        })
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+        .on_hover(move |hovered, _window, cx| {
+            if let Some(weak) = &hover_weak {
+                let _ = weak.update(cx, |app, cx| {
+                    if *hovered {
+                        if app.hovered_post_key.as_deref() != Some(hover_row_key.as_str()) {
+                            app.hovered_post_key = Some(hover_row_key.clone());
+                            cx.notify();
+                        }
+                    } else if app.hovered_post_key.as_deref() == Some(hover_row_key.as_str()) {
+                        app.hovered_post_key = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
         .when(allow_reply_action && !is_deleted, |this| {
             let reply_target_id = thread_root_id.clone();
             let weak = app_weak.clone();
@@ -1481,6 +1902,26 @@ fn render_post_row_element(
                                         ),
                                 )
                             })
+                            .when(is_saved, |this| {
+                                this.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(icon_filled(
+                                            AssetIconName::Bookmark,
+                                            11.,
+                                            rgb(GOLD_STAR),
+                                            true,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Label::new("Saved")
+                                                .text_xs()
+                                                .text_color(rgb(GOLD_STAR)),
+                                        ),
+                                )
+                            })
                             .when_some(
                                 priority.and_then(|p| render_post_priority_badge(p, cx)),
                                 |this, badge| this.child(badge),
@@ -1503,7 +1944,7 @@ fn render_post_row_element(
                             let weak = app_weak.clone();
                             this.child(
                                 div()
-                                    .id(SharedString::from(format!("reply-context-{post_id}")))
+                                    .id(SharedString::from(format!("reply-context-{row_key}")))
                                     .h_flex()
                                     .items_center()
                                     .gap_1p5()
@@ -1567,7 +2008,7 @@ fn render_post_row_element(
                         })
                         .when(!is_deleted && !message.trim().is_empty(), |this| {
                             this.child(render_post_message_body(
-                                post_id,
+                                expand_key,
                                 message,
                                 is_expanded,
                                 app_weak.as_ref(),
@@ -1588,7 +2029,13 @@ fn render_post_row_element(
                             this.child(render_message_attachments(attachments, cx))
                         })
                         .when(!reactions.is_empty(), |this| {
-                            this.child(render_reactions(reactions, cx))
+                            this.child(render_reactions(
+                                post_id,
+                                row_key,
+                                reactions,
+                                app_weak.as_ref(),
+                                cx,
+                            ))
                         }),
                 )
                 .when(show_thread_chip && reply_count > 0, |this| {
@@ -1601,7 +2048,7 @@ fn render_post_row_element(
                     let weak = app_weak.clone();
                     this.child(
                         div()
-                            .id(SharedString::from(format!("thread-chip-{post_id}")))
+                            .id(SharedString::from(format!("thread-chip-{row_key}")))
                             .h_flex()
                             .items_center()
                             .gap_1p5()
@@ -1637,6 +2084,19 @@ fn render_post_row_element(
                     )
                 }),
         )
+        .when(show_hover_bar, |this| {
+            this.child(render_post_hover_actions(
+                post_id,
+                row_key,
+                channel_id,
+                &quick_emojis,
+                reactions,
+                is_saved,
+                open_overlay_kind.as_ref(),
+                app_weak.as_ref(),
+                cx,
+            ))
+        })
         .into_any_element()
 }
 
@@ -1870,6 +2330,9 @@ fn render_timeline_row(
             ..
         } => render_post_row_element(
             post_id,
+            &format!("chat:{post_id}"),
+            post_id,
+            channel_id,
             root_id,
             author_name,
             author_initials,
@@ -1940,7 +2403,10 @@ fn render_thread_panel(
         let thread_post_id = format!("thread-{}", post.id);
         let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
         post_elements.push(render_post_row_element(
+            &post.id,
+            &format!("thread:{}", post.id),
             &thread_post_id,
+            &thread.channel_id,
             "",
             &author_name,
             &author_initials,
@@ -2350,6 +2816,737 @@ pub fn render_chat_session(
                     cx,
                 ))
             },
+        )
+        .into_any_element()
+}
+
+fn compute_remind_timestamps() -> Vec<(&'static str, i64)> {
+    let zoned = jiff::ZonedDateTime::now();
+    let now_secs = zoned.timestamp().as_second();
+    let tz = jiff::tz::TimeZone::system();
+
+    let tomorrow_9am = zoned
+        .date()
+        .tomorrow()
+        .ok()
+        .and_then(|d| d.at(9, 0, 0, 0).to_zoned_datetime(tz.clone()).ok())
+        .map(|z| z.timestamp().as_second())
+        .unwrap_or(now_secs + 86_400);
+
+    let days_until_monday = match zoned.weekday() {
+        jiff::civil::Weekday::Monday => 7,
+        jiff::civil::Weekday::Tuesday => 6,
+        jiff::civil::Weekday::Wednesday => 5,
+        jiff::civil::Weekday::Thursday => 4,
+        jiff::civil::Weekday::Friday => 3,
+        jiff::civil::Weekday::Saturday => 2,
+        jiff::civil::Weekday::Sunday => 1,
+    };
+    let next_monday_9am = zoned
+        .date()
+        .checked_add(jiff::Span::new().days(days_until_monday))
+        .ok()
+        .and_then(|d| d.at(9, 0, 0, 0).to_zoned_datetime(tz).ok())
+        .map(|z| z.timestamp().as_second())
+        .unwrap_or(now_secs + 7 * 86_400);
+
+    vec![
+        ("In 30 mins", now_secs + 30 * 60),
+        ("In 1 hour", now_secs + 60 * 60),
+        ("In 2 hours", now_secs + 2 * 60 * 60),
+        ("Tomorrow at 9:00 AM", tomorrow_9am),
+        ("Next Monday at 9:00 AM", next_monday_9am),
+    ]
+}
+
+fn render_menu_item(
+    id: &str,
+    icon_name: AssetIconName,
+    label: &str,
+    shortcut: Option<&str>,
+    trailing_chevron: bool,
+    on_click: impl Fn(&mut LoginApp, &mut Window, &mut Context<LoginApp>) + 'static,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.bg(cx.theme().secondary_hover))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(icon(icon_name, 14., cx.theme().muted_foreground, cx))
+                .child(
+                    Label::new(label.to_string())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground),
+                ),
+        )
+        .when_some(shortcut, |this, sc| {
+            this.child(
+                Label::new(sc.to_string())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .when(trailing_chevron, |this| {
+            this.child(icon(
+                AssetIconName::ChevronRight,
+                13.,
+                cx.theme().muted_foreground,
+                cx,
+            ))
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            on_click(this, window, cx);
+        }))
+        .into_any_element()
+}
+
+pub fn render_post_overlay(
+    app: &LoginApp,
+    overlay: &PostOverlayState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let post_id = overlay.post_id.clone();
+    let row_key = overlay.row_key.clone();
+    let channel_id = overlay.channel_id.clone();
+    let anchor = overlay.anchor;
+
+    let is_saved = is_post_saved(&app.preferences, &post_id);
+    let is_pinned = app.find_post(&post_id).is_some_and(|p| p.is_pinned);
+
+    let panel: AnyElement = match overlay.kind {
+        PostOverlayKind::ActionMenu => {
+            let pid_reply = post_id.clone();
+            let pid_forward = post_id.clone();
+            let pid_unread = post_id.clone();
+            let pid_remind = post_id.clone();
+            let rkey_remind = row_key.clone();
+            let ch_remind = channel_id.clone();
+            let pid_save = post_id.clone();
+            let pid_pin = post_id.clone();
+            let pid_link = post_id.clone();
+            let pid_text = post_id.clone();
+
+            div()
+                .id("post-action-dropdown")
+                .v_flex()
+                .w(px(220.))
+                .p_1p5()
+                .gap_0p5()
+                .rounded(cx.theme().radius_lg)
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(render_menu_item(
+                    "menu-reply",
+                    AssetIconName::Reply,
+                    "Reply",
+                    Some("R"),
+                    false,
+                    move |app, window, cx| {
+                        app.reply_to_post(pid_reply.clone(), Some(window), cx);
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-forward",
+                    AssetIconName::Forward,
+                    "Forward",
+                    Some("F"),
+                    false,
+                    move |app, window, cx| {
+                        app.open_forward_modal(pid_forward.clone(), Some(window), cx);
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-unread",
+                    AssetIconName::MailOpen,
+                    "Mark as Unread",
+                    Some("U"),
+                    false,
+                    move |app, _, cx| {
+                        app.close_post_overlay(cx);
+                        app.mark_post_as_unread(pid_unread.clone(), cx);
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-remind",
+                    AssetIconName::Bell,
+                    "Remind",
+                    None,
+                    true,
+                    move |app, window, cx| {
+                        app.open_post_overlay(
+                            pid_remind.clone(),
+                            rkey_remind.clone(),
+                            ch_remind.clone(),
+                            PostOverlayKind::RemindMenu,
+                            anchor,
+                            Some(window),
+                            cx,
+                        );
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-save",
+                    AssetIconName::Bookmark,
+                    if is_saved {
+                        "Remove from Saved"
+                    } else {
+                        "Save Message"
+                    },
+                    Some("S"),
+                    false,
+                    move |app, _, cx| {
+                        app.close_post_overlay(cx);
+                        app.toggle_save_post(pid_save.clone(), cx);
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-pin",
+                    AssetIconName::Pin,
+                    if is_pinned {
+                        "Unpin from Channel"
+                    } else {
+                        "Pin to Channel"
+                    },
+                    Some("P"),
+                    false,
+                    move |app, _, cx| {
+                        app.close_post_overlay(cx);
+                        app.toggle_pin_post(pid_pin.clone(), cx);
+                    },
+                    cx,
+                ))
+                .child(render_menu_item(
+                    "menu-copy-link",
+                    AssetIconName::Link,
+                    "Copy Link",
+                    Some("K"),
+                    false,
+                    move |app, _, cx| {
+                        app.close_post_overlay(cx);
+                        app.copy_post_link(pid_link.clone(), cx);
+                    },
+                    cx,
+                ))
+                .child(div().w_full().h(px(1.)).bg(cx.theme().border).my_1())
+                .child(render_menu_item(
+                    "menu-copy-text",
+                    AssetIconName::Copy,
+                    "Copy Text",
+                    Some("C"),
+                    false,
+                    move |app, _, cx| {
+                        app.close_post_overlay(cx);
+                        app.copy_post_text(pid_text.clone(), cx);
+                    },
+                    cx,
+                ))
+                .into_any_element()
+        }
+        PostOverlayKind::RemindMenu => {
+            let pid_back = post_id.clone();
+            let rkey_back = row_key.clone();
+            let ch_back = channel_id.clone();
+            let options = compute_remind_timestamps();
+
+            div()
+                .id("post-remind-dropdown")
+                .v_flex()
+                .w(px(230.))
+                .p_1p5()
+                .gap_0p5()
+                .rounded(cx.theme().radius_lg)
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("remind-back")
+                        .h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .child(icon(
+                            AssetIconName::ChevronLeft,
+                            13.,
+                            cx.theme().muted_foreground,
+                            cx,
+                        ))
+                        .child(
+                            Label::new("Remind me about this")
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_post_overlay(
+                                pid_back.clone(),
+                                rkey_back.clone(),
+                                ch_back.clone(),
+                                PostOverlayKind::ActionMenu,
+                                anchor,
+                                Some(window),
+                                cx,
+                            );
+                        })),
+                )
+                .child(div().w_full().h(px(1.)).bg(cx.theme().border).my_0p5())
+                .children(options.into_iter().enumerate().map(|(idx, (label, ts))| {
+                    let pid_opt = post_id.clone();
+                    render_menu_item(
+                        &format!("remind-opt-{idx}"),
+                        AssetIconName::Clock,
+                        label,
+                        None,
+                        false,
+                        move |app, _, cx| {
+                            app.close_post_overlay(cx);
+                            app.set_post_reminder(pid_opt.clone(), ts, label, cx);
+                        },
+                        cx,
+                    )
+                }))
+                .into_any_element()
+        }
+        PostOverlayKind::EmojiPicker => {
+            let emojis = filter_emojis(
+                &app.post_emoji_query,
+                app.post_emoji_category,
+                &app.custom_emojis,
+            );
+            div()
+                .id("post-emoji-picker")
+                .v_flex()
+                .w(px(320.))
+                .p_3()
+                .gap_2()
+                .rounded(cx.theme().radius_lg)
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Label::new("Add Reaction")
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            Button::new("post-emoji-close")
+                                .xsmall()
+                                .ghost()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_post_overlay(cx);
+                                })),
+                        ),
+                )
+                .child(Input::new(&app.post_emoji_query_input).small())
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("post-ecat-all")
+                                .xsmall()
+                                .when(app.post_emoji_category.is_none(), |b| b.primary())
+                                .when(app.post_emoji_category.is_some(), |b| b.ghost())
+                                .label("All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_post_emoji_category(None, cx);
+                                })),
+                        )
+                        .children(EmojiCategory::ALL.into_iter().map(|cat| {
+                            let active = app.post_emoji_category == Some(cat);
+                            Button::new(SharedString::from(format!("post-ecat-{}", cat.label())))
+                                .xsmall()
+                                .when(active, |b| b.primary())
+                                .when(!active, |b| b.ghost())
+                                .label(cat.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_post_emoji_category(Some(cat), cx);
+                                }))
+                        })),
+                )
+                .child(
+                    div()
+                        .id("post-emoji-grid")
+                        .h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .max_h(px(190.))
+                        .overflow_y_scrollbar()
+                        .when(emojis.is_empty(), |d| {
+                            d.child(
+                                Label::new("No matching emojis")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        })
+                        .children(
+                            emojis
+                                .into_iter()
+                                .take(48)
+                                .enumerate()
+                                .map(|(idx, choice)| {
+                                    let pid_react = post_id.clone();
+                                    let ename = choice.name.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "post-emoji-opt-{idx}-{}",
+                                            choice.name
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .min_w(px(34.))
+                                        .h(px(30.))
+                                        .px_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .child(render_emoji_glyph(
+                                            if choice.is_custom {
+                                                format!(":{}:", choice.name)
+                                            } else {
+                                                choice.glyph
+                                            },
+                                            16.,
+                                            choice.is_custom,
+                                            cx,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.close_post_overlay(cx);
+                                            this.toggle_post_reaction(
+                                                pid_react.clone(),
+                                                ename.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                }),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    div()
+        .id("post-overlay-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_post_overlay(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.close_post_overlay(cx);
+            }),
+        )
+        .child(
+            anchored()
+                .position(anchor)
+                .anchor(Anchor::TopRight)
+                .snap_to_window_with_margin(px(8.))
+                .child(panel),
+        )
+        .into_any_element()
+}
+
+pub fn render_forward_modal(
+    app: &LoginApp,
+    modal: &ForwardModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let Some(session) = &app.session else {
+        return div().into_any_element();
+    };
+    let sections = app
+        .sidebar_data
+        .as_ref()
+        .map(|data| {
+            build_sidebar_sections(
+                data,
+                &session.user,
+                modal.selected_channel_id.as_deref(),
+                &app.forward_channel_filter,
+                false,
+            )
+        })
+        .unwrap_or_default();
+
+    let mut channels: Vec<SidebarChannelItem> = Vec::new();
+    let mut seen = HashSet::new();
+    for section in sections {
+        for item in section.items {
+            if seen.insert(item.channel.id.clone()) {
+                channels.push(item);
+            }
+        }
+    }
+
+    let snippet = app
+        .find_post(&modal.post_id)
+        .map(|p| {
+            let trimmed = p.message.trim();
+            if trimmed.is_empty() {
+                "(attachment / post)".to_string()
+            } else {
+                trimmed.chars().take(140).collect::<String>()
+            }
+        })
+        .unwrap_or_default();
+
+    div()
+        .id("forward-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000066))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_forward_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("forward-modal-card")
+                .v_flex()
+                .w(px(440.))
+                .max_w(px(440.))
+                .p_4()
+                .gap_3()
+                .rounded(cx.theme().radius_lg)
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Label::new("Forward message")
+                                .text_base()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            Button::new("forward-close-btn")
+                                .xsmall()
+                                .ghost()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_forward_modal(cx);
+                                })),
+                        ),
+                )
+                .child(Input::new(&app.forward_channel_filter_input).small())
+                .child(
+                    div()
+                        .id("forward-channel-list")
+                        .v_flex()
+                        .max_h(px(200.))
+                        .overflow_y_scrollbar()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_1()
+                        .gap_0p5()
+                        .when(channels.is_empty(), |this| {
+                            this.child(
+                                div().p_2().child(
+                                    Label::new("No matching channels")
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                            )
+                        })
+                        .children(channels.into_iter().map(|item| {
+                            let ch_id = item.channel.id.clone();
+                            let selected =
+                                modal.selected_channel_id.as_deref() == Some(ch_id.as_str());
+                            let icon_name = match item.kind {
+                                SidebarChannelKind::Public => AssetIconName::Globe,
+                                SidebarChannelKind::Private => AssetIconName::Lock,
+                                SidebarChannelKind::Direct { .. } => AssetIconName::User,
+                                SidebarChannelKind::Group { .. } => AssetIconName::Users,
+                            };
+                            div()
+                                .id(SharedString::from(format!("fwd-ch-{ch_id}")))
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .when(selected, |s| s.bg(cx.theme().accent))
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(
+                                            icon_name,
+                                            13.,
+                                            cx.theme().muted_foreground,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Label::new(item.display_name)
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground),
+                                        ),
+                                )
+                                .when(selected, |this| {
+                                    this.child(icon(
+                                        AssetIconName::Check,
+                                        13.,
+                                        cx.theme().primary,
+                                        cx,
+                                    ))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_forward_channel(ch_id.clone(), cx);
+                                }))
+                        })),
+                )
+                .when(!snippet.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(6.))
+                            .bg(cx.theme().secondary)
+                            .border_l_2()
+                            .border_color(cx.theme().primary)
+                            .child(
+                                Label::new(snippet)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                })
+                .child(Input::new(&app.forward_comment_input).small())
+                .when_some(modal.error.clone(), |this, err| {
+                    this.child(Label::new(err).text_xs().text_color(cx.theme().danger))
+                })
+                .child(
+                    div()
+                        .h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("forward-cancel-btn")
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_forward_modal(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("forward-submit-btn")
+                                .small()
+                                .primary()
+                                .label(if modal.is_submitting {
+                                    "Forwarding..."
+                                } else {
+                                    "Forward"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_forward_post(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render_toast(message: SharedString, is_error: bool, cx: &App) -> AnyElement {
+    div()
+        .absolute()
+        .bottom(px(20.))
+        .right(px(24.))
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(if is_error {
+            cx.theme().danger
+        } else {
+            cx.theme().border
+        })
+        .bg(cx.theme().background)
+        .shadow_lg()
+        .child(icon(
+            if is_error {
+                AssetIconName::CircleAlert
+            } else {
+                AssetIconName::Check
+            },
+            14.,
+            if is_error {
+                cx.theme().danger
+            } else {
+                cx.theme().primary
+            },
+            cx,
+        ))
+        .child(
+            Label::new(message)
+                .text_xs()
+                .font_medium()
+                .text_color(cx.theme().foreground),
         )
         .into_any_element()
 }

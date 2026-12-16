@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::LoginApp;
-use crate::chat::format_file_size;
+use crate::chat::{format_file_size, render_emoji_glyph};
 use crate::icons::icon;
 use crate::mattermost::{CustomEmoji, FileInfo, PostPriorityMetadata};
 
@@ -575,6 +575,7 @@ const BUILTIN_EMOJIS: &[(&str, &str, EmojiCategory)] = &[
     ("sparkling_heart", "💖", EmojiCategory::Hearts),
     ("rocket", "🚀", EmojiCategory::Objects),
     ("tada", "🎉", EmojiCategory::Objects),
+    ("birthday", "🎂", EmojiCategory::Objects),
     ("fire", "🔥", EmojiCategory::Objects),
     ("sparkles", "✨", EmojiCategory::Objects),
     ("bulb", "💡", EmojiCategory::Objects),
@@ -1248,11 +1249,12 @@ fn render_emoji_gif_popover(
                                         .rounded(px(5.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
-                                        .child(
-                                            Label::new(label_text)
-                                                .text_sm()
-                                                .text_color(cx.theme().foreground),
-                                        )
+                                        .child(render_emoji_glyph(
+                                            label_text,
+                                            16.,
+                                            entry.is_custom,
+                                            cx,
+                                        ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.insert_composer_emoji(
                                                 &insert_target,
