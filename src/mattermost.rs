@@ -640,6 +640,65 @@ pub fn login(server_url: &str, login_id: &str, password: &str) -> Result<LoginSu
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreSessionError {
+    Unauthorized(String),
+    Other(String),
+}
+
+pub fn restore_session(server_url: &str, token: &str) -> Result<LoginSuccess, RestoreSessionError> {
+    let base = server_url.trim().trim_end_matches('/');
+    let token = token.trim();
+    if base.is_empty() {
+        return Err(RestoreSessionError::Other(
+            "Server URL is required.".to_string(),
+        ));
+    }
+    if token.is_empty() {
+        return Err(RestoreSessionError::Unauthorized(
+            "Missing session token.".to_string(),
+        ));
+    }
+
+    let url = format!("{base}/api/v4/users/me");
+    let agent = build_agent();
+    let mut response = agent
+        .get(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("Origin", base)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .call()
+        .map_err(|err| RestoreSessionError::Other(format!("Network error: {err}")))?;
+
+    let status = response.status().as_u16();
+    let response_text = response.body_mut().read_to_string().map_err(|err| {
+        RestoreSessionError::Other(format!("Failed to read server response: {err}"))
+    })?;
+
+    if (200..300).contains(&status) {
+        let user: MattermostUser = serde_json::from_str(&response_text).map_err(|err| {
+            RestoreSessionError::Other(format!("Unexpected server response: {err}"))
+        })?;
+        Ok(LoginSuccess {
+            user,
+            token: Some(token.to_string()),
+            server_url: base.to_string(),
+        })
+    } else {
+        let message = serde_json::from_str::<ApiErrorBody>(&response_text)
+            .ok()
+            .map(|e| e.message)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| format!("Session validation failed with HTTP {status}"));
+        if status == 401 || status == 403 {
+            Err(RestoreSessionError::Unauthorized(message))
+        } else {
+            Err(RestoreSessionError::Other(message))
+        }
+    }
+}
+
 fn require_token(session: &LoginSuccess) -> Result<&str, String> {
     session
         .token

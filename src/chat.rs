@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
@@ -23,6 +23,10 @@ use crate::mattermost::{
 use crate::sidebar::{GOLD_STAR, status_color};
 
 const POST_COLLAPSE_TIMEOUT_MS: i64 = 300_000;
+const MAX_COLLAPSED_POST_HEIGHT: f32 = 360.0;
+const COLLAPSE_VISUAL_LINE_THRESHOLD: usize = 18;
+const COLLAPSE_CHARS_PER_LINE: usize = 78;
+const COLLAPSE_CHAR_THRESHOLD: usize = 1400;
 const NEW_MESSAGES_COLOR: u32 = 0xd24b4e;
 const BOT_BADGE_BG: u32 = 0x1e325c;
 const PIN_BADGE_COLOR: u32 = 0xd97706;
@@ -1166,6 +1170,148 @@ fn render_reactions(reactions: &[GroupedReaction], cx: &App) -> impl IntoElement
         }))
 }
 
+fn is_long_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() >= COLLAPSE_CHAR_THRESHOLD {
+        return true;
+    }
+    let mut visual_lines = 0usize;
+    for line in trimmed.split('\n') {
+        let len = line.chars().count();
+        visual_lines += len.div_ceil(COLLAPSE_CHARS_PER_LINE).max(1);
+        if visual_lines >= COLLAPSE_VISUAL_LINE_THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_show_more_button(
+    post_id: &str,
+    is_expanded: bool,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
+    let label = if is_expanded {
+        "Show less"
+    } else {
+        "Show more"
+    };
+    let icon_name = if is_expanded {
+        AssetIconName::ChevronUp
+    } else {
+        AssetIconName::ChevronDown
+    };
+    let pid = post_id.to_string();
+    let weak = app_weak.cloned();
+
+    div().h_flex().w_full().justify_center().pt_1().child(
+        div()
+            .id(SharedString::from(format!("show-more-btn-{post_id}")))
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .cursor_pointer()
+            .hover(|s| s.bg(cx.theme().secondary_hover))
+            .child(icon(icon_name, 12., cx.theme().primary, cx))
+            .child(
+                Label::new(label)
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().primary),
+            )
+            .on_click(move |_, _, cx| {
+                if let Some(weak) = &weak {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.toggle_post_expanded(pid.clone(), cx);
+                    });
+                }
+            }),
+    )
+}
+
+fn render_post_message_body(
+    post_id: &str,
+    message: &str,
+    is_expanded: bool,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> AnyElement {
+    let md_view = TextView::markdown(
+        SharedString::from(format!("post-md-{post_id}")),
+        message.to_string(),
+    )
+    .selectable(true);
+
+    if !is_long_message(message) {
+        return div()
+            .w_full()
+            .min_w_0()
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .child(md_view)
+            .into_any_element();
+    }
+
+    if is_expanded {
+        div()
+            .v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(md_view),
+            )
+            .child(render_show_more_button(post_id, true, app_weak, cx))
+            .into_any_element()
+    } else {
+        div()
+            .v_flex()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(MAX_COLLAPSED_POST_HEIGHT))
+                    .overflow_hidden()
+                    .text_sm()
+                    .text_color(cx.theme().foreground)
+                    .child(md_view)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(56.))
+                            .bg(linear_gradient(
+                                0.,
+                                linear_color_stop(cx.theme().background, 0.),
+                                linear_color_stop(cx.theme().background.opacity(0.), 1.),
+                            )),
+                    ),
+            )
+            .child(render_show_more_button(post_id, false, app_weak, cx))
+            .into_any_element()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_post_row_element(
     post_id: &str,
@@ -1178,6 +1324,7 @@ fn render_post_row_element(
     is_pinned: bool,
     is_edited: bool,
     is_deleted: bool,
+    is_expanded: bool,
     message: &str,
     reply_context: Option<&ReplyContext>,
     reply_count: i64,
@@ -1352,20 +1499,13 @@ fn render_post_row_element(
                     )
                 })
                 .when(!is_deleted && !message.trim().is_empty(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("post-md-{post_id}")),
-                                    message.to_string(),
-                                )
-                                .selectable(true),
-                            ),
-                    )
+                    this.child(render_post_message_body(
+                        post_id,
+                        message,
+                        is_expanded,
+                        app_weak.as_ref(),
+                        cx,
+                    ))
                 })
                 .when(is_edited, |this| {
                     this.child(
@@ -1435,6 +1575,7 @@ fn render_timeline_row(
     row: &TimelineRow,
     is_last: bool,
     channel_id: &str,
+    expanded_post_ids: &HashSet<String>,
     app_weak: &WeakEntity<LoginApp>,
     cx: &App,
 ) -> AnyElement {
@@ -1667,6 +1808,7 @@ fn render_timeline_row(
             *is_pinned,
             *is_edited,
             *is_deleted,
+            expanded_post_ids.contains(post_id),
             message,
             reply_context.as_ref(),
             *reply_count,
@@ -1722,8 +1864,10 @@ fn render_thread_panel(
         let is_edited = post.edit_at > post.create_at && post.delete_at == 0;
         let is_deleted = post.delete_at > 0;
 
+        let thread_post_id = format!("thread-{}", post.id);
+        let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
         post_elements.push(render_post_row_element(
-            &format!("thread-{}", post.id),
+            &thread_post_id,
             &author_name,
             &author_initials,
             author_is_bot,
@@ -1733,6 +1877,7 @@ fn render_thread_panel(
             post.is_pinned,
             is_edited,
             is_deleted,
+            is_expanded,
             &post.message,
             None,
             0,
@@ -1741,7 +1886,7 @@ fn render_thread_panel(
             &reactions,
             priority,
             false,
-            None,
+            Some(cx.entity().downgrade()),
             idx + 1 == total,
             cx,
         ));
@@ -1940,6 +2085,7 @@ pub fn render_chat_session(
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
+    let expanded_post_ids = app.expanded_post_ids.clone();
 
     let main_pane = div()
         .v_flex()
@@ -2042,6 +2188,7 @@ pub fn render_chat_session(
                                         row,
                                         is_last,
                                         &scroller_ch_id,
+                                        &expanded_post_ids,
                                         &app_weak,
                                         cx,
                                     )
@@ -2135,7 +2282,8 @@ mod tests {
 
     use super::{
         ChannelChatCache, TimelineRow, build_timeline_rows_with_tz, emoji_display,
-        format_date_separator, format_file_size, format_post_time, merge_posts_into_cache,
+        format_date_separator, format_file_size, format_post_time, is_long_message,
+        merge_posts_into_cache,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -2445,5 +2593,27 @@ mod tests {
         );
         assert!(!rows_crt.iter().any(|r| r.post_id() == Some("reply")));
         assert!(rows_crt.iter().any(|r| r.post_id() == Some("root")));
+    }
+
+    #[test]
+    fn is_long_message_detects_tall_and_long_posts() {
+        assert!(!is_long_message(""));
+        assert!(!is_long_message("   \n\n  "));
+        assert!(!is_long_message("Hello team, quick update on the release."));
+
+        let ten_lines = (0..10)
+            .map(|i| format!("Line {i}: short status update"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_long_message(&ten_lines));
+
+        let twenty_lines = (0..20)
+            .map(|i| format!("Line {i}: log entry"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_long_message(&twenty_lines));
+
+        let long_single_paragraph = "word ".repeat(320);
+        assert!(is_long_message(&long_single_paragraph));
     }
 }

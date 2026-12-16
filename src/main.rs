@@ -2,6 +2,7 @@ mod chat;
 mod composer;
 mod icons;
 mod mattermost;
+mod session_store;
 mod sidebar;
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +28,7 @@ pub(crate) struct LoginApp {
     password_input: Entity<InputState>,
     password_visible: bool,
     is_loading: bool,
+    is_restoring_session: bool,
     error_message: Option<SharedString>,
     pub(crate) session: Option<LoginSuccess>,
     pub(crate) teams: Vec<Team>,
@@ -50,6 +52,7 @@ pub(crate) struct LoginApp {
     pub(crate) thread_composer_key: Option<String>,
     pub(crate) composer_drafts: HashMap<String, composer::ComposerDraft>,
     pub(crate) custom_emojis: Vec<mattermost::CustomEmoji>,
+    pub(crate) expanded_post_ids: HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -112,12 +115,13 @@ impl LoginApp {
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
         ];
 
-        Self {
+        let mut app = Self {
             server_input,
             login_id_input,
             password_input,
             password_visible: false,
             is_loading: false,
+            is_restoring_session: true,
             error_message: None,
             session: None,
             teams: Vec::new(),
@@ -141,8 +145,97 @@ impl LoginApp {
             thread_composer_key: None,
             composer_drafts: HashMap::new(),
             custom_emojis: Vec::new(),
+            expanded_post_ids: HashSet::new(),
             _subscriptions: subscriptions,
+        };
+        app.restore_saved_session(window, cx);
+        app
+    }
+
+    fn apply_authenticated_session(
+        &mut self,
+        session: LoginSuccess,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error_message = None;
+        self.session = Some(session);
+        self.sidebar_loading = true;
+        self.sidebar_error = None;
+        window.resize(size(px(1200.0), px(780.0)));
+        self.load_initial_workspace(cx);
+    }
+
+    fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        enum RestoreOutcome {
+            NoSession,
+            KeyringError(String),
+            Restored(LoginSuccess),
+            Failed {
+                server_url: String,
+                error: mattermost::RestoreSessionError,
+            },
         }
+
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let stored = match session_store::load_session() {
+                            Ok(Some(stored)) => stored,
+                            Ok(None) => return RestoreOutcome::NoSession,
+                            Err(err) => return RestoreOutcome::KeyringError(err),
+                        };
+
+                        match mattermost::restore_session(&stored.server_url, &stored.token) {
+                            Ok(session) => RestoreOutcome::Restored(session),
+                            Err(error) => {
+                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
+                                {
+                                    let _ = session_store::clear_session();
+                                }
+                                RestoreOutcome::Failed {
+                                    server_url: stored.server_url,
+                                    error,
+                                }
+                            }
+                        }
+                    })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.is_restoring_session = false;
+                        match outcome {
+                            RestoreOutcome::NoSession => {}
+                            RestoreOutcome::KeyringError(err) => {
+                                eprintln!("Warning: failed to load session from OS keyring: {err}");
+                            }
+                            RestoreOutcome::Restored(session) => {
+                                this.apply_authenticated_session(session, window, cx);
+                            }
+                            RestoreOutcome::Failed { server_url, error } => {
+                                this.server_input.update(cx, |state, cx| {
+                                    state.set_value(server_url, window, cx);
+                                });
+                                let message = match error {
+                                    mattermost::RestoreSessionError::Unauthorized(_) => {
+                                        "Saved session expired. Please sign in again.".to_string()
+                                    }
+                                    mattermost::RestoreSessionError::Other(msg) => {
+                                        format!("Could not restore session: {msg}")
+                                    }
+                                };
+                                this.error_message = Some(message.into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
     }
 
     fn on_input_event(
@@ -171,7 +264,7 @@ impl LoginApp {
     }
 
     fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_loading {
+        if self.is_loading || self.is_restoring_session {
             return;
         }
 
@@ -196,12 +289,21 @@ impl LoginApp {
                         this.is_loading = false;
                         match result {
                             Ok(session) => {
-                                this.error_message = None;
-                                this.session = Some(session);
-                                this.sidebar_loading = true;
-                                this.sidebar_error = None;
-                                window.resize(size(px(1200.0), px(780.0)));
-                                this.load_initial_workspace(cx);
+                                if let Some(token) = session.token.clone() {
+                                    let server_url = session.server_url.clone();
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            if let Err(err) =
+                                                session_store::save_session(&server_url, &token)
+                                            {
+                                                eprintln!(
+                                                    "Warning: failed to save session to OS keyring: {err}"
+                                                );
+                                            }
+                                        })
+                                        .detach();
+                                }
+                                this.apply_authenticated_session(session, window, cx);
                             }
                             Err(err) => {
                                 this.error_message = Some(err.into());
@@ -1505,7 +1607,21 @@ impl LoginApp {
             .detach();
     }
 
+    pub(crate) fn toggle_post_expanded(&mut self, post_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_post_ids.remove(&post_id) {
+            self.expanded_post_ids.insert(post_id);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = session_store::clear_session() {
+                    eprintln!("Warning: failed to clear session from OS keyring: {err}");
+                }
+            })
+            .detach();
         self.session = None;
         self.error_message = None;
         self.teams.clear();
@@ -1524,6 +1640,7 @@ impl LoginApp {
         self.thread_composer_key = None;
         self.composer_drafts.clear();
         self.custom_emojis.clear();
+        self.expanded_post_ids.clear();
         self.channel_composer.clear_after_send(window, cx);
         self.thread_composer.clear_after_send(window, cx);
         self.filter_query.clear();
@@ -1723,12 +1840,14 @@ impl LoginApp {
                 Button::new("sign-in")
                     .primary()
                     .w_full()
-                    .label(if self.is_loading {
+                    .label(if self.is_restoring_session {
+                        "Restoring Session..."
+                    } else if self.is_loading {
                         "Signing In..."
                     } else {
                         "Sign In"
                     })
-                    .disabled(self.is_loading)
+                    .disabled(self.is_loading || self.is_restoring_session)
                     .on_click(cx.listener(|this, _, window, cx| this.submit_login(window, cx))),
             )
     }
