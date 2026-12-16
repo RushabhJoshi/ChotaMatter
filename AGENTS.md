@@ -4,6 +4,10 @@
 
 This repository is a Rust desktop application built with GPUI Kit. `src/main.rs` defines the sign-in interface and application flow; `src/mattermost.rs` contains Mattermost API requests, response models, and related unit tests. `Cargo.toml` declares the package and dependencies, and `Cargo.lock` pins dependency versions. There are currently no separate asset or integration-test directories.
 
+## Design & Behavior Reference
+
+This client closely follows https://github.com/mattermost/desktop for desktop UI conventions, interaction patterns, and Mattermost behavior.
+
 ## Build, Test, and Development Commands
 
 - `cargo run` builds and launches the desktop application.
