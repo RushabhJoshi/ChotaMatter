@@ -1450,16 +1450,222 @@ fn render_show_more_button(
     )
 }
 
+const ASCII_EMOTICONS: &[(&str, &str)] = &[
+    ("O:-)", "😇"),
+    ("O:)", "😇"),
+    (">:-(", "😠"),
+    (">:(", "😠"),
+    (">:-)", "😈"),
+    (">:)", "😈"),
+    (":'-(", "😢"),
+    (":'(", "😢"),
+    ("</3", "💔"),
+    ("<3", "❤️"),
+    (":-)", "🙂"),
+    (":)", "🙂"),
+    (":-D", "😀"),
+    (":D", "😀"),
+    (";-)", "😉"),
+    (";)", "😉"),
+    (":-P", "😛"),
+    (":P", "😛"),
+    (":-p", "😛"),
+    (":p", "😛"),
+    (":-(", "🙁"),
+    (":(", "🙁"),
+    (":-O", "😮"),
+    (":O", "😮"),
+    (":-o", "😮"),
+    (":o", "😮"),
+    (":-S", "😖"),
+    (":S", "😖"),
+    (":-s", "😖"),
+    (":s", "😖"),
+    (":-|", "😐"),
+    (":|", "😐"),
+    (":-/", "😕"),
+    (":/", "😕"),
+    (":-*", "😘"),
+    (":*", "😘"),
+    ("B-)", "😎"),
+    ("B)", "😎"),
+    ("8-)", "😎"),
+    ("8)", "😎"),
+    ("XD", "😆"),
+    ("xD", "😆"),
+];
+
+fn is_emoticon_trailing_boundary(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(ch) => {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '"' | '\''
+                )
+        }
+    }
+}
+
+fn replace_emoticons_in_prose(segment: &str, out: &mut String) {
+    let mut i = 0;
+    while i < segment.len() {
+        let prev_ok = i == 0
+            || segment[..i]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+
+        if prev_ok {
+            let tail = &segment[i..];
+            if let Some(&(ascii, emoji)) = ASCII_EMOTICONS.iter().find(|&&(pat, _)| {
+                tail.starts_with(pat) && is_emoticon_trailing_boundary(&tail[pat.len()..])
+            }) {
+                out.push_str(emoji);
+                i += ascii.len();
+                continue;
+            }
+        }
+
+        let ch = segment[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
+    let trimmed = line
+        .strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    // Backtick info strings cannot contain backticks in CommonMark.
+    if first == '`' && trimmed[count..].contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_fence_closer(line: &str, fence_char: char, min_len: usize) -> bool {
+    let trimmed = line
+        .strip_prefix("   ")
+        .or_else(|| line.strip_prefix("  "))
+        .or_else(|| line.strip_prefix(' '))
+        .unwrap_or(line);
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= min_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty()
+}
+
+fn find_closing_backticks(text: &str, tick_len: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == tick_len {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn replace_emoticons_outside_inline_code(text: &str, out: &mut String) {
+    let mut prose_start = 0;
+    let mut i = 0;
+    let bytes = text.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let tick_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - tick_start;
+            if let Some(close_rel) = find_closing_backticks(&text[i..], tick_len) {
+                replace_emoticons_in_prose(&text[prose_start..tick_start], out);
+                let code_end = i + close_rel;
+                out.push_str(&text[tick_start..code_end]);
+                i = code_end;
+                prose_start = code_end;
+            }
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            i += ch.len_utf8();
+        }
+    }
+
+    if prose_start < text.len() {
+        replace_emoticons_in_prose(&text[prose_start..], out);
+    }
+}
+
+pub(crate) fn format_post_message_text<'a>(
+    message: &'a str,
+    render_emoticons_as_emoji: bool,
+) -> std::borrow::Cow<'a, str> {
+    if !render_emoticons_as_emoji || message.is_empty() {
+        return std::borrow::Cow::Borrowed(message);
+    }
+
+    let mut out = String::with_capacity(message.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    let mut prose_buf = String::new();
+
+    for line in message.split_inclusive('\n') {
+        let line_no_nl = line.strip_suffix('\n').unwrap_or(line);
+        let line_no_cr = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+
+        if let Some((fence_char, min_len)) = active_fence {
+            out.push_str(line);
+            if is_fence_closer(line_no_cr, fence_char, min_len) {
+                active_fence = None;
+            }
+        } else if let Some(fence) = parse_fence_opener(line_no_cr) {
+            if !prose_buf.is_empty() {
+                replace_emoticons_outside_inline_code(&prose_buf, &mut out);
+                prose_buf.clear();
+            }
+            out.push_str(line);
+            active_fence = Some(fence);
+        } else {
+            prose_buf.push_str(line);
+        }
+    }
+
+    if !prose_buf.is_empty() {
+        replace_emoticons_outside_inline_code(&prose_buf, &mut out);
+    }
+
+    std::borrow::Cow::Owned(out)
+}
+
 fn render_post_message_body(
     post_id: &str,
     message: &str,
     is_expanded: bool,
+    render_emoticons_as_emoji: bool,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
+    let rendered_message = format_post_message_text(message, render_emoticons_as_emoji);
     let md_view = TextView::markdown(
         SharedString::from(format!("post-md-{post_id}")),
-        message.to_string(),
+        rendered_message.into_owned(),
     )
     .selectable(true);
 
@@ -1536,6 +1742,7 @@ fn render_post_hover_actions(
     row_key: &str,
     channel_id: &str,
     quick_emojis: &[String],
+    show_quick_reactions: bool,
     reactions: &[GroupedReaction],
     is_saved: bool,
     open_overlay_kind: Option<&PostOverlayKind>,
@@ -1564,42 +1771,44 @@ fn render_post_hover_actions(
         .bg(cx.theme().background)
         .shadow_md()
         .on_click(|_, _, cx| cx.stop_propagation())
-        .children(quick_emojis.iter().enumerate().map(|(idx, emoji_name)| {
-            let reacted = reactions.iter().any(|r| {
-                r.reacted_by_me
-                    && (r.emoji_name == *emoji_name
-                        || (matches!(r.emoji_name.as_str(), "+1" | "thumbsup")
-                            && matches!(emoji_name.as_str(), "+1" | "thumbsup")))
-            });
-            let pid = post_id.to_string();
-            let ename = emoji_name.clone();
-            let weak = app_weak.cloned();
-            div()
-                .id(SharedString::from(format!("quick-react-{row_key}-{idx}")))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(26.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .when(reacted, |s| s.bg(cx.theme().accent))
-                .hover(|s| s.bg(cx.theme().secondary_hover))
-                .child(render_emoji_glyph(
-                    emoji_display(emoji_name),
-                    15.,
-                    false,
-                    cx,
-                ))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(weak) = &weak {
-                        let _ = weak.update(cx, |app, cx| {
-                            app.toggle_post_reaction(pid.clone(), ename.clone(), cx);
-                        });
-                    }
-                })
-        }))
-        .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border).mx_0p5())
+        .when(show_quick_reactions, |this| {
+            this.children(quick_emojis.iter().enumerate().map(|(idx, emoji_name)| {
+                let reacted = reactions.iter().any(|r| {
+                    r.reacted_by_me
+                        && (r.emoji_name == *emoji_name
+                            || (matches!(r.emoji_name.as_str(), "+1" | "thumbsup")
+                                && matches!(emoji_name.as_str(), "+1" | "thumbsup")))
+                });
+                let pid = post_id.to_string();
+                let ename = emoji_name.clone();
+                let weak = app_weak.cloned();
+                div()
+                    .id(SharedString::from(format!("quick-react-{row_key}-{idx}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(reacted, |s| s.bg(cx.theme().accent))
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                    .child(render_emoji_glyph(
+                        emoji_display(emoji_name),
+                        15.,
+                        false,
+                        cx,
+                    ))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(weak) = &weak {
+                            let _ = weak.update(cx, |app, cx| {
+                                app.toggle_post_reaction(pid.clone(), ename.clone(), cx);
+                            });
+                        }
+                    })
+            }))
+            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border).mx_0p5())
+        })
         .child({
             let pid = post_id.to_string();
             let rkey = row_key.to_string();
@@ -1747,11 +1956,31 @@ fn render_post_hover_actions(
         })
 }
 
-fn post_row_ui_state(
-    app: &LoginApp,
-    row_key: &str,
-    post_id: &str,
-) -> (bool, Option<PostOverlayKind>, bool, Vec<String>) {
+pub(crate) fn should_open_thread_on_post_click(
+    allow_reply_action: bool,
+    is_deleted: bool,
+    click_to_reply: bool,
+) -> bool {
+    allow_reply_action && !is_deleted && click_to_reply
+}
+
+pub(crate) fn should_trigger_quick_reaction_shortcut(
+    display: &crate::settings::DisplaySettings,
+) -> bool {
+    display.quick_reactions_active()
+}
+
+struct PostRowUiState {
+    hovered: bool,
+    overlay_kind: Option<PostOverlayKind>,
+    saved: bool,
+    quick_emojis: Vec<String>,
+    click_to_reply: bool,
+    show_quick_reactions: bool,
+    render_emoticons_as_emoji: bool,
+}
+
+fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
     let hovered = app.hovered_post_key.as_deref() == Some(row_key);
     let overlay_kind = app
         .post_overlay
@@ -1759,8 +1988,17 @@ fn post_row_ui_state(
         .filter(|o| o.row_key == row_key)
         .map(|o| o.kind.clone());
     let saved = is_post_saved(&app.preferences, post_id);
-    let quick = app.quick_reaction_emojis.clone();
-    (hovered, overlay_kind, saved, quick)
+    let quick_emojis = app.quick_reaction_emojis.clone();
+    let display = app.display_settings();
+    PostRowUiState {
+        hovered,
+        overlay_kind,
+        saved,
+        quick_emojis,
+        click_to_reply: display.click_to_reply,
+        show_quick_reactions: display.quick_reactions_active(),
+        render_emoticons_as_emoji: display.render_emoticons_as_emoji,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1805,22 +2043,30 @@ fn render_post_row_element(
     };
     let row_id = SharedString::from(format!("chat-post-{row_key}"));
 
-    let (is_hovered, open_overlay_kind, is_saved, quick_emojis) = if let Some(app) = app_ref {
+    let ui_state = if let Some(app) = app_ref {
         post_row_ui_state(app, row_key, post_id)
     } else {
         app_weak
             .as_ref()
             .and_then(|w| w.upgrade())
             .map(|entity| post_row_ui_state(entity.read(cx), row_key, post_id))
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    None,
-                    false,
-                    vec!["+1".into(), "birthday".into(), "tada".into()],
-                )
+            .unwrap_or_else(|| PostRowUiState {
+                hovered: false,
+                overlay_kind: None,
+                saved: false,
+                quick_emojis: vec!["+1".into(), "birthday".into(), "tada".into()],
+                click_to_reply: true,
+                show_quick_reactions: true,
+                render_emoticons_as_emoji: true,
             })
     };
+    let is_hovered = ui_state.hovered;
+    let open_overlay_kind = ui_state.overlay_kind;
+    let is_saved = ui_state.saved;
+    let quick_emojis = ui_state.quick_emojis;
+    let click_to_reply = ui_state.click_to_reply;
+    let show_quick_reactions = ui_state.show_quick_reactions;
+    let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
 
     let hover_weak = app_weak.clone();
@@ -1857,25 +2103,28 @@ fn render_post_row_element(
                 });
             }
         })
-        .when(allow_reply_action && !is_deleted, |this| {
-            let reply_target_id = thread_root_id.clone();
-            let weak = app_weak.clone();
-            this.cursor_pointer().on_click(move |event, window, cx| {
-                // Ignore drag-releases so selecting message text does not open the thread.
-                if let ClickEvent::Mouse(mouse) = event {
-                    let dx = f32::from(mouse.up.position.x - mouse.down.position.x);
-                    let dy = f32::from(mouse.up.position.y - mouse.down.position.y);
-                    if dx * dx + dy * dy > 16.0 {
-                        return;
+        .when(
+            should_open_thread_on_post_click(allow_reply_action, is_deleted, click_to_reply),
+            |this| {
+                let reply_target_id = thread_root_id.clone();
+                let weak = app_weak.clone();
+                this.cursor_pointer().on_click(move |event, window, cx| {
+                    // Ignore drag-releases so selecting message text does not open the thread.
+                    if let ClickEvent::Mouse(mouse) = event {
+                        let dx = f32::from(mouse.up.position.x - mouse.down.position.x);
+                        let dy = f32::from(mouse.up.position.y - mouse.down.position.y);
+                        if dx * dx + dy * dy > 16.0 {
+                            return;
+                        }
                     }
-                }
-                if let Some(weak) = &weak {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.open_thread(reply_target_id.clone(), Some(window), cx);
-                    });
-                }
-            })
-        })
+                    if let Some(weak) = &weak {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.open_thread(reply_target_id.clone(), Some(window), cx);
+                        });
+                    }
+                })
+            },
+        )
         .child(
             // Left gutter: 36px avatar on full posts, or subtle timestamp spacer on consecutive posts.
             div()
@@ -2082,6 +2331,7 @@ fn render_post_row_element(
                                 expand_key,
                                 message,
                                 is_expanded,
+                                render_emoticons_as_emoji,
                                 app_weak.as_ref(),
                                 cx,
                             ))
@@ -2161,6 +2411,7 @@ fn render_post_row_element(
                 row_key,
                 channel_id,
                 &quick_emojis,
+                show_quick_reactions,
                 reactions,
                 is_saved,
                 open_overlay_kind.as_ref(),
@@ -3666,8 +3917,9 @@ mod tests {
     use super::{
         ChannelChatCache, TimelineRow, build_timeline_rows_with_display,
         build_timeline_rows_with_tz, emoji_display, format_channel_header_note,
-        format_date_separator, format_file_size, format_post_time, is_long_message,
-        merge_posts_into_cache,
+        format_date_separator, format_file_size, format_post_message_text, format_post_time,
+        is_long_message, merge_posts_into_cache, should_open_thread_on_post_click,
+        should_trigger_quick_reaction_shortcut,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -4132,6 +4384,10 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
+            click_to_reply: true,
+            one_click_reactions_enabled: true,
+            emoji_picker_enabled: true,
+            render_emoticons_as_emoji: true,
         };
 
         let rows = build_timeline_rows_with_display(
@@ -4191,6 +4447,10 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
+            click_to_reply: true,
+            one_click_reactions_enabled: true,
+            emoji_picker_enabled: true,
+            render_emoticons_as_emoji: true,
         };
         let ny_rows = build_timeline_rows_with_display(
             &cache,
@@ -4233,5 +4493,69 @@ mod tests {
             r,
             TimelineRow::Post { post_id, timestamp, .. } if post_id == "p1" && timestamp == "07:30"
         )));
+    }
+
+    #[test]
+    fn click_to_reply_and_quick_reaction_gating_respect_display_settings() {
+        assert!(should_open_thread_on_post_click(true, false, true));
+        assert!(!should_open_thread_on_post_click(true, false, false));
+        assert!(!should_open_thread_on_post_click(false, false, true));
+        assert!(!should_open_thread_on_post_click(true, true, true));
+
+        let mut display = crate::settings::DisplaySettings::resolve(
+            &[],
+            &crate::mattermost::UserTimezone::default(),
+            &crate::mattermost::ServerClientConfig::default(),
+            &crate::mattermost::ClientLicense::default(),
+        );
+        assert!(should_trigger_quick_reaction_shortcut(&display));
+
+        display.one_click_reactions_enabled = false;
+        assert!(!should_trigger_quick_reaction_shortcut(&display));
+
+        display.one_click_reactions_enabled = true;
+        display.emoji_picker_enabled = false;
+        assert!(!should_trigger_quick_reaction_shortcut(&display));
+    }
+
+    #[test]
+    fn render_emoticons_converts_prose_and_preserves_code_and_disabled_mode() {
+        let prose = "Hello :) and :D and ;-) and :P!";
+        assert_eq!(format_post_message_text(prose, false), prose);
+        assert_eq!(
+            format_post_message_text(prose, true),
+            "Hello 🙂 and 😀 and 😉 and 😛!"
+        );
+
+        assert_eq!(
+            format_post_message_text("Sad :( or :'( or <3 or </3", true),
+            "Sad 🙁 or 😢 or ❤️ or 💔"
+        );
+        assert_eq!(
+            format_post_message_text("Cool 8) or B-) and >:( and O:)", true),
+            "Cool 😎 or 😎 and 😠 and 😇"
+        );
+        assert_eq!(
+            format_post_message_text("Confused :/ and :| and :O and :S and :* and XD", true),
+            "Confused 😕 and 😐 and 😮 and 😖 and 😘 and 😆"
+        );
+
+        // URLs, numbers, and :shortcodes: must not be mangled.
+        let non_emoticons = "Check https://example.com/a:b and 2028) and :pizza:";
+        assert_eq!(format_post_message_text(non_emoticons, true), non_emoticons);
+
+        // Inline code spans (single and double backticks) must remain literal.
+        let inline_code = "Use `:)` and ``:D`` in code, but :) outside";
+        assert_eq!(
+            format_post_message_text(inline_code, true),
+            "Use `:)` and ``:D`` in code, but 🙂 outside"
+        );
+
+        // Fenced code blocks must remain literal.
+        let fenced = "Before :)\n```rust\nlet x = \":) :D <3\";\n```\nAfter :D";
+        assert_eq!(
+            format_post_message_text(fenced, true),
+            "Before 🙂\n```rust\nlet x = \":) :D <3\";\n```\nAfter 😀"
+        );
     }
 }

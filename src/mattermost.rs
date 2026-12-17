@@ -342,6 +342,12 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub lock_teammate_name_display: String,
+    #[serde(
+        rename = "EnableEmojiPicker",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_emoji_picker: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -2812,6 +2818,18 @@ mod tests {
         };
         let err = fetch_user_avatar(&session, "   ").unwrap_err();
         assert_eq!(err, "User ID is required");
+    }
+
+    #[test]
+    fn server_client_config_enable_emoji_picker_deserializes() {
+        let raw = r#"{"EnableEmojiPicker": "false"}"#;
+        let config: ServerClientConfig =
+            serde_json::from_str(raw).expect("ServerClientConfig should deserialize");
+        assert_eq!(config.enable_emoji_picker, "false");
+
+        let raw_null = r#"{"EnableEmojiPicker": null}"#;
+        let parsed_null: ServerClientConfig = serde_json::from_str(raw_null).unwrap();
+        assert_eq!(parsed_null.enable_emoji_picker, "");
     }
 
     #[test]

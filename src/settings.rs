@@ -24,6 +24,9 @@ pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
 pub const PREF_USE_MILITARY_TIME: &str = "use_military_time";
 pub const PREF_NAME_FORMAT: &str = "name_format";
+pub const PREF_CLICK_TO_REPLY: &str = "click_to_reply";
+pub const PREF_ONE_CLICK_REACTIONS_ENABLED: &str = "one_click_reactions_enabled";
+pub const PREF_RENDER_EMOTICONS_AS_EMOJI: &str = "render_emoticons_as_emoji";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
@@ -36,6 +39,9 @@ pub enum DisplaySection {
     ClockDisplay,
     TeammateNameDisplay,
     Timezone,
+    ClickToOpenThreads,
+    QuickReactions,
+    RenderEmoticonsAsEmoji,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +112,10 @@ pub struct DisplaySettings {
     pub teammate_name_display_locked: bool,
     pub user_timezone: UserTimezone,
     pub timezone: jiff::tz::TimeZone,
+    pub click_to_reply: bool,
+    pub one_click_reactions_enabled: bool,
+    pub emoji_picker_enabled: bool,
+    pub render_emoticons_as_emoji: bool,
 }
 
 pub fn system_iana_timezone() -> String {
@@ -232,6 +242,27 @@ impl DisplaySettings {
         };
 
         let timezone = resolve_timezone(user_timezone, system_tz);
+        let click_to_reply =
+            find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, PREF_CLICK_TO_REPLY)
+                != Some("false");
+        let one_click_reactions_enabled = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_ONE_CLICK_REACTIONS_ENABLED,
+        ) != Some("false");
+        let emoji_picker_enabled = !matches!(
+            config
+                .enable_emoji_picker
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "false" | "off" | "0"
+        );
+        let render_emoticons_as_emoji = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_RENDER_EMOTICONS_AS_EMOJI,
+        ) != Some("false");
 
         Self {
             collapsed_reply_threads,
@@ -241,15 +272,27 @@ impl DisplaySettings {
             teammate_name_display_locked,
             user_timezone: user_timezone.clone(),
             timezone,
+            click_to_reply,
+            one_click_reactions_enabled,
+            emoji_picker_enabled,
+            render_emoticons_as_emoji,
         }
     }
 
     pub fn can_edit(&self, section: DisplaySection) -> bool {
         match section {
             DisplaySection::ThreadedDiscussions => self.show_collapsed_reply_threads,
-            DisplaySection::ClockDisplay | DisplaySection::Timezone => true,
+            DisplaySection::ClockDisplay
+            | DisplaySection::Timezone
+            | DisplaySection::ClickToOpenThreads
+            | DisplaySection::RenderEmoticonsAsEmoji => true,
             DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
+            DisplaySection::QuickReactions => self.emoji_picker_enabled,
         }
+    }
+
+    pub fn quick_reactions_active(&self) -> bool {
+        self.emoji_picker_enabled && self.one_click_reactions_enabled
     }
 
     pub fn collapsed_reply_threads_summary(&self) -> &'static str {
@@ -317,6 +360,9 @@ pub enum DisplaySectionDraft {
     ClockDisplay(bool),
     TeammateNameDisplay(TeammateNameDisplay),
     Timezone(TimezoneDraft),
+    ClickToOpenThreads(bool),
+    QuickReactions(bool),
+    RenderEmoticonsAsEmoji(bool),
 }
 
 impl DisplaySectionDraft {
@@ -326,6 +372,9 @@ impl DisplaySectionDraft {
             Self::ClockDisplay(_) => DisplaySection::ClockDisplay,
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
             Self::Timezone(_) => DisplaySection::Timezone,
+            Self::ClickToOpenThreads(_) => DisplaySection::ClickToOpenThreads,
+            Self::QuickReactions(_) => DisplaySection::QuickReactions,
+            Self::RenderEmoticonsAsEmoji(_) => DisplaySection::RenderEmoticonsAsEmoji,
         }
     }
 
@@ -341,6 +390,17 @@ impl DisplaySectionDraft {
             ),
             Self::TeammateNameDisplay(fmt) => (PREF_NAME_FORMAT, fmt.as_str()),
             Self::Timezone(_) => return None,
+            Self::ClickToOpenThreads(enabled) => {
+                (PREF_CLICK_TO_REPLY, if *enabled { "true" } else { "false" })
+            }
+            Self::QuickReactions(enabled) => (
+                PREF_ONE_CLICK_REACTIONS_ENABLED,
+                if *enabled { "true" } else { "false" },
+            ),
+            Self::RenderEmoticonsAsEmoji(enabled) => (
+                PREF_RENDER_EMOTICONS_AS_EMOJI,
+                if *enabled { "true" } else { "false" },
+            ),
         };
 
         Some(vec![Preference {
@@ -495,6 +555,15 @@ impl UserSettingsModalState {
                     manual_timezone,
                 })
             }
+            DisplaySection::ClickToOpenThreads => {
+                DisplaySectionDraft::ClickToOpenThreads(resolved.click_to_reply)
+            }
+            DisplaySection::QuickReactions => {
+                DisplaySectionDraft::QuickReactions(resolved.one_click_reactions_enabled)
+            }
+            DisplaySection::RenderEmoticonsAsEmoji => {
+                DisplaySectionDraft::RenderEmoticonsAsEmoji(resolved.render_emoticons_as_emoji)
+            }
         };
 
         self.error = None;
@@ -641,6 +710,9 @@ fn render_setting_section(
         DisplaySection::ClockDisplay => "clock",
         DisplaySection::TeammateNameDisplay => "name",
         DisplaySection::Timezone => "timezone",
+        DisplaySection::ClickToOpenThreads => "click-to-reply",
+        DisplaySection::QuickReactions => "quick-reactions",
+        DisplaySection::RenderEmoticonsAsEmoji => "emoticons",
     };
 
     if !is_expanded {
@@ -1098,6 +1170,79 @@ pub fn render_user_settings_modal(
         ));
     }
 
+    for (section, title, description, current_value, make_draft, id_prefix, visible) in [
+        (
+            DisplaySection::ClickToOpenThreads,
+            "Click to Open Threads",
+            "When enabled, clicking anywhere on a message opens its reply thread.",
+            match modal.draft {
+                Some(DisplaySectionDraft::ClickToOpenThreads(val)) => val,
+                _ => resolved.click_to_reply,
+            },
+            DisplaySectionDraft::ClickToOpenThreads as fn(bool) -> DisplaySectionDraft,
+            "settings-click-to-reply",
+            true,
+        ),
+        (
+            DisplaySection::QuickReactions,
+            "Quick Reactions on Messages",
+            "Show quick reaction buttons on message hover and enable 1, 2, and 3 keyboard shortcuts.",
+            match modal.draft {
+                Some(DisplaySectionDraft::QuickReactions(val)) => val,
+                _ => resolved.one_click_reactions_enabled,
+            },
+            DisplaySectionDraft::QuickReactions as fn(bool) -> DisplaySectionDraft,
+            "settings-quick-reactions",
+            resolved.emoji_picker_enabled,
+        ),
+        (
+            DisplaySection::RenderEmoticonsAsEmoji,
+            "Render Emoticons as Emojis",
+            "Convert standard ASCII emoticons like :) and :D into emojis when viewing messages.",
+            match modal.draft {
+                Some(DisplaySectionDraft::RenderEmoticonsAsEmoji(val)) => val,
+                _ => resolved.render_emoticons_as_emoji,
+            },
+            DisplaySectionDraft::RenderEmoticonsAsEmoji as fn(bool) -> DisplaySectionDraft,
+            "settings-emoticons",
+            true,
+        ),
+    ] {
+        if !visible {
+            continue;
+        }
+        let options = vec![
+            render_radio_option(
+                SharedString::from(format!("{id_prefix}-on")),
+                "On",
+                current_value,
+                move |this, cx| {
+                    this.update_display_settings_draft(make_draft(true), cx);
+                },
+                cx,
+            ),
+            render_radio_option(
+                SharedString::from(format!("{id_prefix}-off")),
+                "Off",
+                !current_value,
+                move |this, cx| {
+                    this.update_display_settings_draft(make_draft(false), cx);
+                },
+                cx,
+            ),
+        ];
+        sections.push(render_setting_section(
+            section,
+            title,
+            if current_value { "On" } else { "Off" },
+            description,
+            None,
+            modal,
+            options,
+            cx,
+        ));
+    }
+
     div()
         .id("user-settings-modal-backdrop")
         .absolute()
@@ -1498,6 +1643,7 @@ mod tests {
             collapsed_threads: "always_on".to_string(),
             teammate_name_display: "username".to_string(),
             lock_teammate_name_display: "true".to_string(),
+            ..Default::default()
         };
         let locked_license = ClientLicense {
             is_licensed: "true".to_string(),
@@ -1800,5 +1946,125 @@ mod tests {
         assert_eq!(auto_payload.payload.use_automatic_timezone, "true");
         assert_eq!(auto_payload.payload.automatic_timezone, "Asia/Kolkata");
         modal.finish_save_ok();
+    }
+
+    #[test]
+    fn display_settings_click_reactions_emoticons_resolve_gate_and_save_surgically() {
+        let defaults = resolve_test_settings(
+            &[],
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(defaults.click_to_reply);
+        assert!(defaults.one_click_reactions_enabled);
+        assert!(defaults.emoji_picker_enabled);
+        assert!(defaults.quick_reactions_active());
+        assert!(defaults.render_emoticons_as_emoji);
+        assert!(defaults.can_edit(DisplaySection::ClickToOpenThreads));
+        assert!(defaults.can_edit(DisplaySection::QuickReactions));
+        assert!(defaults.can_edit(DisplaySection::RenderEmoticonsAsEmoji));
+
+        let prefs = vec![
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_CLICK_TO_REPLY, "false"),
+            pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_ONE_CLICK_REACTIONS_ENABLED,
+                "false",
+            ),
+            pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_RENDER_EMOTICONS_AS_EMOJI,
+                "false",
+            ),
+        ];
+        let custom = resolve_test_settings(
+            &prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!custom.click_to_reply);
+        assert!(!custom.one_click_reactions_enabled);
+        assert!(!custom.quick_reactions_active());
+        assert!(!custom.render_emoticons_as_emoji);
+
+        let disabled_picker = ServerClientConfig {
+            enable_emoji_picker: "false".to_string(),
+            ..Default::default()
+        };
+        let gated = resolve_test_settings(&[], &disabled_picker, &ClientLicense::default());
+        assert!(!gated.emoji_picker_enabled);
+        assert!(!gated.quick_reactions_active());
+        assert!(!gated.can_edit(DisplaySection::QuickReactions));
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(!modal.begin_edit(DisplaySection::QuickReactions, &gated));
+
+        // Surgical save & rollback for each of the three sections.
+        let mut stored_prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+
+        for (section, draft, expected_name) in [
+            (
+                DisplaySection::ClickToOpenThreads,
+                DisplaySectionDraft::ClickToOpenThreads(false),
+                PREF_CLICK_TO_REPLY,
+            ),
+            (
+                DisplaySection::QuickReactions,
+                DisplaySectionDraft::QuickReactions(false),
+                PREF_ONE_CLICK_REACTIONS_ENABLED,
+            ),
+            (
+                DisplaySection::RenderEmoticonsAsEmoji,
+                DisplaySectionDraft::RenderEmoticonsAsEmoji(false),
+                PREF_RENDER_EMOTICONS_AS_EMOJI,
+            ),
+        ] {
+            let resolved = DisplaySettings::resolve(
+                &stored_prefs,
+                &user_tz,
+                &ServerClientConfig::default(),
+                &ClientLicense::default(),
+            );
+            assert!(modal.begin_edit(section, &resolved));
+            modal.set_draft(draft);
+            let pending = modal
+                .prepare_save("u1", &resolved, &mut stored_prefs, &mut user_tz)
+                .expect("section save should produce pending preferences");
+            let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+                panic!("expected preferences pending save");
+            };
+            assert_eq!(pref_pending.payload.len(), 1);
+            assert_eq!(pref_pending.payload[0].name, expected_name);
+            assert_eq!(pref_pending.payload[0].value, "false");
+            assert_eq!(
+                find_preference(&stored_prefs, DISPLAY_SETTINGS_CATEGORY, expected_name),
+                Some("false")
+            );
+
+            modal.finish_save_err(
+                "Save failed".to_string(),
+                &mut stored_prefs,
+                &mut user_tz,
+                &pending,
+            );
+            assert_eq!(
+                find_preference(&stored_prefs, DISPLAY_SETTINGS_CATEGORY, expected_name),
+                None
+            );
+        }
+        assert_eq!(
+            find_preference(
+                &stored_prefs,
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_USE_MILITARY_TIME
+            ),
+            Some("true")
+        );
     }
 }

@@ -3524,14 +3524,20 @@ impl Render for LoginApp {
                                 );
                             }
                             "1" | "2" | "3" => {
-                                let idx = match ks.key.as_str() {
-                                    "1" => 0,
-                                    "2" => 1,
-                                    _ => 2,
-                                };
-                                if let Some(emoji) = this.quick_reaction_emojis.get(idx).cloned() {
-                                    this.close_post_overlay(cx);
-                                    this.toggle_post_reaction(post_id, emoji, cx);
+                                if chat::should_trigger_quick_reaction_shortcut(
+                                    &this.display_settings(),
+                                ) {
+                                    let idx = match ks.key.as_str() {
+                                        "1" => 0,
+                                        "2" => 1,
+                                        _ => 2,
+                                    };
+                                    if let Some(emoji) =
+                                        this.quick_reaction_emojis.get(idx).cloned()
+                                    {
+                                        this.close_post_overlay(cx);
+                                        this.toggle_post_reaction(post_id, emoji, cx);
+                                    }
                                 }
                             }
                             _ => {}
