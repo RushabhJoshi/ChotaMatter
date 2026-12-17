@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::AvatarState;
 use crate::LoginApp;
 use crate::composer::{
     ComposerTarget, EmojiCategory, filter_emojis, render_composer, render_post_priority_badge,
@@ -22,8 +23,8 @@ use crate::icons::{icon, icon_filled, render_avatar_image};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
     Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind,
-    build_sidebar_sections_with_display, is_crt_enabled, is_post_saved, teammate_name_display,
-    use_military_time,
+    build_sidebar_sections_with_display, is_crt_enabled, is_image_file, is_post_saved,
+    teammate_name_display, use_military_time,
 };
 use crate::sidebar::{GOLD_STAR, status_color};
 
@@ -1164,76 +1165,275 @@ fn render_channel_header(
         )
 }
 
-fn render_file_chips(files: &[FileInfo], cx: &App) -> impl IntoElement {
+const IMAGE_PREVIEW_MAX_WIDTH: f32 = 420.0;
+const IMAGE_PREVIEW_MAX_HEIGHT: f32 = 300.0;
+
+pub(crate) fn resolve_image_preview_expanded(
+    collapse_previews: bool,
+    override_state: Option<bool>,
+) -> bool {
+    override_state.unwrap_or(!collapse_previews)
+}
+
+pub(crate) fn bounded_image_preview_size(width: i32, height: i32) -> (f32, f32) {
+    if width <= 0 || height <= 0 {
+        return (320.0, 180.0);
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let scale = (IMAGE_PREVIEW_MAX_WIDTH / w)
+        .min(IMAGE_PREVIEW_MAX_HEIGHT / h)
+        .min(1.0);
+    ((w * scale).round(), (h * scale).round())
+}
+
+fn render_non_image_file_chip(file: &FileInfo, cx: &App) -> AnyElement {
+    let ext = if file.extension.trim().is_empty() {
+        "FILE".to_string()
+    } else {
+        file.extension.trim().to_uppercase()
+    };
+    let meta = format!("{ext} • {}", format_file_size(file.size));
+
     div()
         .h_flex()
-        .flex_wrap()
+        .items_center()
         .gap_2()
-        .mt_1p5()
-        .children(files.iter().map(|file| {
-            let is_image = file.mime_type.starts_with("image/");
-            let icon_name = if is_image {
-                AssetIconName::Image
-            } else {
-                AssetIconName::FileText
-            };
-            let ext = if file.extension.trim().is_empty() {
-                "FILE".to_string()
-            } else {
-                file.extension.trim().to_uppercase()
-            };
-            let meta = format!("{ext} • {}", format_file_size(file.size));
+        .px_2p5()
+        .py_1p5()
+        .max_w(px(280.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(px(5.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .flex_shrink_0()
+                .child(icon(AssetIconName::FileText, 14., cx.theme().primary, cx)),
+        )
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(if file.name.is_empty() {
+                            "Attachment".to_string()
+                        } else {
+                            file.name.clone()
+                        }),
+                )
+                .child(
+                    Label::new(meta)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+        .into_any_element()
+}
 
+fn render_image_attachment(
+    file: &FileInfo,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> AnyElement {
+    let ext = if file.extension.trim().is_empty() {
+        "IMAGE".to_string()
+    } else {
+        file.extension.trim().to_uppercase()
+    };
+    let meta = format!("{ext} • {}", format_file_size(file.size));
+    let file_name = if file.name.is_empty() {
+        "Image attachment".to_string()
+    } else {
+        file.name.clone()
+    };
+
+    let (is_expanded, preview_state) = app_weak
+        .and_then(|w| w.upgrade())
+        .map(|entity| {
+            let app = entity.read(cx);
+            (
+                app.is_image_preview_expanded(&file.id),
+                app.file_preview_state(&file.id).cloned(),
+            )
+        })
+        .unwrap_or((true, None));
+
+    let toggle_icon = if is_expanded {
+        AssetIconName::ChevronDown
+    } else {
+        AssetIconName::ChevronRight
+    };
+    let toggle_label = if is_expanded { "Collapse" } else { "Expand" };
+    let file_id = file.id.clone();
+    let has_preview_image = file.has_preview_image;
+    let toggle_weak = app_weak.cloned();
+    let toggle_id = SharedString::from(format!("image-preview-toggle-{}", file.id));
+
+    let header = div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .child(
             div()
                 .h_flex()
                 .items_center()
                 .gap_2()
-                .px_2p5()
-                .py_1p5()
-                .max_w(px(280.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().secondary)
+                .min_w_0()
+                .flex_1()
+                .child(icon(AssetIconName::Image, 14., cx.theme().primary, cx))
                 .child(
                     div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(file_name),
+                )
+                .child(
+                    Label::new(meta)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+        .when(!file.id.is_empty(), |this| {
+            this.child(
+                div()
+                    .id(toggle_id)
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().background))
+                    .child(icon(toggle_icon, 12., cx.theme().muted_foreground, cx))
+                    .child(
+                        Label::new(toggle_label)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(weak) = &toggle_weak {
+                            let _ = weak.update(cx, |app, cx| {
+                                app.toggle_image_preview(&file_id, has_preview_image, cx);
+                            });
+                        }
+                    }),
+            )
+        });
+
+    let (box_w, box_h) = bounded_image_preview_size(file.width, file.height);
+
+    div()
+        .v_flex()
+        .max_w(px(IMAGE_PREVIEW_MAX_WIDTH + 16.0))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .overflow_hidden()
+        .child(header)
+        .when(is_expanded, |this| {
+            this.child(
+                div().px_2().pb_2().child(match preview_state {
+                    Some(AvatarState::Ready(image)) => div()
+                        .w(px(box_w))
+                        .h(px(box_h))
+                        .max_w(px(IMAGE_PREVIEW_MAX_WIDTH))
+                        .max_h(px(IMAGE_PREVIEW_MAX_HEIGHT))
+                        .rounded(px(4.))
+                        .bg(cx.theme().background)
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(px(5.))
+                        .child(img(image).size_full().object_fit(ObjectFit::Contain))
+                        .into_any_element(),
+                    Some(AvatarState::Failed) => div()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(4.))
                         .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .flex_shrink_0()
-                        .child(icon(icon_name, 14., cx.theme().primary, cx)),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
                         .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child(if file.name.is_empty() {
-                                    "Attachment".to_string()
-                                } else {
-                                    file.name.clone()
-                                }),
-                        )
-                        .child(
-                            Label::new(meta)
+                            Label::new("Preview unavailable")
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-        }))
+                        )
+                        .into_any_element(),
+                    Some(AvatarState::Loading) | None => div()
+                        .w(px(box_w.min(240.0)))
+                        .h(px(box_h.min(120.0)))
+                        .rounded(px(4.))
+                        .bg(cx.theme().background)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Label::new("Loading preview...")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .into_any_element(),
+                }),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_file_chips(
+    files: &[FileInfo],
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
+    let non_images: Vec<&FileInfo> = files.iter().filter(|f| !is_image_file(f)).collect();
+    let images: Vec<&FileInfo> = files.iter().filter(|f| is_image_file(f)).collect();
+
+    div()
+        .v_flex()
+        .gap_2()
+        .mt_1p5()
+        .when(!images.is_empty(), |this| {
+            this.child(
+                div().v_flex().gap_2().children(
+                    images
+                        .into_iter()
+                        .map(|file| render_image_attachment(file, app_weak, cx)),
+                ),
+            )
+        })
+        .when(!non_images.is_empty(), |this| {
+            this.child(
+                div().h_flex().flex_wrap().gap_2().children(
+                    non_images
+                        .into_iter()
+                        .map(|file| render_non_image_file_chip(file, cx)),
+                ),
+            )
+        })
 }
 
 fn parse_hex_color(raw: &str) -> Option<Rgba> {
@@ -2145,7 +2345,7 @@ fn render_post_row_element(
                             )
                         })
                         .when(!files.is_empty(), |this| {
-                            this.child(render_file_chips(files, cx))
+                            this.child(render_file_chips(files, app_weak.as_ref(), cx))
                         })
                         .when(!attachments.is_empty(), |this| {
                             this.child(render_message_attachments(attachments, cx))
@@ -3730,10 +3930,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, TimelineRow, build_timeline_rows_with_display,
-        build_timeline_rows_with_tz, emoji_display, format_channel_header_note,
-        format_date_separator, format_file_size, format_post_time, is_long_message,
-        merge_posts_into_cache,
+        ChannelChatCache, TimelineRow, bounded_image_preview_size,
+        build_timeline_rows_with_display, build_timeline_rows_with_tz, emoji_display,
+        format_channel_header_note, format_date_separator, format_file_size, format_post_time,
+        is_long_message, merge_posts_into_cache, resolve_image_preview_expanded,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -4199,6 +4399,7 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
             collapse_category_with_unreads: false,
+            collapse_previews: false,
             availability_status_on_posts: true,
         };
 
@@ -4262,6 +4463,7 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
             collapse_category_with_unreads: false,
+            collapse_previews: false,
             availability_status_on_posts: true,
         };
         let empty_statuses = HashMap::new();
@@ -4308,6 +4510,22 @@ mod tests {
             r,
             TimelineRow::Post { post_id, timestamp, .. } if post_id == "p1" && timestamp == "07:30"
         )));
+    }
+
+    #[test]
+    fn resolve_image_preview_expanded_respects_default_and_per_image_override() {
+        assert!(resolve_image_preview_expanded(false, None));
+        assert!(!resolve_image_preview_expanded(true, None));
+        assert!(!resolve_image_preview_expanded(false, Some(false)));
+        assert!(resolve_image_preview_expanded(true, Some(true)));
+    }
+
+    #[test]
+    fn bounded_image_preview_dimensions_preserves_aspect_ratio_and_caps_bounds() {
+        assert_eq!(bounded_image_preview_size(1600, 800), (420.0, 210.0));
+        assert_eq!(bounded_image_preview_size(400, 1200), (100.0, 300.0));
+        assert_eq!(bounded_image_preview_size(200, 150), (200.0, 150.0));
+        assert_eq!(bounded_image_preview_size(0, 0), (320.0, 180.0));
     }
 
     #[test]
@@ -4373,6 +4591,7 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
             collapse_category_with_unreads: false,
+            collapse_previews: false,
             availability_status_on_posts: true,
         };
 

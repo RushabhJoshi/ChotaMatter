@@ -25,6 +25,7 @@ pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
 pub const PREF_USE_MILITARY_TIME: &str = "use_military_time";
 pub const PREF_NAME_FORMAT: &str = "name_format";
 pub const PREF_COLLAPSE_CATEGORY_WITH_UNREADS: &str = "collapse_category_with_unreads";
+pub const PREF_COLLAPSE_PREVIEWS: &str = "collapse_previews";
 pub const PREF_AVAILABILITY_STATUS_ON_POSTS: &str = "availability_status_on_posts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub enum DisplaySection {
     TeammateNameDisplay,
     Timezone,
     CollapseCategoryWithUnreads,
+    CollapsePreviews,
     AvailabilityStatusOnPosts,
 }
 
@@ -111,6 +113,7 @@ pub struct DisplaySettings {
     pub user_timezone: UserTimezone,
     pub timezone: jiff::tz::TimeZone,
     pub collapse_category_with_unreads: bool,
+    pub collapse_previews: bool,
     pub availability_status_on_posts: bool,
 }
 
@@ -243,6 +246,11 @@ impl DisplaySettings {
             DISPLAY_SETTINGS_CATEGORY,
             PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
         ) == Some("true");
+        let collapse_previews = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_COLLAPSE_PREVIEWS,
+        ) == Some("true");
         let availability_status_on_posts = find_preference(
             preferences,
             DISPLAY_SETTINGS_CATEGORY,
@@ -258,6 +266,7 @@ impl DisplaySettings {
             user_timezone: user_timezone.clone(),
             timezone,
             collapse_category_with_unreads,
+            collapse_previews,
             availability_status_on_posts,
         }
     }
@@ -268,6 +277,7 @@ impl DisplaySettings {
             DisplaySection::ClockDisplay
             | DisplaySection::Timezone
             | DisplaySection::CollapseCategoryWithUnreads
+            | DisplaySection::CollapsePreviews
             | DisplaySection::AvailabilityStatusOnPosts => true,
             DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
         }
@@ -298,6 +308,14 @@ impl DisplaySettings {
             "On"
         } else {
             "Off"
+        }
+    }
+
+    pub fn collapse_previews_summary(&self) -> &'static str {
+        if self.collapse_previews {
+            "Collapsed"
+        } else {
+            "Expanded"
         }
     }
 
@@ -355,6 +373,7 @@ pub enum DisplaySectionDraft {
     TeammateNameDisplay(TeammateNameDisplay),
     Timezone(TimezoneDraft),
     CollapseCategoryWithUnreads(bool),
+    CollapsePreviews(bool),
     AvailabilityStatusOnPosts(bool),
 }
 
@@ -366,6 +385,7 @@ impl DisplaySectionDraft {
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
             Self::Timezone(_) => DisplaySection::Timezone,
             Self::CollapseCategoryWithUnreads(_) => DisplaySection::CollapseCategoryWithUnreads,
+            Self::CollapsePreviews(_) => DisplaySection::CollapsePreviews,
             Self::AvailabilityStatusOnPosts(_) => DisplaySection::AvailabilityStatusOnPosts,
         }
     }
@@ -381,6 +401,10 @@ impl DisplaySectionDraft {
                 if *military { "true" } else { "false" },
             ),
             Self::TeammateNameDisplay(fmt) => (PREF_NAME_FORMAT, fmt.as_str()),
+            Self::CollapsePreviews(collapsed) => (
+                PREF_COLLAPSE_PREVIEWS,
+                if *collapsed { "true" } else { "false" },
+            ),
             Self::Timezone(_) => return None,
             Self::CollapseCategoryWithUnreads(enabled) => (
                 PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
@@ -465,6 +489,15 @@ pub enum PendingSettingsSave {
 }
 
 impl PendingSettingsSave {
+    pub fn clears_image_preview_overrides(&self) -> bool {
+        match self {
+            Self::Preferences(pref_pending) => pref_pending.payload.iter().any(|p| {
+                p.category == DISPLAY_SETTINGS_CATEGORY && p.name == PREF_COLLAPSE_PREVIEWS
+            }),
+            Self::Timezone(_) => false,
+        }
+    }
+
     pub fn rollback(&self, preferences: &mut Vec<Preference>, user_timezone: &mut UserTimezone) {
         match self {
             Self::Preferences(pref_pending) => {
@@ -523,6 +556,9 @@ impl UserSettingsModalState {
             }
             DisplaySection::TeammateNameDisplay => {
                 DisplaySectionDraft::TeammateNameDisplay(resolved.teammate_name_display)
+            }
+            DisplaySection::CollapsePreviews => {
+                DisplaySectionDraft::CollapsePreviews(resolved.collapse_previews)
             }
             DisplaySection::Timezone => {
                 let detected = system_iana_timezone();
@@ -701,6 +737,7 @@ fn render_setting_section(
         DisplaySection::TeammateNameDisplay => "name",
         DisplaySection::Timezone => "timezone",
         DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
+        DisplaySection::CollapsePreviews => "collapse-previews",
         DisplaySection::AvailabilityStatusOnPosts => "availability",
     };
 
@@ -1155,6 +1192,49 @@ pub fn render_user_settings_modal(
             None,
             modal,
             tz_controls,
+            cx,
+        ));
+    }
+
+    {
+        let current = match modal.draft {
+            Some(DisplaySectionDraft::CollapsePreviews(val)) => val,
+            _ => resolved.collapse_previews,
+        };
+        let options = vec![
+            render_radio_option(
+                "settings-collapse-previews-expanded",
+                "Expanded",
+                !current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::CollapsePreviews(false),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            render_radio_option(
+                "settings-collapse-previews-collapsed",
+                "Collapsed",
+                current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::CollapsePreviews(true),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ];
+        sections.push(render_setting_section(
+            DisplaySection::CollapsePreviews,
+            "Default Appearance of Image Previews",
+            resolved.collapse_previews_summary(),
+            "Set whether image previews are shown expanded or collapsed by default.",
+            None,
+            modal,
+            options,
             cx,
         ));
     }
@@ -1947,6 +2027,137 @@ mod tests {
         assert_eq!(auto_payload.payload.use_automatic_timezone, "true");
         assert_eq!(auto_payload.payload.automatic_timezone, "Asia/Kolkata");
         modal.finish_save_ok();
+    }
+
+    #[test]
+    fn collapse_previews_defaults_to_expanded_and_respects_preference() {
+        let default_resolved = DisplaySettings::resolve(
+            &[],
+            &UserTimezone::default(),
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!default_resolved.collapse_previews);
+        assert_eq!(default_resolved.collapse_previews_summary(), "Expanded");
+        assert!(default_resolved.can_edit(DisplaySection::CollapsePreviews));
+
+        let collapsed_prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_COLLAPSE_PREVIEWS,
+            "true",
+        )];
+        let collapsed_resolved = DisplaySettings::resolve(
+            &collapsed_prefs,
+            &UserTimezone::default(),
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(collapsed_resolved.collapse_previews);
+        assert_eq!(collapsed_resolved.collapse_previews_summary(), "Collapsed");
+
+        let expanded_prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_COLLAPSE_PREVIEWS,
+            "false",
+        )];
+        let expanded_resolved = DisplaySettings::resolve(
+            &expanded_prefs,
+            &UserTimezone::default(),
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!expanded_resolved.collapse_previews);
+        assert_eq!(expanded_resolved.collapse_previews_summary(), "Expanded");
+    }
+
+    #[test]
+    fn collapse_previews_edit_save_and_rollback_cycle() {
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        assert!(modal.begin_edit(DisplaySection::CollapsePreviews, &resolved));
+        assert_eq!(
+            modal.expanded_section,
+            Some(DisplaySection::CollapsePreviews)
+        );
+        assert_eq!(
+            modal.draft,
+            Some(DisplaySectionDraft::CollapsePreviews(false))
+        );
+
+        modal.set_draft(DisplaySectionDraft::CollapsePreviews(true));
+        let pending = modal
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
+            .expect("collapse_previews save should produce pending preferences");
+
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, DISPLAY_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_COLLAPSE_PREVIEWS);
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_COLLAPSE_PREVIEWS),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Network failure".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Network failure"));
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_COLLAPSE_PREVIEWS),
+            None
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn should_clear_image_preview_overrides_only_when_collapse_previews_is_saved() {
+        let collapse_pending = PendingSettingsSave::Preferences(PendingPreferenceSave {
+            payload: vec![pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_COLLAPSE_PREVIEWS,
+                "true",
+            )],
+            backup: Vec::new(),
+        });
+        assert!(collapse_pending.clears_image_preview_overrides());
+
+        let clock_pending = PendingSettingsSave::Preferences(PendingPreferenceSave {
+            payload: vec![pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_USE_MILITARY_TIME,
+                "true",
+            )],
+            backup: Vec::new(),
+        });
+        assert!(!clock_pending.clears_image_preview_overrides());
+
+        let tz_pending = PendingSettingsSave::Timezone(PendingTimezoneSave {
+            payload: UserTimezone::default(),
+            previous: UserTimezone::default(),
+        });
+        assert!(!tz_pending.clears_image_preview_overrides());
     }
 
     #[test]
