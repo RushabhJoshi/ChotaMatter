@@ -369,8 +369,35 @@ pub struct ClientLicense {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct UserStatus {
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
+}
+
+#[cfg(test)]
+pub fn parse_user_statuses(raw: &str) -> Result<Vec<UserStatus>, String> {
+    serde_json::from_str::<Vec<UserStatus>>(raw)
+        .map_err(|e| format!("Failed to parse user statuses response: {e}"))
+}
+
+pub fn collect_missing_status_user_ids<'a>(
+    candidate_ids: impl IntoIterator<Item = &'a str>,
+    known_statuses: &HashMap<String, String>,
+    in_flight: &HashSet<String>,
+) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut missing = Vec::new();
+    for id in candidate_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || known_statuses.contains_key(trimmed)
+            || in_flight.contains(trimmed)
+            || !seen.insert(trimmed)
+        {
+            continue;
+        }
+        missing.push(trimmed.to_string());
+    }
+    missing
 }
 
 #[derive(Debug, Clone)]
@@ -1107,18 +1134,11 @@ pub fn fetch_team_sidebar(
         status_ids.push(session.user.id.clone());
     }
 
-    let mut statuses_by_user_id: HashMap<String, String> = HashMap::new();
-    for chunk in status_ids.chunks(200) {
-        if let Ok(statuses) = auth_post_json::<Vec<String>, Vec<UserStatus>>(
-            session,
-            "/api/v4/users/status/ids",
-            &chunk.to_vec(),
-        ) {
-            for st in statuses {
-                statuses_by_user_id.insert(st.user_id, st.status);
-            }
-        }
-    }
+    let statuses_by_user_id: HashMap<String, String> = fetch_user_statuses(session, &status_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|st| (st.user_id, st.status))
+        .collect();
 
     Ok(TeamSidebarData {
         team_id: team_id.to_string(),
@@ -1129,6 +1149,25 @@ pub fn fetch_team_sidebar(
         statuses_by_user_id,
         preferences: preferences.to_vec(),
     })
+}
+
+pub fn fetch_user_statuses(
+    session: &LoginSuccess,
+    user_ids: &[String],
+) -> Result<Vec<UserStatus>, String> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all_statuses = Vec::new();
+    for chunk in user_ids.chunks(200) {
+        let statuses = auth_post_json::<Vec<String>, Vec<UserStatus>>(
+            session,
+            "/api/v4/users/status/ids",
+            &chunk.to_vec(),
+        )?;
+        all_statuses.extend(statuses);
+    }
+    Ok(all_statuses)
 }
 
 pub fn fetch_users_by_ids(
@@ -2964,5 +3003,36 @@ mod tests {
         assert_eq!(obj["timezone"]["useAutomaticTimezone"], "true");
         assert_eq!(obj["timezone"]["automaticTimezone"], "Asia/Kolkata");
         assert_eq!(obj["timezone"]["manualTimezone"], "Europe/London");
+    }
+
+    #[test]
+    fn batch_user_status_deserialization_and_missing_id_deduplication() {
+        let raw = r#"[
+            {"user_id": "u1", "status": "online"},
+            {"user_id": "u2", "status": "away"},
+            {"user_id": "u3", "status": "dnd"},
+            {"user_id": "u4", "status": "offline"},
+            {"user_id": "u5", "status": null}
+        ]"#;
+        let parsed = parse_user_statuses(raw).expect("batch user statuses should parse");
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].user_id, "u1");
+        assert_eq!(parsed[0].status, "online");
+        assert_eq!(parsed[1].status, "away");
+        assert_eq!(parsed[2].status, "dnd");
+        assert_eq!(parsed[3].status, "offline");
+        assert_eq!(parsed[4].status, "");
+
+        let mut known = HashMap::new();
+        known.insert("u1".to_string(), "online".to_string());
+        let mut in_flight = HashSet::new();
+        in_flight.insert("u2".to_string());
+
+        let missing = collect_missing_status_user_ids(
+            ["u1", "u2", "", "u3", "u4", "u3", "u1"],
+            &known,
+            &in_flight,
+        );
+        assert_eq!(missing, vec!["u3".to_string(), "u4".to_string()]);
     }
 }
