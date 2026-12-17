@@ -468,6 +468,15 @@ pub struct FileInfo {
     pub width: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub height: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_preview_image: bool,
+}
+
+pub fn is_image_file(file: &FileInfo) -> bool {
+    file.mime_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("image/")
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -2169,17 +2178,15 @@ pub struct FetchedImage {
     pub content_type: Option<String>,
 }
 
-pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<FetchedImage, String> {
-    let trimmed_id = user_id.trim();
-    if trimmed_id.is_empty() {
-        return Err("User ID is required".to_string());
-    }
-    let token = require_token(session)?;
-    let encoded_id = percent_encode_path_segment(trimmed_id);
-    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+fn fetch_authenticated_image(
+    session: &LoginSuccess,
+    token: &str,
+    url: &str,
+    label: &str,
+) -> Result<FetchedImage, String> {
     let agent = build_agent();
     let response = agent
-        .get(&url)
+        .get(url)
         .header("Authorization", &format!("Bearer {token}"))
         .header("Origin", &session.server_url)
         .header("X-Requested-With", "XMLHttpRequest")
@@ -2188,7 +2195,7 @@ pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<Fetche
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("Failed to load avatar (HTTP {status})"));
+        return Err(format!("Failed to load {label} (HTTP {status})"));
     }
 
     let content_type = response
@@ -2200,16 +2207,62 @@ pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<Fetche
     let bytes = response
         .into_body()
         .read_to_vec()
-        .map_err(|err| format!("Failed to read avatar bytes: {err}"))?;
+        .map_err(|err| format!("Failed to read {label} bytes: {err}"))?;
 
     if bytes.is_empty() {
-        return Err("Empty avatar response".to_string());
+        return Err(format!("Empty {label} response"));
     }
 
     Ok(FetchedImage {
         bytes,
         content_type,
     })
+}
+
+pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<FetchedImage, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required".to_string());
+    }
+    let token = require_token(session)?;
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+    fetch_authenticated_image(session, &token, &url, "avatar")
+}
+
+pub fn file_preview_candidate_urls(
+    server_url: &str,
+    file_id: &str,
+    has_preview_image: bool,
+) -> Vec<String> {
+    let encoded_id = percent_encode_path_segment(file_id.trim());
+    let base = format!("{server_url}/api/v4/files/{encoded_id}");
+    if has_preview_image {
+        vec![format!("{base}/preview"), base]
+    } else {
+        vec![base]
+    }
+}
+
+pub fn fetch_file_preview(
+    session: &LoginSuccess,
+    file_id: &str,
+    has_preview_image: bool,
+) -> Result<FetchedImage, String> {
+    let trimmed_id = file_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("File ID is required".to_string());
+    }
+    let token = require_token(session)?;
+    let urls = file_preview_candidate_urls(&session.server_url, trimmed_id, has_preview_image);
+    let mut last_err = String::from("Failed to load file preview");
+    for url in urls {
+        match fetch_authenticated_image(session, &token, &url, "file preview") {
+            Ok(img) => return Ok(img),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -2851,6 +2904,90 @@ mod tests {
         };
         let err = fetch_user_avatar(&session, "   ").unwrap_err();
         assert_eq!(err, "User ID is required");
+    }
+
+    #[test]
+    fn file_info_has_preview_image_deserializes_bool_null_and_missing() {
+        let with_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f1",
+                "name": "photo.png",
+                "extension": "png",
+                "size": 1024,
+                "mime_type": "image/png",
+                "width": 800,
+                "height": 600,
+                "has_preview_image": true
+            }"#,
+        )
+        .unwrap();
+        assert!(with_preview.has_preview_image);
+
+        let without_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f2",
+                "has_preview_image": false
+            }"#,
+        )
+        .unwrap();
+        assert!(!without_preview.has_preview_image);
+
+        let null_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f3",
+                "has_preview_image": null
+            }"#,
+        )
+        .unwrap();
+        assert!(!null_preview.has_preview_image);
+
+        let missing_preview: FileInfo = serde_json::from_str(r#"{"id": "f4"}"#).unwrap();
+        assert!(!missing_preview.has_preview_image);
+    }
+
+    #[test]
+    fn fetch_file_preview_rejects_empty_file_id() {
+        let session = LoginSuccess {
+            user: sample_user("u1", "alice", "Alice", "Smith"),
+            token: Some("tok".to_string()),
+            server_url: "https://mm.example.com".to_string(),
+        };
+        let err = fetch_file_preview(&session, "   ", true).unwrap_err();
+        assert_eq!(err, "File ID is required");
+    }
+
+    #[test]
+    fn file_preview_urls_prefer_preview_when_available_and_fall_back_to_raw_file() {
+        assert_eq!(
+            file_preview_candidate_urls("https://mm.example.com", "file123", true),
+            vec![
+                "https://mm.example.com/api/v4/files/file123/preview".to_string(),
+                "https://mm.example.com/api/v4/files/file123".to_string(),
+            ]
+        );
+        assert_eq!(
+            file_preview_candidate_urls("https://mm.example.com", "file123", false),
+            vec!["https://mm.example.com/api/v4/files/file123".to_string()]
+        );
+    }
+
+    #[test]
+    fn is_image_file_checks_image_mime_type_case_insensitively() {
+        let png = FileInfo {
+            mime_type: "image/png".to_string(),
+            ..Default::default()
+        };
+        let upper = FileInfo {
+            mime_type: "IMAGE/JPEG".to_string(),
+            ..Default::default()
+        };
+        let pdf = FileInfo {
+            mime_type: "application/pdf".to_string(),
+            ..Default::default()
+        };
+        assert!(is_image_file(&png));
+        assert!(is_image_file(&upper));
+        assert!(!is_image_file(&pdf));
     }
 
     #[test]
