@@ -1523,7 +1523,7 @@ pub fn get_user_id_from_channel_name(current_user_id: &str, channel_name: &str) 
     }
 }
 
-fn find_preference<'a>(
+pub(crate) fn find_preference<'a>(
     preferences: &'a [Preference],
     category: &str,
     name: &str,

@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::LoginApp;
 use crate::icons::icon;
-use crate::mattermost::{ClientLicense, Preference, ServerClientConfig};
+use crate::mattermost::{ClientLicense, Preference, ServerClientConfig, find_preference};
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
@@ -100,13 +100,6 @@ pub struct DisplaySettings {
     pub teammate_name_display_locked: bool,
 }
 
-fn find_display_pref<'a>(preferences: &'a [Preference], name: &str) -> Option<&'a str> {
-    preferences
-        .iter()
-        .find(|p| p.category == DISPLAY_SETTINGS_CATEGORY && p.name == name)
-        .map(|p| p.value.as_str())
-}
-
 impl DisplaySettings {
     pub fn resolve(
         preferences: &[Preference],
@@ -118,23 +111,30 @@ impl DisplaySettings {
         let collapsed_reply_threads = match crt_policy {
             CollapsedThreadsPolicy::Disabled => false,
             CollapsedThreadsPolicy::AlwaysOn => true,
-            CollapsedThreadsPolicy::DefaultOn => {
-                match find_display_pref(preferences, PREF_COLLAPSED_REPLY_THREADS) {
-                    Some("off" | "false") => false,
-                    Some("on" | "true") => true,
-                    _ => true,
-                }
-            }
-            CollapsedThreadsPolicy::DefaultOff => {
-                matches!(
-                    find_display_pref(preferences, PREF_COLLAPSED_REPLY_THREADS),
-                    Some("on" | "true")
-                )
-            }
+            CollapsedThreadsPolicy::DefaultOn => match find_preference(
+                preferences,
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_COLLAPSED_REPLY_THREADS,
+            ) {
+                Some("off" | "false") => false,
+                Some("on" | "true") => true,
+                _ => true,
+            },
+            CollapsedThreadsPolicy::DefaultOff => matches!(
+                find_preference(
+                    preferences,
+                    DISPLAY_SETTINGS_CATEGORY,
+                    PREF_COLLAPSED_REPLY_THREADS,
+                ),
+                Some("on" | "true")
+            ),
         };
 
-        let use_military_time =
-            find_display_pref(preferences, PREF_USE_MILITARY_TIME) == Some("true");
+        let use_military_time = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+        ) == Some("true");
 
         let server_name_default = TeammateNameDisplay::parse(&config.teammate_name_display)
             .unwrap_or(TeammateNameDisplay::Username);
@@ -143,7 +143,7 @@ impl DisplaySettings {
         let teammate_name_display = if teammate_name_display_locked {
             server_name_default
         } else {
-            find_display_pref(preferences, PREF_NAME_FORMAT)
+            find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, PREF_NAME_FORMAT)
                 .and_then(TeammateNameDisplay::parse)
                 .unwrap_or(server_name_default)
         };
@@ -154,6 +154,14 @@ impl DisplaySettings {
             use_military_time,
             teammate_name_display,
             teammate_name_display_locked,
+        }
+    }
+
+    pub fn can_edit(&self, section: DisplaySection) -> bool {
+        match section {
+            DisplaySection::ThreadedDiscussions => self.show_collapsed_reply_threads,
+            DisplaySection::ClockDisplay => true,
+            DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
         }
     }
 
@@ -225,14 +233,12 @@ pub struct PreferenceBackupEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPreferenceSave {
-    pub section: DisplaySection,
     pub payload: Vec<Preference>,
     pub backup: Vec<PreferenceBackupEntry>,
 }
 
 pub fn apply_optimistic_preferences(
     preferences: &mut Vec<Preference>,
-    section: DisplaySection,
     payload: Vec<Preference>,
 ) -> PendingPreferenceSave {
     let mut backup = Vec::with_capacity(payload.len());
@@ -257,11 +263,7 @@ pub fn apply_optimistic_preferences(
         }
     }
 
-    PendingPreferenceSave {
-        section,
-        payload,
-        backup,
-    }
+    PendingPreferenceSave { payload, backup }
 }
 
 pub fn rollback_preferences(preferences: &mut Vec<Preference>, pending: &PendingPreferenceSave) {
@@ -303,23 +305,17 @@ impl UserSettingsModalState {
     }
 
     pub fn begin_edit(&mut self, section: DisplaySection, resolved: &DisplaySettings) -> bool {
-        if self.is_saving {
+        if self.is_saving || !resolved.can_edit(section) {
             return false;
         }
         let draft = match section {
             DisplaySection::ThreadedDiscussions => {
-                if !resolved.show_collapsed_reply_threads {
-                    return false;
-                }
                 DisplaySectionDraft::ThreadedDiscussions(resolved.collapsed_reply_threads)
             }
             DisplaySection::ClockDisplay => {
                 DisplaySectionDraft::ClockDisplay(resolved.use_military_time)
             }
             DisplaySection::TeammateNameDisplay => {
-                if resolved.teammate_name_display_locked {
-                    return false;
-                }
                 DisplaySectionDraft::TeammateNameDisplay(resolved.teammate_name_display)
             }
         };
@@ -353,18 +349,13 @@ impl UserSettingsModalState {
         }
         let draft = self.draft.take()?;
         let section = draft.section();
-        let allowed = match section {
-            DisplaySection::ThreadedDiscussions => resolved.show_collapsed_reply_threads,
-            DisplaySection::ClockDisplay => true,
-            DisplaySection::TeammateNameDisplay => !resolved.teammate_name_display_locked,
-        };
-        if !allowed {
+        if !resolved.can_edit(section) {
             self.expanded_section = None;
             return None;
         }
 
         let payload = draft.to_preferences(user_id);
-        let pending = apply_optimistic_preferences(preferences, section, payload);
+        let pending = apply_optimistic_preferences(preferences, payload);
         self.expanded_section = None;
         self.is_saving = true;
         self.error = None;

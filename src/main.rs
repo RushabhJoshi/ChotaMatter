@@ -2714,6 +2714,7 @@ impl LoginApp {
         };
         let expected_user_id = session.user.id.clone();
         self.post_overlay = None;
+        self.forward_modal = None;
         self.search.dropdown_open = false;
         self.user_settings_modal = Some(settings::UserSettingsModalState::open());
         cx.notify();
@@ -2740,11 +2741,11 @@ impl LoginApp {
                 let mut refresh_err: Option<String> = None;
                 match prefs_res {
                     Ok(prefs) => {
-                        let has_active_draft = this
+                        let is_saving = this
                             .user_settings_modal
                             .as_ref()
-                            .is_some_and(|m| m.draft.is_some() || m.is_saving);
-                        if !has_active_draft {
+                            .is_some_and(|m| m.is_saving);
+                        if !is_saving {
                             this.preferences = prefs;
                             this.sync_display_preferences_to_workspace(cx);
                         }
