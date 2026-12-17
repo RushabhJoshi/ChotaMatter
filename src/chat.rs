@@ -4398,6 +4398,7 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
+            collapse_category_with_unreads: false,
             collapse_previews: false,
             availability_status_on_posts: true,
         };
@@ -4461,6 +4462,7 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
+            collapse_category_with_unreads: false,
             collapse_previews: false,
             availability_status_on_posts: true,
         };
@@ -4588,6 +4590,7 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
+            collapse_category_with_unreads: false,
             collapse_previews: false,
             availability_status_on_posts: true,
         };

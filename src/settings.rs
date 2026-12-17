@@ -24,6 +24,7 @@ pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
 pub const PREF_USE_MILITARY_TIME: &str = "use_military_time";
 pub const PREF_NAME_FORMAT: &str = "name_format";
+pub const PREF_COLLAPSE_CATEGORY_WITH_UNREADS: &str = "collapse_category_with_unreads";
 pub const PREF_COLLAPSE_PREVIEWS: &str = "collapse_previews";
 pub const PREF_AVAILABILITY_STATUS_ON_POSTS: &str = "availability_status_on_posts";
 
@@ -38,6 +39,7 @@ pub enum DisplaySection {
     ClockDisplay,
     TeammateNameDisplay,
     Timezone,
+    CollapseCategoryWithUnreads,
     CollapsePreviews,
     AvailabilityStatusOnPosts,
 }
@@ -110,6 +112,7 @@ pub struct DisplaySettings {
     pub teammate_name_display_locked: bool,
     pub user_timezone: UserTimezone,
     pub timezone: jiff::tz::TimeZone,
+    pub collapse_category_with_unreads: bool,
     pub collapse_previews: bool,
     pub availability_status_on_posts: bool,
 }
@@ -238,6 +241,11 @@ impl DisplaySettings {
         };
 
         let timezone = resolve_timezone(user_timezone, system_tz);
+        let collapse_category_with_unreads = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
+        ) == Some("true");
         let collapse_previews = find_preference(
             preferences,
             DISPLAY_SETTINGS_CATEGORY,
@@ -257,6 +265,7 @@ impl DisplaySettings {
             teammate_name_display_locked,
             user_timezone: user_timezone.clone(),
             timezone,
+            collapse_category_with_unreads,
             collapse_previews,
             availability_status_on_posts,
         }
@@ -267,6 +276,7 @@ impl DisplaySettings {
             DisplaySection::ThreadedDiscussions => self.show_collapsed_reply_threads,
             DisplaySection::ClockDisplay
             | DisplaySection::Timezone
+            | DisplaySection::CollapseCategoryWithUnreads
             | DisplaySection::CollapsePreviews
             | DisplaySection::AvailabilityStatusOnPosts => true,
             DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
@@ -291,6 +301,14 @@ impl DisplaySettings {
 
     pub fn teammate_name_display_summary(&self) -> &'static str {
         self.teammate_name_display.summary_label()
+    }
+
+    pub fn collapse_category_with_unreads_summary(&self) -> &'static str {
+        if self.collapse_category_with_unreads {
+            "On"
+        } else {
+            "Off"
+        }
     }
 
     pub fn collapse_previews_summary(&self) -> &'static str {
@@ -354,6 +372,7 @@ pub enum DisplaySectionDraft {
     ClockDisplay(bool),
     TeammateNameDisplay(TeammateNameDisplay),
     Timezone(TimezoneDraft),
+    CollapseCategoryWithUnreads(bool),
     CollapsePreviews(bool),
     AvailabilityStatusOnPosts(bool),
 }
@@ -365,6 +384,7 @@ impl DisplaySectionDraft {
             Self::ClockDisplay(_) => DisplaySection::ClockDisplay,
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
             Self::Timezone(_) => DisplaySection::Timezone,
+            Self::CollapseCategoryWithUnreads(_) => DisplaySection::CollapseCategoryWithUnreads,
             Self::CollapsePreviews(_) => DisplaySection::CollapsePreviews,
             Self::AvailabilityStatusOnPosts(_) => DisplaySection::AvailabilityStatusOnPosts,
         }
@@ -386,6 +406,10 @@ impl DisplaySectionDraft {
                 if *collapsed { "true" } else { "false" },
             ),
             Self::Timezone(_) => return None,
+            Self::CollapseCategoryWithUnreads(enabled) => (
+                PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
+                if *enabled { "true" } else { "false" },
+            ),
             Self::AvailabilityStatusOnPosts(enabled) => (
                 PREF_AVAILABILITY_STATUS_ON_POSTS,
                 if *enabled { "true" } else { "false" },
@@ -556,6 +580,11 @@ impl UserSettingsModalState {
                     manual_timezone,
                 })
             }
+            DisplaySection::CollapseCategoryWithUnreads => {
+                DisplaySectionDraft::CollapseCategoryWithUnreads(
+                    resolved.collapse_category_with_unreads,
+                )
+            }
             DisplaySection::AvailabilityStatusOnPosts => {
                 DisplaySectionDraft::AvailabilityStatusOnPosts(
                     resolved.availability_status_on_posts,
@@ -707,6 +736,7 @@ fn render_setting_section(
         DisplaySection::ClockDisplay => "clock",
         DisplaySection::TeammateNameDisplay => "name",
         DisplaySection::Timezone => "timezone",
+        DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
         DisplaySection::CollapsePreviews => "collapse-previews",
         DisplaySection::AvailabilityStatusOnPosts => "availability",
     };
@@ -1245,6 +1275,49 @@ pub fn render_user_settings_modal(
             "Show Online Availability on Profile Images",
             resolved.availability_status_on_posts_summary(),
             "When enabled, displays online, away, Do Not Disturb, or offline status indicators on user profile images in posts.",
+            None,
+            modal,
+            options,
+            cx,
+        ));
+    }
+
+    {
+        let current = match modal.draft {
+            Some(DisplaySectionDraft::CollapseCategoryWithUnreads(val)) => val,
+            _ => resolved.collapse_category_with_unreads,
+        };
+        let options = vec![
+            render_radio_option(
+                "settings-collapse-category-unreads-on",
+                "On",
+                current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::CollapseCategoryWithUnreads(true),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            render_radio_option(
+                "settings-collapse-category-unreads-off",
+                "Off",
+                !current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::CollapseCategoryWithUnreads(false),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ];
+        sections.push(render_setting_section(
+            DisplaySection::CollapseCategoryWithUnreads,
+            "Collapse Category with Unread Channels",
+            resolved.collapse_category_with_unreads_summary(),
+            "When collapsed, hide unread channels in the sidebar except the currently selected channel.",
             None,
             modal,
             options,
@@ -2158,5 +2231,74 @@ mod tests {
             ),
             Some("false")
         );
+    }
+
+    #[test]
+    fn collapse_category_with_unreads_defaults_false_and_saves_surgically_with_rollback() {
+        let mut prefs = vec![Preference {
+            user_id: "u1".to_string(),
+            category: DISPLAY_SETTINGS_CATEGORY.to_string(),
+            name: PREF_USE_MILITARY_TIME.to_string(),
+            value: "true".to_string(),
+        }];
+        let mut user_tz = UserTimezone::default();
+        let resolved = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!resolved.collapse_category_with_unreads);
+        assert_eq!(resolved.collapse_category_with_unreads_summary(), "Off");
+        assert!(resolved.can_edit(DisplaySection::CollapseCategoryWithUnreads));
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.begin_edit(DisplaySection::CollapseCategoryWithUnreads, &resolved));
+        assert_eq!(
+            modal.draft,
+            Some(DisplaySectionDraft::CollapseCategoryWithUnreads(false))
+        );
+        modal.set_draft(DisplaySectionDraft::CollapseCategoryWithUnreads(true));
+
+        let pending = modal
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
+            .expect("collapse_category_with_unreads save should produce pending payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(
+            pref_pending.payload[0].name,
+            PREF_COLLAPSE_CATEGORY_WITH_UNREADS
+        );
+        assert_eq!(pref_pending.payload[0].value, "true");
+
+        let resolved_optimistic = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(resolved_optimistic.collapse_category_with_unreads);
+        assert_eq!(
+            resolved_optimistic.collapse_category_with_unreads_summary(),
+            "On"
+        );
+
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        let resolved_rolled_back = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!resolved_rolled_back.collapse_category_with_unreads);
+        assert_eq!(prefs.len(), 1);
     }
 }
