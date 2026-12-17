@@ -22,7 +22,7 @@ use crate::icons::{icon, icon_filled, render_avatar_image};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
     Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind,
-    build_sidebar_sections, is_crt_enabled, is_post_saved, teammate_name_display,
+    build_sidebar_sections_with_display, is_crt_enabled, is_post_saved, teammate_name_display,
     use_military_time,
 };
 use crate::sidebar::{GOLD_STAR, status_color};
@@ -575,26 +575,7 @@ fn build_channel_intro(
     }
 }
 
-pub fn build_timeline_rows(
-    cache: &ChannelChatCache,
-    item: &SidebarChannelItem,
-    users_by_id: &HashMap<String, MattermostUser>,
-    current_user: &MattermostUser,
-    preferences: &[Preference],
-) -> Vec<TimelineRow> {
-    let tz = jiff::tz::TimeZone::system();
-    let today = jiff::ZonedDateTime::now().date();
-    build_timeline_rows_with_tz(
-        cache,
-        item,
-        users_by_id,
-        current_user,
-        preferences,
-        &tz,
-        today,
-    )
-}
-
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_timeline_rows_with_tz(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
@@ -607,7 +588,53 @@ pub fn build_timeline_rows_with_tz(
     let crt_enabled = is_crt_enabled(preferences);
     let name_format = teammate_name_display(preferences);
     let military_time = use_military_time(preferences);
+    build_timeline_rows_core(
+        cache,
+        item,
+        users_by_id,
+        current_user,
+        crt_enabled,
+        name_format,
+        military_time,
+        tz,
+        today,
+    )
+}
 
+pub fn build_timeline_rows_with_display(
+    cache: &ChannelChatCache,
+    item: &SidebarChannelItem,
+    users_by_id: &HashMap<String, MattermostUser>,
+    current_user: &MattermostUser,
+    display: &crate::settings::DisplaySettings,
+    tz: &jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+) -> Vec<TimelineRow> {
+    build_timeline_rows_core(
+        cache,
+        item,
+        users_by_id,
+        current_user,
+        display.collapsed_reply_threads,
+        display.teammate_name_display.as_str(),
+        display.use_military_time,
+        tz,
+        today,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_timeline_rows_core(
+    cache: &ChannelChatCache,
+    item: &SidebarChannelItem,
+    users_by_id: &HashMap<String, MattermostUser>,
+    current_user: &MattermostUser,
+    crt_enabled: bool,
+    name_format: &str,
+    military_time: bool,
+    tz: &jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
     if cache.has_older {
         rows.push(TimelineRow::LoadOlder {
@@ -2429,8 +2456,9 @@ fn render_thread_panel(
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let tz = jiff::tz::TimeZone::system();
-    let name_format = teammate_name_display(&app.preferences);
-    let military_time = use_military_time(&app.preferences);
+    let display = app.display_settings();
+    let name_format = display.teammate_name_display.as_str();
+    let military_time = display.use_military_time;
     let root_post_id = thread.root_post_id.clone();
 
     let mut post_elements: Vec<AnyElement> = Vec::new();
@@ -2697,7 +2725,7 @@ pub fn render_chat_session(
 
     let timeline = app.active_timeline.clone();
     let row_count = timeline.len();
-    let crt_enabled = is_crt_enabled(&app.preferences);
+    let crt_enabled = app.display_settings().collapsed_reply_threads;
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
@@ -3377,16 +3405,19 @@ pub fn render_forward_modal(
     let Some(session) = &app.session else {
         return div().into_any_element();
     };
+    let display = app.display_settings();
     let sections = app
         .sidebar_data
         .as_ref()
         .map(|data| {
-            build_sidebar_sections(
+            build_sidebar_sections_with_display(
                 data,
                 &session.user,
                 modal.selected_channel_id.as_deref(),
                 &app.forward_channel_filter,
                 false,
+                display.collapsed_reply_threads,
+                display.teammate_name_display.as_str(),
             )
         })
         .unwrap_or_default();
@@ -3634,9 +3665,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, TimelineRow, build_timeline_rows_with_tz, emoji_display,
-        format_channel_header_note, format_date_separator, format_file_size, format_post_time,
-        is_long_message, merge_posts_into_cache,
+        ChannelChatCache, TimelineRow, build_timeline_rows_with_display,
+        build_timeline_rows_with_tz, emoji_display, format_channel_header_note,
+        format_date_separator, format_file_size, format_post_time, is_long_message,
+        merge_posts_into_cache,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -4058,5 +4090,67 @@ mod tests {
             "Line 1 Line 2"
         );
         assert_eq!(format_channel_header_note("", ""), "");
+    }
+
+    #[test]
+    fn build_timeline_rows_with_display_applies_crt_clock_and_name_format() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let today = jiff::civil::date(2026, 12, 16);
+        let me = sample_user("u_me", "me", "Me", "User");
+        let alice = sample_user("u_alice", "alice", "Alice", "Smith");
+        let mut users = HashMap::new();
+        users.insert(me.id.clone(), me.clone());
+        users.insert(alice.id.clone(), alice.clone());
+
+        let t0 = jiff::civil::date(2026, 12, 16)
+            .at(16, 5, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let mut root = sample_post("root", "u_alice", t0, "Root post");
+        root.reply_count = 1;
+        let mut reply = sample_post("reply", "u_me", t0 + 60_000, "Inline reply");
+        reply.root_id = "root".into();
+
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("root".into(), root);
+        posts_by_id.insert("reply".into(), reply);
+
+        let cache = ChannelChatCache {
+            chronological_ids: vec!["root".into(), "reply".into()],
+            posts_by_id,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let display = crate::settings::DisplaySettings {
+            collapsed_reply_threads: true,
+            show_collapsed_reply_threads: true,
+            use_military_time: true,
+            teammate_name_display: crate::settings::TeammateNameDisplay::Username,
+            teammate_name_display_locked: false,
+        };
+
+        let rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &display,
+            &tz,
+            today,
+        );
+        assert!(!rows.iter().any(|r| r.post_id() == Some("reply")));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post {
+                post_id,
+                author_name,
+                timestamp,
+                ..
+            } if post_id == "root" && author_name == "alice" && timestamp == "16:05"
+        )));
     }
 }

@@ -270,7 +270,7 @@ pub struct OrderedSidebarCategories {
     pub categories: Vec<SidebarCategory>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct Preference {
     #[serde(default)]
     pub user_id: String,
@@ -280,6 +280,44 @@ pub struct Preference {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ServerClientConfig {
+    #[serde(
+        rename = "CollapsedThreads",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub collapsed_threads: String,
+    #[serde(
+        rename = "TeammateNameDisplay",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub teammate_name_display: String,
+    #[serde(
+        rename = "LockTeammateNameDisplay",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub lock_teammate_name_display: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ClientLicense {
+    #[serde(
+        rename = "IsLicensed",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub is_licensed: String,
+    #[serde(
+        rename = "LockTeammateNameDisplay",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub lock_teammate_name_display: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -305,6 +343,8 @@ pub struct WorkspaceLoadResult {
     pub teams: Vec<Team>,
     pub active_team_id: Option<String>,
     pub preferences: Vec<Preference>,
+    pub server_client_config: ServerClientConfig,
+    pub client_license: ClientLicense,
     pub sidebar: Option<TeamSidebarData>,
 }
 
@@ -859,6 +899,27 @@ pub fn fetch_teams(session: &LoginSuccess) -> Result<Vec<Team>, String> {
 
 pub fn fetch_preferences(session: &LoginSuccess) -> Result<Vec<Preference>, String> {
     auth_get_json(session, "/api/v4/users/me/preferences")
+}
+
+pub fn fetch_server_client_config(session: &LoginSuccess) -> Result<ServerClientConfig, String> {
+    auth_get_json(session, "/api/v4/config/client?format=old")
+}
+
+pub fn fetch_client_license(session: &LoginSuccess) -> Result<ClientLicense, String> {
+    auth_get_json(session, "/api/v4/license/client?format=old")
+}
+
+pub fn fetch_current_user(session: &LoginSuccess) -> Result<MattermostUser, String> {
+    auth_get_json(session, "/api/v4/users/me")
+}
+
+pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> Result<(), String> {
+    if preferences.is_empty() {
+        return Ok(());
+    }
+    let _: serde_json::Value =
+        auth_put_json(session, "/api/v4/users/me/preferences", &preferences)?;
+    Ok(())
 }
 
 fn synthesize_default_categories(
@@ -1429,6 +1490,8 @@ pub fn upload_file(
 pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadResult, String> {
     let teams = fetch_teams(session)?;
     let preferences = fetch_preferences(session).unwrap_or_default();
+    let server_client_config = fetch_server_client_config(session).unwrap_or_default();
+    let client_license = fetch_client_license(session).unwrap_or_default();
     let active_team_id = teams.first().map(|t| t.id.clone());
 
     let sidebar = match active_team_id.as_deref() {
@@ -1440,6 +1503,8 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         teams,
         active_team_id,
         preferences,
+        server_client_config,
+        client_license,
         sidebar,
     })
 }
@@ -1469,16 +1534,19 @@ fn find_preference<'a>(
         .map(|p| p.value.as_str())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_crt_enabled(preferences: &[Preference]) -> bool {
     find_preference(preferences, "display_settings", "collapsed_reply_threads")
         .map(|v| v == "on" || v == "true")
         .unwrap_or(false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn teammate_name_display(preferences: &[Preference]) -> &str {
     find_preference(preferences, "display_settings", "name_format").unwrap_or("nickname_full_name")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn use_military_time(preferences: &[Preference]) -> bool {
     find_preference(preferences, "display_settings", "use_military_time")
         .map(|v| v == "true")
@@ -1694,6 +1762,7 @@ fn should_show_dm_or_gm(
     true
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_sidebar_sections(
     data: &TeamSidebarData,
     current_user: &MattermostUser,
@@ -1703,6 +1772,26 @@ pub fn build_sidebar_sections(
 ) -> Vec<SidebarSection> {
     let crt_enabled = is_crt_enabled(&data.preferences);
     let name_format = teammate_name_display(&data.preferences);
+    build_sidebar_sections_with_display(
+        data,
+        current_user,
+        selected_channel_id,
+        filter_query,
+        unread_only,
+        crt_enabled,
+        name_format,
+    )
+}
+
+pub fn build_sidebar_sections_with_display(
+    data: &TeamSidebarData,
+    current_user: &MattermostUser,
+    selected_channel_id: Option<&str>,
+    filter_query: &str,
+    unread_only: bool,
+    crt_enabled: bool,
+    name_format: &str,
+) -> Vec<SidebarSection> {
     let dm_limit = visible_dm_limit(&data.preferences);
     let query = filter_query.trim().to_lowercase();
 
@@ -2668,5 +2757,84 @@ mod tests {
         };
         let err = fetch_user_avatar(&session, "   ").unwrap_err();
         assert_eq!(err, "User ID is required");
+    }
+
+    #[test]
+    fn server_client_config_and_license_deserialize_strings_nulls_and_missing_fields() {
+        let config_raw = r#"{
+            "CollapsedThreads": "default_on",
+            "TeammateNameDisplay": "nickname_full_name",
+            "LockTeammateNameDisplay": "true"
+        }"#;
+        let config: ServerClientConfig =
+            serde_json::from_str(config_raw).expect("ServerClientConfig should deserialize");
+        assert_eq!(config.collapsed_threads, "default_on");
+        assert_eq!(config.teammate_name_display, "nickname_full_name");
+        assert_eq!(config.lock_teammate_name_display, "true");
+
+        let config_nulls = r#"{
+            "CollapsedThreads": null,
+            "TeammateNameDisplay": null,
+            "LockTeammateNameDisplay": null
+        }"#;
+        let parsed_nulls: ServerClientConfig = serde_json::from_str(config_nulls).unwrap();
+        assert_eq!(parsed_nulls, ServerClientConfig::default());
+
+        let config_empty: ServerClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config_empty, ServerClientConfig::default());
+
+        let license_raw = r#"{
+            "IsLicensed": "true",
+            "LockTeammateNameDisplay": "true"
+        }"#;
+        let license: ClientLicense =
+            serde_json::from_str(license_raw).expect("ClientLicense should deserialize");
+        assert_eq!(license.is_licensed, "true");
+        assert_eq!(license.lock_teammate_name_display, "true");
+
+        let license_nulls: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": null, "LockTeammateNameDisplay": null}"#)
+                .unwrap();
+        assert_eq!(license_nulls, ClientLicense::default());
+
+        let license_empty: ClientLicense = serde_json::from_str("{}").unwrap();
+        assert_eq!(license_empty, ClientLicense::default());
+    }
+
+    #[test]
+    fn build_sidebar_sections_with_display_applies_resolved_crt_and_name_format() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+        // Set raw preferences opposite to what we pass via resolved Display Settings.
+        data.preferences.push(Preference {
+            user_id: "u_me".into(),
+            category: "display_settings".into(),
+            name: "name_format".into(),
+            value: "full_name".into(),
+        });
+        if let Some(m) = data.members_by_channel.get_mut("c_town") {
+            m.msg_count = 10;
+            m.msg_count_root = 4;
+        }
+        if let Some(ch) = data.channels.iter_mut().find(|c| c.id == "c_town") {
+            ch.total_msg_count = 10; // non-CRT unread: false
+            ch.total_msg_count_root = 5; // CRT unread: true
+        }
+
+        let sections =
+            build_sidebar_sections_with_display(&data, &me, None, "", false, true, "username");
+        let town = sections[1]
+            .items
+            .iter()
+            .find(|i| i.channel.id == "c_town")
+            .unwrap();
+        assert!(town.is_unread);
+
+        let alice_dm = sections[2]
+            .items
+            .iter()
+            .find(|i| i.channel.id == "c_dm_alice")
+            .unwrap();
+        assert_eq!(alice_dm.display_name, "alice");
     }
 }

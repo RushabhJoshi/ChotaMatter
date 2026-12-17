@@ -4,6 +4,7 @@ mod icons;
 mod mattermost;
 mod search;
 mod session_store;
+mod settings;
 mod sidebar;
 
 use std::collections::{HashMap, HashSet};
@@ -19,8 +20,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mattermost::{
-    LoginSuccess, MattermostUser, Preference, SidebarCategory, Team, TeamSidebarData,
-    build_sidebar_sections,
+    ClientLicense, LoginSuccess, MattermostUser, Preference, ServerClientConfig, SidebarCategory,
+    Team, TeamSidebarData, build_sidebar_sections_with_display,
 };
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -66,6 +67,8 @@ pub(crate) struct LoginApp {
     pub(crate) teams: Vec<Team>,
     pub(crate) active_team_id: Option<String>,
     pub(crate) preferences: Vec<Preference>,
+    pub(crate) server_client_config: ServerClientConfig,
+    pub(crate) client_license: ClientLicense,
     pub(crate) sidebar_data: Option<TeamSidebarData>,
     pub(crate) sidebar_loading: bool,
     pub(crate) sidebar_error: Option<SharedString>,
@@ -97,6 +100,7 @@ pub(crate) struct LoginApp {
     pub(crate) forward_channel_filter_input: Entity<InputState>,
     pub(crate) forward_channel_filter: String,
     pub(crate) forward_comment_input: Entity<InputState>,
+    pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
@@ -192,6 +196,8 @@ impl LoginApp {
             teams: Vec::new(),
             active_team_id: None,
             preferences: Vec::new(),
+            server_client_config: ServerClientConfig::default(),
+            client_license: ClientLicense::default(),
             sidebar_data: None,
             sidebar_loading: false,
             sidebar_error: None,
@@ -227,6 +233,7 @@ impl LoginApp {
             forward_channel_filter_input,
             forward_channel_filter: String::new(),
             forward_comment_input,
+            user_settings_modal: None,
             search,
             toast_message: None,
             toast_seq: 0,
@@ -645,7 +652,11 @@ impl LoginApp {
             .detach();
     }
 
-    fn pick_initial_channel(data: &TeamSidebarData, session: &LoginSuccess) -> Option<String> {
+    fn pick_initial_channel(
+        data: &TeamSidebarData,
+        session: &LoginSuccess,
+        display: &settings::DisplaySettings,
+    ) -> Option<String> {
         if let Some(town_square) = data
             .channels
             .iter()
@@ -653,7 +664,15 @@ impl LoginApp {
         {
             return Some(town_square.id.clone());
         }
-        let sections = build_sidebar_sections(data, &session.user, None, "", false);
+        let sections = build_sidebar_sections_with_display(
+            data,
+            &session.user,
+            None,
+            "",
+            false,
+            display.collapsed_reply_threads,
+            display.teammate_name_display.as_str(),
+        );
         sections
             .into_iter()
             .flat_map(|s| s.items.into_iter())
@@ -683,6 +702,8 @@ impl LoginApp {
                         this.teams = workspace.teams;
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
+                        this.server_client_config = workspace.server_client_config;
+                        this.client_license = workspace.client_license;
                         this.sidebar_error = None;
                         if let Some(sidebar) = &workspace.sidebar {
                             this.merge_users(
@@ -693,9 +714,10 @@ impl LoginApp {
                                 cx,
                             );
                         }
+                        let display = this.display_settings();
                         let initial_channel = match (&workspace.sidebar, &this.session) {
                             (Some(sidebar), Some(session)) => {
-                                Self::pick_initial_channel(sidebar, session)
+                                Self::pick_initial_channel(sidebar, session, &display)
                             }
                             _ => None,
                         };
@@ -768,8 +790,9 @@ impl LoginApp {
                             .selected_channel_id
                             .as_ref()
                             .is_some_and(|id| sidebar.channels.iter().any(|c| &c.id == id));
+                        let display = this.display_settings();
                         let picked = if !keep_selected && let Some(session) = &this.session {
-                            Self::pick_initial_channel(&sidebar, session)
+                            Self::pick_initial_channel(&sidebar, session, &display)
                         } else {
                             None
                         };
@@ -1000,13 +1023,38 @@ impl LoginApp {
         self.ensure_avatars_loaded(user_ids_to_load, cx);
     }
 
+    pub(crate) fn display_settings(&self) -> settings::DisplaySettings {
+        settings::DisplaySettings::resolve(
+            &self.preferences,
+            &self.server_client_config,
+            &self.client_license,
+        )
+    }
+
+    fn sync_display_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(sidebar) = self.sidebar_data.as_mut() {
+            sidebar.preferences = self.preferences.clone();
+        }
+        self.rebuild_active_timeline(true, cx);
+        cx.notify();
+    }
+
     fn resolve_selected_channel_item(
         &self,
         channel_id: &str,
     ) -> Option<mattermost::SidebarChannelItem> {
         let session = self.session.as_ref()?;
         let data = self.sidebar_data.as_ref()?;
-        let sections = build_sidebar_sections(data, &session.user, Some(channel_id), "", false);
+        let display = self.display_settings();
+        let sections = build_sidebar_sections_with_display(
+            data,
+            &session.user,
+            Some(channel_id),
+            "",
+            false,
+            display.collapsed_reply_threads,
+            display.teammate_name_display.as_str(),
+        );
         sections
             .into_iter()
             .flat_map(|s| s.items.into_iter())
@@ -1038,12 +1086,17 @@ impl LoginApp {
             None
         };
 
-        let new_rows = chat::build_timeline_rows(
+        let display = self.display_settings();
+        let tz = jiff::tz::TimeZone::system();
+        let today = jiff::ZonedDateTime::now().date();
+        let new_rows = chat::build_timeline_rows_with_display(
             cache,
             &item,
             &self.users_by_id,
             &session.user,
-            &self.preferences,
+            &display,
+            &tz,
+            today,
         );
         let new_len = new_rows.len();
         self.active_timeline = Arc::new(new_rows);
@@ -1078,13 +1131,13 @@ impl LoginApp {
 
         // Capture last_viewed_at before optimistically clearing unread counts so the
         // "New Messages" separator can be placed at the right boundary.
+        let crt = self.display_settings().collapsed_reply_threads;
         let (is_unread, last_viewed_at) = self
             .sidebar_data
             .as_ref()
             .and_then(|data| {
                 let channel = data.channels.iter().find(|c| c.id == channel_id)?;
                 let member = data.members_by_channel.get(&channel_id)?;
-                let crt = mattermost::is_crt_enabled(&data.preferences);
                 let unread = if crt {
                     channel.total_msg_count_root > member.msg_count_root
                         || member.mention_count_root > 0
@@ -2090,6 +2143,8 @@ impl LoginApp {
         self.teams.clear();
         self.active_team_id = None;
         self.preferences.clear();
+        self.server_client_config = ServerClientConfig::default();
+        self.client_license = ClientLicense::default();
         self.sidebar_data = None;
         self.sidebar_loading = false;
         self.sidebar_error = None;
@@ -2110,6 +2165,7 @@ impl LoginApp {
         self.post_emoji_query.clear();
         self.post_emoji_category = None;
         self.forward_modal = None;
+        self.user_settings_modal = None;
         self.forward_channel_filter.clear();
         self.toast_message = None;
         self.channel_composer.clear_after_send(window, cx);
@@ -2652,6 +2708,167 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn open_user_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        self.post_overlay = None;
+        self.search.dropdown_open = false;
+        self.user_settings_modal = Some(settings::UserSettingsModalState::open());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (prefs_res, user_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let prefs = mattermost::fetch_preferences(&session);
+                    let user = mattermost::fetch_current_user(&session);
+                    (prefs, user)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+
+                let mut refresh_err: Option<String> = None;
+                match prefs_res {
+                    Ok(prefs) => {
+                        let has_active_draft = this
+                            .user_settings_modal
+                            .as_ref()
+                            .is_some_and(|m| m.draft.is_some() || m.is_saving);
+                        if !has_active_draft {
+                            this.preferences = prefs;
+                            this.sync_display_preferences_to_workspace(cx);
+                        }
+                    }
+                    Err(err) => {
+                        refresh_err = Some(err);
+                    }
+                }
+
+                match user_res {
+                    Ok(user) => {
+                        if let Some(session) = this.session.as_mut() {
+                            session.user = user.clone();
+                        }
+                        this.users_by_id.insert(user.id.clone(), user.clone());
+                        if let Some(sidebar) = this.sidebar_data.as_mut() {
+                            sidebar.users_by_id.insert(user.id.clone(), user);
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+
+                if let Some(modal) = this.user_settings_modal.as_mut() {
+                    modal.finish_refresh(refresh_err);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_user_settings(&mut self, cx: &mut Context<Self>) {
+        if self.user_settings_modal.is_some() {
+            self.user_settings_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn edit_display_settings_section(
+        &mut self,
+        section: settings::DisplaySection,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.display_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit(section, &resolved)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_display_settings_draft(
+        &mut self,
+        draft: settings::DisplaySectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_draft(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_display_settings_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.cancel_edit();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_display_settings_section(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let resolved = self.display_settings();
+        let Some(pending) = self.user_settings_modal.as_mut().and_then(|modal| {
+            modal.prepare_save(&session.user.id, &resolved, &mut self.preferences)
+        }) else {
+            return;
+        };
+
+        self.sync_display_preferences_to_workspace(cx);
+
+        let expected_user_id = session.user.id.clone();
+        let payload = pending.payload.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::save_preferences(&session, &payload) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+
+                match result {
+                    Ok(()) => {
+                        if let Some(modal) = this.user_settings_modal.as_mut() {
+                            modal.finish_save_ok();
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.user_settings_modal.as_mut() {
+                            modal.finish_save_err(err.clone(), &mut this.preferences, &pending);
+                        } else {
+                            settings::rollback_preferences(&mut this.preferences, &pending);
+                        }
+                        this.sync_display_preferences_to_workspace(cx);
+                        this.show_toast(format!("Failed to save setting: {err}"), true, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn submit_forward_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -3034,6 +3251,12 @@ impl Render for LoginApp {
                     return;
                 }
                 let ks = &event.keystroke;
+                if this.user_settings_modal.is_some() {
+                    if ks.key == "escape" {
+                        this.close_user_settings(cx);
+                    }
+                    return;
+                }
                 if ks.modifiers.secondary(cx) && ks.key == "k" {
                     this.filter_input
                         .update(cx, |state, cx| state.focus(window, cx));
@@ -3198,6 +3421,9 @@ impl Render for LoginApp {
             })
             .when_some(self.post_overlay.as_ref(), |this, overlay| {
                 this.child(chat::render_post_overlay(self, overlay, cx))
+            })
+            .when_some(self.user_settings_modal.as_ref(), |this, modal| {
+                this.child(settings::render_user_settings_modal(self, modal, cx))
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))

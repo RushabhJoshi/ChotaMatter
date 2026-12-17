@@ -11,7 +11,8 @@ use gpui_kit::*;
 use crate::LoginApp;
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
-    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, build_sidebar_sections,
+    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection,
+    build_sidebar_sections_with_display,
 };
 
 // Official Mattermost Denim theme colors
@@ -771,16 +772,19 @@ pub fn render_workspace(
     session: &LoginSuccess,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
+    let display = app.display_settings();
     let sections = app
         .sidebar_data
         .as_ref()
         .map(|data| {
-            build_sidebar_sections(
+            build_sidebar_sections_with_display(
                 data,
                 &session.user,
                 app.selected_channel_id.as_deref(),
                 &app.filter_query,
                 app.unread_only,
+                display.collapsed_reply_threads,
+                display.teammate_name_display.as_str(),
             )
         })
         .unwrap_or_default();

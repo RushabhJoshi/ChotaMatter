@@ -16,7 +16,6 @@ use crate::chat::{format_date_separator, format_post_time, resolve_post_author};
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
     Channel, LoginSuccess, MattermostUser, Post, get_user_id_from_channel_name,
-    teammate_name_display, use_military_time,
 };
 
 pub const SEARCH_PAGE_SIZE: usize = 20;
@@ -1420,7 +1419,7 @@ pub fn render_top_nav_bar(
         .child(
             div()
                 .h_flex()
-                .w(px(220.))
+                .min_w(px(220.))
                 .items_center()
                 .justify_end()
                 .gap_2()
@@ -1443,6 +1442,33 @@ pub fn render_top_nav_bar(
                             })),
                     )
                 })
+                .child(
+                    div()
+                        .id("topnav-user-settings-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(app.user_settings_modal.is_some(), |s| {
+                            s.bg(cx.theme().accent)
+                        })
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .child(icon(
+                            AssetIconName::Settings,
+                            15.,
+                            if app.user_settings_modal.is_some() {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            cx,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_user_settings(cx);
+                        })),
+                )
                 .child(
                     Label::new(format!("@{}", session.user.username))
                         .text_xs()
@@ -1599,8 +1625,9 @@ pub fn render_search_panel(
     let active_filters = parsed.filter_tokens();
     let tz = jiff::tz::TimeZone::system();
     let today = jiff::ZonedDateTime::now().date();
-    let name_format = teammate_name_display(&app.preferences);
-    let military_time = use_military_time(&app.preferences);
+    let display = app.display_settings();
+    let name_format = display.teammate_name_display.as_str();
+    let military_time = display.use_military_time;
 
     div()
         .v_flex()
