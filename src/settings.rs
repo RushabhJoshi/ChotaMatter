@@ -25,6 +25,7 @@ pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
 pub const PREF_USE_MILITARY_TIME: &str = "use_military_time";
 pub const PREF_NAME_FORMAT: &str = "name_format";
 pub const PREF_COLLAPSE_CATEGORY_WITH_UNREADS: &str = "collapse_category_with_unreads";
+pub const PREF_AVAILABILITY_STATUS_ON_POSTS: &str = "availability_status_on_posts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
@@ -38,6 +39,7 @@ pub enum DisplaySection {
     TeammateNameDisplay,
     Timezone,
     CollapseCategoryWithUnreads,
+    AvailabilityStatusOnPosts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,7 @@ pub struct DisplaySettings {
     pub user_timezone: UserTimezone,
     pub timezone: jiff::tz::TimeZone,
     pub collapse_category_with_unreads: bool,
+    pub availability_status_on_posts: bool,
 }
 
 pub fn system_iana_timezone() -> String {
@@ -240,6 +243,11 @@ impl DisplaySettings {
             DISPLAY_SETTINGS_CATEGORY,
             PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
         ) == Some("true");
+        let availability_status_on_posts = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_AVAILABILITY_STATUS_ON_POSTS,
+        ) != Some("false");
 
         Self {
             collapsed_reply_threads,
@@ -250,6 +258,7 @@ impl DisplaySettings {
             user_timezone: user_timezone.clone(),
             timezone,
             collapse_category_with_unreads,
+            availability_status_on_posts,
         }
     }
 
@@ -258,7 +267,8 @@ impl DisplaySettings {
             DisplaySection::ThreadedDiscussions => self.show_collapsed_reply_threads,
             DisplaySection::ClockDisplay
             | DisplaySection::Timezone
-            | DisplaySection::CollapseCategoryWithUnreads => true,
+            | DisplaySection::CollapseCategoryWithUnreads
+            | DisplaySection::AvailabilityStatusOnPosts => true,
             DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
         }
     }
@@ -307,6 +317,14 @@ impl DisplaySettings {
             }
         }
     }
+
+    pub fn availability_status_on_posts_summary(&self) -> &'static str {
+        if self.availability_status_on_posts {
+            "On"
+        } else {
+            "Off"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +355,7 @@ pub enum DisplaySectionDraft {
     TeammateNameDisplay(TeammateNameDisplay),
     Timezone(TimezoneDraft),
     CollapseCategoryWithUnreads(bool),
+    AvailabilityStatusOnPosts(bool),
 }
 
 impl DisplaySectionDraft {
@@ -347,6 +366,7 @@ impl DisplaySectionDraft {
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
             Self::Timezone(_) => DisplaySection::Timezone,
             Self::CollapseCategoryWithUnreads(_) => DisplaySection::CollapseCategoryWithUnreads,
+            Self::AvailabilityStatusOnPosts(_) => DisplaySection::AvailabilityStatusOnPosts,
         }
     }
 
@@ -364,6 +384,10 @@ impl DisplaySectionDraft {
             Self::Timezone(_) => return None,
             Self::CollapseCategoryWithUnreads(enabled) => (
                 PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
+                if *enabled { "true" } else { "false" },
+            ),
+            Self::AvailabilityStatusOnPosts(enabled) => (
+                PREF_AVAILABILITY_STATUS_ON_POSTS,
                 if *enabled { "true" } else { "false" },
             ),
         };
@@ -525,6 +549,11 @@ impl UserSettingsModalState {
                     resolved.collapse_category_with_unreads,
                 )
             }
+            DisplaySection::AvailabilityStatusOnPosts => {
+                DisplaySectionDraft::AvailabilityStatusOnPosts(
+                    resolved.availability_status_on_posts,
+                )
+            }
         };
 
         self.error = None;
@@ -672,6 +701,7 @@ fn render_setting_section(
         DisplaySection::TeammateNameDisplay => "name",
         DisplaySection::Timezone => "timezone",
         DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
+        DisplaySection::AvailabilityStatusOnPosts => "availability",
     };
 
     if !is_expanded {
@@ -1125,6 +1155,49 @@ pub fn render_user_settings_modal(
             None,
             modal,
             tz_controls,
+            cx,
+        ));
+    }
+
+    {
+        let current = match modal.draft {
+            Some(DisplaySectionDraft::AvailabilityStatusOnPosts(val)) => val,
+            _ => resolved.availability_status_on_posts,
+        };
+        let options = vec![
+            render_radio_option(
+                "settings-availability-on",
+                "On",
+                current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::AvailabilityStatusOnPosts(true),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            render_radio_option(
+                "settings-availability-off",
+                "Off",
+                !current,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::AvailabilityStatusOnPosts(false),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ];
+        sections.push(render_setting_section(
+            DisplaySection::AvailabilityStatusOnPosts,
+            "Show Online Availability on Profile Images",
+            resolved.availability_status_on_posts_summary(),
+            "When enabled, displays online, away, Do Not Disturb, or offline status indicators on user profile images in posts.",
+            None,
+            modal,
+            options,
             cx,
         ));
     }
@@ -1874,6 +1947,79 @@ mod tests {
         assert_eq!(auto_payload.payload.use_automatic_timezone, "true");
         assert_eq!(auto_payload.payload.automatic_timezone, "Asia/Kolkata");
         modal.finish_save_ok();
+    }
+
+    #[test]
+    fn availability_status_on_posts_defaults_true_and_saves_surgically_with_rollback() {
+        let default_resolved = resolve_test_settings(
+            &[],
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(default_resolved.availability_status_on_posts);
+        assert_eq!(
+            default_resolved.availability_status_on_posts_summary(),
+            "On"
+        );
+        assert!(default_resolved.can_edit(DisplaySection::AvailabilityStatusOnPosts));
+
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_AVAILABILITY_STATUS_ON_POSTS,
+            "false",
+        )];
+        let resolved_off = resolve_test_settings(
+            &prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(!resolved_off.availability_status_on_posts);
+        assert_eq!(resolved_off.availability_status_on_posts_summary(), "Off");
+
+        let mut modal = UserSettingsModalState::open();
+        let mut user_tz = UserTimezone::default();
+        assert!(modal.begin_edit(DisplaySection::AvailabilityStatusOnPosts, &resolved_off));
+        assert_eq!(
+            modal.draft,
+            Some(DisplaySectionDraft::AvailabilityStatusOnPosts(false))
+        );
+
+        modal.set_draft(DisplaySectionDraft::AvailabilityStatusOnPosts(true));
+        let pending = modal
+            .prepare_save("u1", &resolved_off, &mut prefs, &mut user_tz)
+            .expect("availability status save should produce pending preferences");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(
+            pref_pending.payload[0].name,
+            PREF_AVAILABILITY_STATUS_ON_POSTS
+        );
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert_eq!(
+            find_preference(
+                &prefs,
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_AVAILABILITY_STATUS_ON_POSTS
+            ),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Network timeout".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert_eq!(
+            find_preference(
+                &prefs,
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_AVAILABILITY_STATUS_ON_POSTS
+            ),
+            Some("false")
+        );
     }
 
     #[test]
