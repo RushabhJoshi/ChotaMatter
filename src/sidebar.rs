@@ -586,7 +586,7 @@ fn render_section(
                                 .text_xs()
                                 .font_bold()
                                 .text_color(if projection.has_hidden_unreads {
-                                    rgba(0xffffffff)
+                                    rgb(SIDEBAR_TEXT_BRIGHT)
                                 } else {
                                     rgba(SIDEBAR_TEXT)
                                 })

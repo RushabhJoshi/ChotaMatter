@@ -566,14 +566,8 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        let author_ids: Vec<String> = payload
-                            .post_list
-                            .posts
-                            .values()
-                            .map(|p| p.user_id.clone())
-                            .collect();
                         this.merge_users(users, cx);
-                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let post_list = payload.post_list;
                         let returned_count = post_list.order.len();
                         let mut new_items = Vec::with_capacity(returned_count);
@@ -1116,6 +1110,37 @@ impl LoginApp {
         }
     }
 
+    fn ensure_active_thread_image_previews(&mut self, cx: &mut Context<Self>) {
+        let thread_images: Vec<(String, bool)> = self
+            .active_thread
+            .as_ref()
+            .map(|t| {
+                t.posts_by_id
+                    .values()
+                    .flat_map(|p| {
+                        p.metadata
+                            .as_ref()
+                            .map(|m| m.files.iter())
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter(|f| mattermost::is_image_file(f))
+                    .map(|f| (f.id.clone(), f.has_preview_image))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.ensure_expanded_image_previews(thread_images, cx);
+    }
+
+    fn ensure_post_authors_statuses_loaded(
+        &mut self,
+        posts: &HashMap<String, mattermost::Post>,
+        cx: &mut Context<Self>,
+    ) {
+        let author_ids: Vec<&str> = posts.values().map(|p| p.user_id.as_str()).collect();
+        self.ensure_user_statuses_loaded(author_ids, cx);
+    }
+
     fn merge_users(
         &mut self,
         users: impl IntoIterator<Item = (String, MattermostUser)>,
@@ -1458,14 +1483,8 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        let author_ids: Vec<String> = payload
-                            .post_list
-                            .posts
-                            .values()
-                            .map(|p| p.user_id.clone())
-                            .collect();
                         this.merge_users(users, cx);
-                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let cache = this.chat_caches.entry(channel_id.clone()).or_default();
                         if is_older_page {
                             cache.is_loading_older = false;
@@ -1564,14 +1583,8 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        let author_ids: Vec<String> = payload
-                            .post_list
-                            .posts
-                            .values()
-                            .map(|p| p.user_id.clone())
-                            .collect();
                         this.merge_users(users, cx);
-                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let reply_count = payload
                             .post_list
                             .posts
@@ -1601,27 +1614,8 @@ impl LoginApp {
                             });
                             thread.chronological_ids = ids;
                             this.thread_scroller.scroll_to_bottom();
+                            this.ensure_active_thread_image_previews(cx);
                         }
-                        let thread_images: Vec<(String, bool)> = this
-                            .active_thread
-                            .as_ref()
-                            .filter(|t| t.root_post_id == root_post_id)
-                            .map(|t| {
-                                t.posts_by_id
-                                    .values()
-                                    .flat_map(|p| {
-                                        p.metadata
-                                            .as_ref()
-                                            .map(|m| m.files.iter())
-                                            .into_iter()
-                                            .flatten()
-                                    })
-                                    .filter(|f| mattermost::is_image_file(f))
-                                    .map(|f| (f.id.clone(), f.has_preview_image))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        this.ensure_expanded_image_previews(thread_images, cx);
                     }
                     Err(err) => {
                         if let Some(thread) = this.active_thread.as_mut()
@@ -3151,25 +3145,7 @@ impl LoginApp {
 
         self.sync_display_preferences_to_workspace(cx);
         if pending.clears_image_preview_overrides() {
-            let thread_images: Vec<(String, bool)> = self
-                .active_thread
-                .as_ref()
-                .map(|t| {
-                    t.posts_by_id
-                        .values()
-                        .flat_map(|p| {
-                            p.metadata
-                                .as_ref()
-                                .map(|m| m.files.iter())
-                                .into_iter()
-                                .flatten()
-                        })
-                        .filter(|f| mattermost::is_image_file(f))
-                        .map(|f| (f.id.clone(), f.has_preview_image))
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.ensure_expanded_image_previews(thread_images, cx);
+            self.ensure_active_thread_image_previews(cx);
         }
 
         let expected_user_id = session.user.id.clone();
@@ -3766,9 +3742,7 @@ impl Render for LoginApp {
                                 );
                             }
                             "1" | "2" | "3" => {
-                                if chat::should_trigger_quick_reaction_shortcut(
-                                    &this.display_settings(),
-                                ) {
+                                if this.display_settings().quick_reactions_active() {
                                     let idx = match ks.key.as_str() {
                                         "1" => 0,
                                         "2" => 1,

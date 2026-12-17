@@ -258,6 +258,18 @@ pub fn filter_iana_timezones(query: &str, limit: usize) -> Vec<&'static str> {
     prefix_matches
 }
 
+fn pref_bool(preferences: &[Preference], key: &str, default: bool) -> bool {
+    match find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, key) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => default,
+    }
+}
+
+fn bool_str(enabled: bool) -> &'static str {
+    if enabled { "true" } else { "false" }
+}
+
 impl DisplaySettings {
     pub fn resolve(
         preferences: &[Preference],
@@ -300,11 +312,7 @@ impl DisplaySettings {
             ),
         };
 
-        let use_military_time = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_USE_MILITARY_TIME,
-        ) == Some("true");
+        let use_military_time = pref_bool(preferences, PREF_USE_MILITARY_TIME, false);
 
         let server_name_default = TeammateNameDisplay::parse(&config.teammate_name_display)
             .unwrap_or(TeammateNameDisplay::Username);
@@ -319,29 +327,14 @@ impl DisplaySettings {
         };
 
         let timezone = resolve_timezone(user_timezone, system_tz);
-        let collapse_category_with_unreads = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
-        ) == Some("true");
-        let collapse_previews = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_COLLAPSE_PREVIEWS,
-        ) == Some("true");
-        let availability_status_on_posts = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_AVAILABILITY_STATUS_ON_POSTS,
-        ) != Some("false");
-        let click_to_reply =
-            find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, PREF_CLICK_TO_REPLY)
-                != Some("false");
-        let one_click_reactions_enabled = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_ONE_CLICK_REACTIONS_ENABLED,
-        ) != Some("false");
+        let collapse_category_with_unreads =
+            pref_bool(preferences, PREF_COLLAPSE_CATEGORY_WITH_UNREADS, false);
+        let collapse_previews = pref_bool(preferences, PREF_COLLAPSE_PREVIEWS, false);
+        let availability_status_on_posts =
+            pref_bool(preferences, PREF_AVAILABILITY_STATUS_ON_POSTS, true);
+        let click_to_reply = pref_bool(preferences, PREF_CLICK_TO_REPLY, true);
+        let one_click_reactions_enabled =
+            pref_bool(preferences, PREF_ONE_CLICK_REACTIONS_ENABLED, true);
         let emoji_picker_enabled = !matches!(
             config
                 .enable_emoji_picker
@@ -350,21 +343,14 @@ impl DisplaySettings {
                 .as_str(),
             "false" | "off" | "0"
         );
-        let render_emoticons_as_emoji = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_RENDER_EMOTICONS_AS_EMOJI,
-        ) != Some("false");
+        let render_emoticons_as_emoji =
+            pref_bool(preferences, PREF_RENDER_EMOTICONS_AS_EMOJI, true);
 
         let message_display =
             find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY)
                 .and_then(MessageDisplay::parse)
                 .unwrap_or(MessageDisplay::Clean);
-        let colorize_usernames = find_preference(
-            preferences,
-            DISPLAY_SETTINGS_CATEGORY,
-            PREF_COLORIZE_USERNAMES,
-        ) != Some("false");
+        let colorize_usernames = pref_bool(preferences, PREF_COLORIZE_USERNAMES, true);
         let channel_display_mode = find_preference(
             preferences,
             DISPLAY_SETTINGS_CATEGORY,
@@ -413,6 +399,14 @@ impl DisplaySettings {
 
     pub fn quick_reactions_active(&self) -> bool {
         self.emoji_picker_enabled && self.one_click_reactions_enabled
+    }
+
+    pub fn is_compact(&self) -> bool {
+        self.message_display == MessageDisplay::Compact
+    }
+
+    pub fn colorizes_usernames(&self) -> bool {
+        self.is_compact() && self.colorize_usernames
     }
 
     pub fn collapsed_reply_threads_summary(&self) -> &'static str {
@@ -565,7 +559,7 @@ impl DisplaySectionDraft {
                         user_id: user_id.to_string(),
                         category: DISPLAY_SETTINGS_CATEGORY.to_string(),
                         name: PREF_COLORIZE_USERNAMES.to_string(),
-                        value: if *colorize_usernames { "true" } else { "false" }.to_string(),
+                        value: bool_str(*colorize_usernames).to_string(),
                     },
                 ]);
             }
@@ -585,34 +579,20 @@ impl DisplaySectionDraft {
                 PREF_COLLAPSED_REPLY_THREADS,
                 if *enabled { "on" } else { "off" },
             ),
-            Self::ClockDisplay(military) => (
-                PREF_USE_MILITARY_TIME,
-                if *military { "true" } else { "false" },
-            ),
+            Self::ClockDisplay(military) => (PREF_USE_MILITARY_TIME, bool_str(*military)),
             Self::TeammateNameDisplay(fmt) => (PREF_NAME_FORMAT, fmt.as_str()),
-            Self::CollapsePreviews(collapsed) => (
-                PREF_COLLAPSE_PREVIEWS,
-                if *collapsed { "true" } else { "false" },
-            ),
-            Self::CollapseCategoryWithUnreads(enabled) => (
-                PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
-                if *enabled { "true" } else { "false" },
-            ),
-            Self::AvailabilityStatusOnPosts(enabled) => (
-                PREF_AVAILABILITY_STATUS_ON_POSTS,
-                if *enabled { "true" } else { "false" },
-            ),
-            Self::ClickToOpenThreads(enabled) => {
-                (PREF_CLICK_TO_REPLY, if *enabled { "true" } else { "false" })
+            Self::CollapsePreviews(collapsed) => (PREF_COLLAPSE_PREVIEWS, bool_str(*collapsed)),
+            Self::CollapseCategoryWithUnreads(enabled) => {
+                (PREF_COLLAPSE_CATEGORY_WITH_UNREADS, bool_str(*enabled))
             }
-            Self::QuickReactions(enabled) => (
-                PREF_ONE_CLICK_REACTIONS_ENABLED,
-                if *enabled { "true" } else { "false" },
-            ),
-            Self::RenderEmoticonsAsEmoji(enabled) => (
-                PREF_RENDER_EMOTICONS_AS_EMOJI,
-                if *enabled { "true" } else { "false" },
-            ),
+            Self::AvailabilityStatusOnPosts(enabled) => {
+                (PREF_AVAILABILITY_STATUS_ON_POSTS, bool_str(*enabled))
+            }
+            Self::ClickToOpenThreads(enabled) => (PREF_CLICK_TO_REPLY, bool_str(*enabled)),
+            Self::QuickReactions(enabled) => (PREF_ONE_CLICK_REACTIONS_ENABLED, bool_str(*enabled)),
+            Self::RenderEmoticonsAsEmoji(enabled) => {
+                (PREF_RENDER_EMOTICONS_AS_EMOJI, bool_str(*enabled))
+            }
             Self::Timezone(_) | Self::MessageDisplay { .. } | Self::ChannelDisplay(_) => {
                 return None;
             }
@@ -1579,201 +1559,135 @@ pub fn render_user_settings_modal(
         ));
     }
 
-    {
-        let current = match modal.draft {
-            Some(DisplaySectionDraft::CollapsePreviews(val)) => val,
-            _ => resolved.collapse_previews,
-        };
-        let options = vec![
-            render_radio_option(
-                "settings-collapse-previews-expanded",
-                "Expanded",
-                !current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::CollapsePreviews(false),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-            render_radio_option(
-                "settings-collapse-previews-collapsed",
-                "Collapsed",
-                current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::CollapsePreviews(true),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-        ];
-        sections.push(render_setting_section(
-            DisplaySection::CollapsePreviews,
-            "Default Appearance of Image Previews",
-            resolved.collapse_previews_summary(),
-            "Set whether image previews are shown expanded or collapsed by default.",
-            None,
-            modal,
-            options,
-            cx,
-        ));
+    struct BoolRadioSectionSpec {
+        section: DisplaySection,
+        title: &'static str,
+        description: &'static str,
+        summary: &'static str,
+        current_value: bool,
+        make_draft: fn(bool) -> DisplaySectionDraft,
+        first_option: (&'static str, &'static str, bool),
+        second_option: (&'static str, &'static str, bool),
+        visible: bool,
     }
 
-    {
-        let current = match modal.draft {
-            Some(DisplaySectionDraft::AvailabilityStatusOnPosts(val)) => val,
-            _ => resolved.availability_status_on_posts,
-        };
-        let options = vec![
-            render_radio_option(
-                "settings-availability-on",
-                "On",
-                current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::AvailabilityStatusOnPosts(true),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-            render_radio_option(
-                "settings-availability-off",
-                "Off",
-                !current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::AvailabilityStatusOnPosts(false),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-        ];
-        sections.push(render_setting_section(
-            DisplaySection::AvailabilityStatusOnPosts,
-            "Show Online Availability on Profile Images",
-            resolved.availability_status_on_posts_summary(),
-            "When enabled, displays online, away, Do Not Disturb, or offline status indicators on user profile images in posts.",
-            None,
-            modal,
-            options,
-            cx,
-        ));
-    }
-
-    {
-        let current = match modal.draft {
-            Some(DisplaySectionDraft::CollapseCategoryWithUnreads(val)) => val,
-            _ => resolved.collapse_category_with_unreads,
-        };
-        let options = vec![
-            render_radio_option(
-                "settings-collapse-category-unreads-on",
-                "On",
-                current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::CollapseCategoryWithUnreads(true),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-            render_radio_option(
-                "settings-collapse-category-unreads-off",
-                "Off",
-                !current,
-                |this, cx| {
-                    this.update_display_settings_draft(
-                        DisplaySectionDraft::CollapseCategoryWithUnreads(false),
-                        cx,
-                    );
-                },
-                cx,
-            ),
-        ];
-        sections.push(render_setting_section(
-            DisplaySection::CollapseCategoryWithUnreads,
-            "Collapse Category with Unread Channels",
-            resolved.collapse_category_with_unreads_summary(),
-            "When collapsed, hide unread channels in the sidebar except the currently selected channel.",
-            None,
-            modal,
-            options,
-            cx,
-        ));
-    }
-
-    for (section, title, description, current_value, make_draft, id_prefix, visible) in [
-        (
-            DisplaySection::ClickToOpenThreads,
-            "Click to Open Threads",
-            "When enabled, clicking anywhere on a message opens its reply thread.",
-            match modal.draft {
+    for spec in [
+        BoolRadioSectionSpec {
+            section: DisplaySection::CollapsePreviews,
+            title: "Default Appearance of Image Previews",
+            description: "Set whether image previews are shown expanded or collapsed by default.",
+            summary: resolved.collapse_previews_summary(),
+            current_value: match modal.draft {
+                Some(DisplaySectionDraft::CollapsePreviews(val)) => val,
+                _ => resolved.collapse_previews,
+            },
+            make_draft: DisplaySectionDraft::CollapsePreviews,
+            first_option: ("settings-collapse-previews-expanded", "Expanded", false),
+            second_option: ("settings-collapse-previews-collapsed", "Collapsed", true),
+            visible: true,
+        },
+        BoolRadioSectionSpec {
+            section: DisplaySection::AvailabilityStatusOnPosts,
+            title: "Show Online Availability on Profile Images",
+            description: "When enabled, displays online, away, Do Not Disturb, or offline status indicators on user profile images in posts.",
+            summary: resolved.availability_status_on_posts_summary(),
+            current_value: match modal.draft {
+                Some(DisplaySectionDraft::AvailabilityStatusOnPosts(val)) => val,
+                _ => resolved.availability_status_on_posts,
+            },
+            make_draft: DisplaySectionDraft::AvailabilityStatusOnPosts,
+            first_option: ("settings-availability-on", "On", true),
+            second_option: ("settings-availability-off", "Off", false),
+            visible: true,
+        },
+        BoolRadioSectionSpec {
+            section: DisplaySection::CollapseCategoryWithUnreads,
+            title: "Collapse Category with Unread Channels",
+            description: "When collapsed, hide unread channels in the sidebar except the currently selected channel.",
+            summary: resolved.collapse_category_with_unreads_summary(),
+            current_value: match modal.draft {
+                Some(DisplaySectionDraft::CollapseCategoryWithUnreads(val)) => val,
+                _ => resolved.collapse_category_with_unreads,
+            },
+            make_draft: DisplaySectionDraft::CollapseCategoryWithUnreads,
+            first_option: ("settings-collapse-category-unreads-on", "On", true),
+            second_option: ("settings-collapse-category-unreads-off", "Off", false),
+            visible: true,
+        },
+        BoolRadioSectionSpec {
+            section: DisplaySection::ClickToOpenThreads,
+            title: "Click to Open Threads",
+            description: "When enabled, clicking anywhere on a message opens its reply thread.",
+            summary: if resolved.click_to_reply { "On" } else { "Off" },
+            current_value: match modal.draft {
                 Some(DisplaySectionDraft::ClickToOpenThreads(val)) => val,
                 _ => resolved.click_to_reply,
             },
-            DisplaySectionDraft::ClickToOpenThreads as fn(bool) -> DisplaySectionDraft,
-            "settings-click-to-reply",
-            true,
-        ),
-        (
-            DisplaySection::QuickReactions,
-            "Quick Reactions on Messages",
-            "Show quick reaction buttons on message hover and enable 1, 2, and 3 keyboard shortcuts.",
-            match modal.draft {
+            make_draft: DisplaySectionDraft::ClickToOpenThreads,
+            first_option: ("settings-click-to-reply-on", "On", true),
+            second_option: ("settings-click-to-reply-off", "Off", false),
+            visible: true,
+        },
+        BoolRadioSectionSpec {
+            section: DisplaySection::QuickReactions,
+            title: "Quick Reactions on Messages",
+            description: "Show quick reaction buttons on message hover and enable 1, 2, and 3 keyboard shortcuts.",
+            summary: if resolved.one_click_reactions_enabled {
+                "On"
+            } else {
+                "Off"
+            },
+            current_value: match modal.draft {
                 Some(DisplaySectionDraft::QuickReactions(val)) => val,
                 _ => resolved.one_click_reactions_enabled,
             },
-            DisplaySectionDraft::QuickReactions as fn(bool) -> DisplaySectionDraft,
-            "settings-quick-reactions",
-            resolved.emoji_picker_enabled,
-        ),
-        (
-            DisplaySection::RenderEmoticonsAsEmoji,
-            "Render Emoticons as Emojis",
-            "Convert standard ASCII emoticons like :) and :D into emojis when viewing messages.",
-            match modal.draft {
+            make_draft: DisplaySectionDraft::QuickReactions,
+            first_option: ("settings-quick-reactions-on", "On", true),
+            second_option: ("settings-quick-reactions-off", "Off", false),
+            visible: resolved.emoji_picker_enabled,
+        },
+        BoolRadioSectionSpec {
+            section: DisplaySection::RenderEmoticonsAsEmoji,
+            title: "Render Emoticons as Emojis",
+            description: "Convert standard ASCII emoticons like :) and :D into emojis when viewing messages.",
+            summary: if resolved.render_emoticons_as_emoji {
+                "On"
+            } else {
+                "Off"
+            },
+            current_value: match modal.draft {
                 Some(DisplaySectionDraft::RenderEmoticonsAsEmoji(val)) => val,
                 _ => resolved.render_emoticons_as_emoji,
             },
-            DisplaySectionDraft::RenderEmoticonsAsEmoji as fn(bool) -> DisplaySectionDraft,
-            "settings-emoticons",
-            true,
-        ),
+            make_draft: DisplaySectionDraft::RenderEmoticonsAsEmoji,
+            first_option: ("settings-emoticons-on", "On", true),
+            second_option: ("settings-emoticons-off", "Off", false),
+            visible: true,
+        },
     ] {
-        if !visible {
+        if !spec.visible {
             continue;
         }
-        let options = vec![
-            render_radio_option(
-                SharedString::from(format!("{id_prefix}-on")),
-                "On",
-                current_value,
-                move |this, cx| {
-                    this.update_display_settings_draft(make_draft(true), cx);
-                },
-                cx,
-            ),
-            render_radio_option(
-                SharedString::from(format!("{id_prefix}-off")),
-                "Off",
-                !current_value,
-                move |this, cx| {
-                    this.update_display_settings_draft(make_draft(false), cx);
-                },
-                cx,
-            ),
-        ];
+        let make_draft = spec.make_draft;
+        let options = [spec.first_option, spec.second_option]
+            .into_iter()
+            .map(|(id, label, value)| {
+                render_radio_option(
+                    id,
+                    label,
+                    spec.current_value == value,
+                    move |this, cx| {
+                        this.update_display_settings_draft(make_draft(value), cx);
+                    },
+                    cx,
+                )
+            })
+            .collect();
         sections.push(render_setting_section(
-            section,
-            title,
-            if current_value { "On" } else { "Off" },
-            description,
+            spec.section,
+            spec.title,
+            spec.summary,
+            spec.description,
             None,
             modal,
             options,

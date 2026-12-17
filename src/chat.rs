@@ -641,6 +641,17 @@ pub fn resolve_post_author_status(
     )
 }
 
+struct TimelineBuildOptions<'a> {
+    crt_enabled: bool,
+    name_format: &'a str,
+    military_time: bool,
+    compact: bool,
+    colorize_username: bool,
+    availability_status_on_posts: bool,
+    tz: &'a jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+}
+
 pub fn build_timeline_rows_with_tz(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
@@ -650,24 +661,23 @@ pub fn build_timeline_rows_with_tz(
     tz: &jiff::tz::TimeZone,
     today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
-    let crt_enabled = is_crt_enabled(preferences);
-    let name_format = teammate_name_display(preferences);
-    let military_time = use_military_time(preferences);
     let empty_statuses = HashMap::new();
     build_timeline_rows_core(
         cache,
         item,
         users_by_id,
         current_user,
-        crt_enabled,
-        name_format,
-        military_time,
-        false,
-        false,
-        true,
+        TimelineBuildOptions {
+            crt_enabled: is_crt_enabled(preferences),
+            name_format: teammate_name_display(preferences),
+            military_time: use_military_time(preferences),
+            compact: false,
+            colorize_username: false,
+            availability_status_on_posts: true,
+            tz,
+            today,
+        },
         &empty_statuses,
-        tz,
-        today,
     )
 }
 
@@ -682,41 +692,43 @@ pub fn build_timeline_rows_with_display(
     tz: &jiff::tz::TimeZone,
     today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
-    let compact = display.message_display == crate::settings::MessageDisplay::Compact;
-    let colorize_username = compact && display.colorize_usernames;
     build_timeline_rows_core(
         cache,
         item,
         users_by_id,
         current_user,
-        display.collapsed_reply_threads,
-        display.teammate_name_display.as_str(),
-        display.use_military_time,
-        compact,
-        colorize_username,
-        display.availability_status_on_posts,
+        TimelineBuildOptions {
+            crt_enabled: display.collapsed_reply_threads,
+            name_format: display.teammate_name_display.as_str(),
+            military_time: display.use_military_time,
+            compact: display.is_compact(),
+            colorize_username: display.colorizes_usernames(),
+            availability_status_on_posts: display.availability_status_on_posts,
+            tz,
+            today,
+        },
         statuses_by_user_id,
-        tz,
-        today,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_timeline_rows_core(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
     users_by_id: &HashMap<String, MattermostUser>,
     current_user: &MattermostUser,
-    crt_enabled: bool,
-    name_format: &str,
-    military_time: bool,
-    compact: bool,
-    colorize_username: bool,
-    availability_status_on_posts: bool,
+    options: TimelineBuildOptions<'_>,
     statuses_by_user_id: &HashMap<String, String>,
-    tz: &jiff::tz::TimeZone,
-    today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
+    let TimelineBuildOptions {
+        crt_enabled,
+        name_format,
+        military_time,
+        compact,
+        colorize_username,
+        availability_status_on_posts,
+        tz,
+        today,
+    } = options;
     let mut rows = Vec::new();
     if cache.has_older {
         rows.push(TimelineRow::LoadOlder {
@@ -1825,12 +1837,15 @@ fn replace_emoticons_in_prose(segment: &str, out: &mut String) {
     }
 }
 
-fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
-    let trimmed = line
-        .strip_prefix("   ")
+fn strip_up_to_three_leading_spaces(line: &str) -> &str {
+    line.strip_prefix("   ")
         .or_else(|| line.strip_prefix("  "))
         .or_else(|| line.strip_prefix(' '))
-        .unwrap_or(line);
+        .unwrap_or(line)
+}
+
+fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
+    let trimmed = strip_up_to_three_leading_spaces(line);
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -1847,11 +1862,7 @@ fn parse_fence_opener(line: &str) -> Option<(char, usize)> {
 }
 
 fn is_fence_closer(line: &str, fence_char: char, min_len: usize) -> bool {
-    let trimmed = line
-        .strip_prefix("   ")
-        .or_else(|| line.strip_prefix("  "))
-        .or_else(|| line.strip_prefix(' '))
-        .unwrap_or(line);
+    let trimmed = strip_up_to_three_leading_spaces(line);
     let count = trimmed.chars().take_while(|&c| c == fence_char).count();
     count >= min_len && trimmed[count * fence_char.len_utf8()..].trim().is_empty()
 }
@@ -2255,10 +2266,116 @@ pub(crate) fn should_open_thread_on_post_click(
     allow_reply_action && !is_deleted && click_to_reply
 }
 
-pub(crate) fn should_trigger_quick_reaction_shortcut(
-    display: &crate::settings::DisplaySettings,
-) -> bool {
-    display.quick_reactions_active()
+struct PostRowInput<'a> {
+    post_id: &'a str,
+    row_key: &'a str,
+    expand_key: &'a str,
+    channel_id: &'a str,
+    root_id: &'a str,
+    author_user_id: &'a str,
+    author_name: &'a str,
+    author_initials: &'a str,
+    author_is_bot: bool,
+    timestamp: &'a str,
+    short_timestamp: &'a str,
+    message: &'a str,
+    reply_context: Option<&'a ReplyContext>,
+    reply_count: i64,
+    files: &'a [FileInfo],
+    attachments: &'a [MessageAttachment],
+    reactions: &'a [GroupedReaction],
+    priority: Option<&'a PostPriorityMetadata>,
+}
+
+struct PostDisplayOptions<'a> {
+    author_avatar: Option<Arc<gpui_kit::Image>>,
+    author_status: Option<&'a str>,
+    consecutive: bool,
+    compact: bool,
+    colorize_username: bool,
+    is_pinned: bool,
+    is_edited: bool,
+    is_deleted: bool,
+    is_expanded: bool,
+    allow_reply_action: bool,
+    show_thread_chip: bool,
+    is_last: bool,
+}
+
+fn attach_author_and_badges(
+    container: Div,
+    author_name: &str,
+    author_name_color: Hsla,
+    author_is_bot: bool,
+    timestamp: Option<&str>,
+    is_pinned: bool,
+    is_saved: bool,
+    priority: Option<&PostPriorityMetadata>,
+    show_badge_labels: bool,
+    cx: &App,
+) -> Div {
+    container
+        .child(
+            Label::new(author_name.to_string())
+                .text_sm()
+                .font_semibold()
+                .text_color(author_name_color),
+        )
+        .when(author_is_bot, |this| {
+            let badge = if show_badge_labels {
+                div().px_1p5()
+            } else {
+                div().px_1()
+            };
+            this.child(
+                badge.py_0p5().rounded(px(4.)).bg(rgb(BOT_BADGE_BG)).child(
+                    Label::new("BOT")
+                        .text_xs()
+                        .font_bold()
+                        .text_color(rgb(0xffffff)),
+                ),
+            )
+        })
+        .when_some(timestamp, |this, ts| {
+            this.child(
+                Label::new(ts.to_string())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
+        .when(is_pinned, |this| {
+            let pin_icon = icon(AssetIconName::Pin, 11., rgb(PIN_BADGE_COLOR), cx);
+            if show_badge_labels {
+                this.child(
+                    div().h_flex().items_center().gap_1().child(pin_icon).child(
+                        Label::new("Pinned")
+                            .text_xs()
+                            .text_color(rgb(PIN_BADGE_COLOR)),
+                    ),
+                )
+            } else {
+                this.child(pin_icon)
+            }
+        })
+        .when(is_saved, |this| {
+            let bookmark_icon = icon_filled(AssetIconName::Bookmark, 11., rgb(GOLD_STAR), true, cx);
+            if show_badge_labels {
+                this.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(bookmark_icon)
+                        .child(Label::new("Saved").text_xs().text_color(rgb(GOLD_STAR))),
+                )
+            } else {
+                this.child(bookmark_icon)
+            }
+        })
+        .when_some(
+            priority.and_then(|p| render_post_priority_badge(p, cx)),
+            |this, badge| this.child(badge),
+        )
 }
 
 struct PostRowUiState {
@@ -2292,42 +2409,47 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_post_row_element(
-    post_id: &str,
-    row_key: &str,
-    expand_key: &str,
-    channel_id: &str,
-    root_id: &str,
-    author_user_id: &str,
-    author_name: &str,
-    author_initials: &str,
-    author_avatar: Option<Arc<gpui_kit::Image>>,
-    author_is_bot: bool,
-    author_status: Option<&str>,
-    timestamp: &str,
-    short_timestamp: &str,
-    consecutive: bool,
-    compact: bool,
-    colorize_username: bool,
-    is_pinned: bool,
-    is_edited: bool,
-    is_deleted: bool,
-    is_expanded: bool,
-    message: &str,
-    reply_context: Option<&ReplyContext>,
-    reply_count: i64,
-    files: &[FileInfo],
-    attachments: &[MessageAttachment],
-    reactions: &[GroupedReaction],
-    priority: Option<&PostPriorityMetadata>,
-    allow_reply_action: bool,
-    show_thread_chip: bool,
+    post: PostRowInput<'_>,
+    display: PostDisplayOptions<'_>,
     app_ref: Option<&LoginApp>,
     app_weak: Option<WeakEntity<LoginApp>>,
-    is_last: bool,
     cx: &App,
 ) -> AnyElement {
+    let PostRowInput {
+        post_id,
+        row_key,
+        expand_key,
+        channel_id,
+        root_id,
+        author_user_id,
+        author_name,
+        author_initials,
+        author_is_bot,
+        timestamp,
+        short_timestamp,
+        message,
+        reply_context,
+        reply_count,
+        files,
+        attachments,
+        reactions,
+        priority,
+    } = post;
+    let PostDisplayOptions {
+        author_avatar,
+        author_status,
+        consecutive,
+        compact,
+        colorize_username,
+        is_pinned,
+        is_edited,
+        is_deleted,
+        is_expanded,
+        allow_reply_action,
+        show_thread_chip,
+        is_last,
+    } = display;
     let post_id_owned = post_id.to_string();
     let row_key_owned = row_key.to_string();
     let is_inline_reply = allow_reply_action && !root_id.is_empty();
@@ -2499,83 +2621,18 @@ fn render_post_row_element(
                 .flex_1()
                 .min_w_0()
                 .when(!compact && !consecutive, |this| {
-                    this.child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .mb_0p5()
-                            .child(
-                                Label::new(author_name.to_string())
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(author_name_color),
-                            )
-                            .when(author_is_bot, |this| {
-                                this.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(rgb(BOT_BADGE_BG))
-                                        .child(
-                                            Label::new("BOT")
-                                                .text_xs()
-                                                .font_bold()
-                                                .text_color(rgb(0xffffff)),
-                                        ),
-                                )
-                            })
-                            .child(
-                                Label::new(timestamp.to_string())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .when(is_pinned, |this| {
-                                this.child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(icon(
-                                            AssetIconName::Pin,
-                                            11.,
-                                            rgb(PIN_BADGE_COLOR),
-                                            cx,
-                                        ))
-                                        .child(
-                                            Label::new("Pinned")
-                                                .text_xs()
-                                                .text_color(rgb(PIN_BADGE_COLOR)),
-                                        ),
-                                )
-                            })
-                            .when(is_saved, |this| {
-                                this.child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(icon_filled(
-                                            AssetIconName::Bookmark,
-                                            11.,
-                                            rgb(GOLD_STAR),
-                                            true,
-                                            cx,
-                                        ))
-                                        .child(
-                                            Label::new("Saved")
-                                                .text_xs()
-                                                .text_color(rgb(GOLD_STAR)),
-                                        ),
-                                )
-                            })
-                            .when_some(
-                                priority.and_then(|p| render_post_priority_badge(p, cx)),
-                                |this, badge| this.child(badge),
-                            ),
-                    )
+                    this.child(attach_author_and_badges(
+                        div().h_flex().items_center().flex_wrap().gap_2().mb_0p5(),
+                        author_name,
+                        author_name_color,
+                        author_is_bot,
+                        Some(timestamp),
+                        is_pinned,
+                        is_saved,
+                        priority,
+                        true,
+                        cx,
+                    ))
                 })
                 .child({
                     let body_column = div()
@@ -2696,7 +2753,7 @@ fn render_post_row_element(
                             .min_w_0()
                             .items_start()
                             .gap_2()
-                            .child(
+                            .child(attach_author_and_badges(
                                 div()
                                     .h_flex()
                                     .flex_shrink_0()
@@ -2707,50 +2764,17 @@ fn render_post_row_element(
                                         Label::new(short_timestamp.to_string())
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground.opacity(0.8)),
-                                    )
-                                    .child(
-                                        Label::new(author_name.to_string())
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(author_name_color),
-                                    )
-                                    .when(author_is_bot, |this| {
-                                        this.child(
-                                            div()
-                                                .px_1()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .bg(rgb(BOT_BADGE_BG))
-                                                .child(
-                                                    Label::new("BOT")
-                                                        .text_xs()
-                                                        .font_bold()
-                                                        .text_color(rgb(0xffffff)),
-                                                ),
-                                        )
-                                    })
-                                    .when(is_pinned, |this| {
-                                        this.child(icon(
-                                            AssetIconName::Pin,
-                                            11.,
-                                            rgb(PIN_BADGE_COLOR),
-                                            cx,
-                                        ))
-                                    })
-                                    .when(is_saved, |this| {
-                                        this.child(icon_filled(
-                                            AssetIconName::Bookmark,
-                                            11.,
-                                            rgb(GOLD_STAR),
-                                            true,
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(
-                                        priority.and_then(|p| render_post_priority_badge(p, cx)),
-                                        |this, badge| this.child(badge),
                                     ),
-                            )
+                                author_name,
+                                author_name_color,
+                                author_is_bot,
+                                None,
+                                is_pinned,
+                                is_saved,
+                                priority,
+                                false,
+                                cx,
+                            ))
                             .child(body_column)
                             .into_any_element()
                     } else {
@@ -3066,38 +3090,42 @@ fn render_timeline_row(
                 .upgrade()
                 .and_then(|e| e.read(cx).avatar_image(author_user_id));
             render_post_row_element(
-                post_id,
-                &format!("chat:{post_id}"),
-                post_id,
-                channel_id,
-                root_id,
-                author_user_id,
-                author_name,
-                author_initials,
-                author_avatar,
-                *author_is_bot,
-                author_status.as_deref(),
-                timestamp,
-                short_timestamp,
-                *consecutive,
-                *compact,
-                *colorize_username,
-                *is_pinned,
-                *is_edited,
-                *is_deleted,
-                expanded_post_ids.contains(post_id),
-                message,
-                reply_context.as_ref(),
-                *reply_count,
-                files,
-                attachments,
-                reactions,
-                priority.as_ref(),
-                true,
-                crt_enabled,
+                PostRowInput {
+                    post_id,
+                    row_key: &format!("chat:{post_id}"),
+                    expand_key: post_id,
+                    channel_id,
+                    root_id,
+                    author_user_id,
+                    author_name,
+                    author_initials,
+                    author_is_bot: *author_is_bot,
+                    timestamp,
+                    short_timestamp,
+                    message,
+                    reply_context: reply_context.as_ref(),
+                    reply_count: *reply_count,
+                    files,
+                    attachments,
+                    reactions,
+                    priority: priority.as_ref(),
+                },
+                PostDisplayOptions {
+                    author_avatar,
+                    author_status: author_status.as_deref(),
+                    consecutive: *consecutive,
+                    compact: *compact,
+                    colorize_username: *colorize_username,
+                    is_pinned: *is_pinned,
+                    is_edited: *is_edited,
+                    is_deleted: *is_deleted,
+                    is_expanded: expanded_post_ids.contains(post_id),
+                    allow_reply_action: true,
+                    show_thread_chip: crt_enabled,
+                    is_last,
+                },
                 None,
                 Some(app_weak.clone()),
-                is_last,
                 cx,
             )
         }
@@ -3115,8 +3143,14 @@ fn render_thread_panel(
     let tz = &display.timezone;
     let name_format = display.teammate_name_display.as_str();
     let military_time = display.use_military_time;
-    let compact = display.message_display == crate::settings::MessageDisplay::Compact;
-    let colorize_username = compact && display.colorize_usernames;
+    let compact = display.is_compact();
+    let colorize_username = display.colorizes_usernames();
+    let empty_statuses = HashMap::new();
+    let statuses_by_user_id = app
+        .sidebar_data
+        .as_ref()
+        .map(|d| &d.statuses_by_user_id)
+        .unwrap_or(&empty_statuses);
     let root_post_id = thread.root_post_id.clone();
 
     let mut post_elements: Vec<AnyElement> = Vec::new();
@@ -3150,12 +3184,6 @@ fn render_thread_panel(
         let thread_post_id = format!("thread-{}", post.id);
         let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
         let author_avatar = app.avatar_image(&post.user_id);
-        let empty_statuses = HashMap::new();
-        let statuses_by_user_id = app
-            .sidebar_data
-            .as_ref()
-            .map(|d| &d.statuses_by_user_id)
-            .unwrap_or(&empty_statuses);
         let author_status = resolve_post_author_status(
             &post.user_id,
             author_is_bot,
@@ -3163,38 +3191,42 @@ fn render_thread_panel(
             statuses_by_user_id,
         );
         post_elements.push(render_post_row_element(
-            &post.id,
-            &format!("thread:{}", post.id),
-            &thread_post_id,
-            &thread.channel_id,
-            "",
-            &post.user_id,
-            &author_name,
-            &author_initials,
-            author_avatar,
-            author_is_bot,
-            author_status.as_deref(),
-            &timestamp,
-            &short_timestamp,
-            false,
-            compact,
-            colorize_username,
-            post.is_pinned,
-            is_edited,
-            is_deleted,
-            is_expanded,
-            &post.message,
-            None,
-            0,
-            &files,
-            &attachments,
-            &reactions,
-            priority,
-            false,
-            false,
+            PostRowInput {
+                post_id: &post.id,
+                row_key: &format!("thread:{}", post.id),
+                expand_key: &thread_post_id,
+                channel_id: &thread.channel_id,
+                root_id: "",
+                author_user_id: &post.user_id,
+                author_name: &author_name,
+                author_initials: &author_initials,
+                author_is_bot,
+                timestamp: &timestamp,
+                short_timestamp: &short_timestamp,
+                message: &post.message,
+                reply_context: None,
+                reply_count: 0,
+                files: &files,
+                attachments: &attachments,
+                reactions: &reactions,
+                priority,
+            },
+            PostDisplayOptions {
+                author_avatar,
+                author_status: author_status.as_deref(),
+                consecutive: false,
+                compact,
+                colorize_username,
+                is_pinned: post.is_pinned,
+                is_edited,
+                is_deleted,
+                is_expanded,
+                allow_reply_action: false,
+                show_thread_chip: false,
+                is_last: idx + 1 == total,
+            },
             Some(app),
             Some(cx.entity().downgrade()),
-            idx + 1 == total,
             cx,
         ));
 
@@ -3346,6 +3378,23 @@ fn render_thread_panel(
             "Reply to this thread...",
             cx,
         ))
+}
+
+fn wrap_with_stream_max_width(
+    element: AnyElement,
+    stream_max_width: Option<f32>,
+    bg: Option<Hsla>,
+) -> AnyElement {
+    let Some(max_w) = stream_max_width else {
+        return element;
+    };
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .when_some(bg, |this, color| this.bg(color))
+        .child(div().w_full().max_w(px(max_w)).child(element))
+        .into_any_element()
 }
 
 pub fn render_chat_session(
@@ -3513,16 +3562,7 @@ pub fn render_chat_session(
                                         &app_weak,
                                         cx,
                                     );
-                                    if let Some(max_w) = stream_max_width {
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .justify_center()
-                                            .child(div().w_full().max_w(px(max_w)).child(row_el))
-                                            .into_any_element()
-                                    } else {
-                                        row_el
-                                    }
+                                    wrap_with_stream_max_width(row_el, stream_max_width, None)
                                 },
                             )
                             .jump_button(false)
@@ -3584,17 +3624,7 @@ pub fn render_chat_session(
                 &format!("Write to {}", item.display_name),
                 cx,
             );
-            if let Some(max_w) = stream_max_width {
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .bg(cx.theme().background)
-                    .child(div().w_full().max_w(px(max_w)).child(composer_el))
-                    .into_any_element()
-            } else {
-                composer_el
-            }
+            wrap_with_stream_max_width(composer_el, stream_max_width, Some(cx.theme().background))
         });
 
     div()
@@ -4368,7 +4398,6 @@ mod tests {
         emoji_display, format_channel_header_note, format_date_separator, format_file_size,
         format_post_message_text, format_post_time, is_long_message, merge_posts_into_cache,
         resolve_image_preview_expanded, should_open_thread_on_post_click,
-        should_trigger_quick_reaction_shortcut,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -5138,14 +5167,14 @@ mod tests {
             &crate::mattermost::ServerClientConfig::default(),
             &crate::mattermost::ClientLicense::default(),
         );
-        assert!(should_trigger_quick_reaction_shortcut(&display));
+        assert!(display.quick_reactions_active());
 
         display.one_click_reactions_enabled = false;
-        assert!(!should_trigger_quick_reaction_shortcut(&display));
+        assert!(!display.quick_reactions_active());
 
         display.one_click_reactions_enabled = true;
         display.emoji_picker_enabled = false;
-        assert!(!should_trigger_quick_reaction_shortcut(&display));
+        assert!(!display.quick_reactions_active());
     }
 
     #[test]
