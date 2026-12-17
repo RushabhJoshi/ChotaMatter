@@ -79,6 +79,9 @@ pub(crate) struct LoginApp {
     pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) avatars: HashMap<String, AvatarState>,
+    pub(crate) file_previews: HashMap<String, AvatarState>,
+    pub(crate) image_preview_overrides: HashMap<String, bool>,
+    pub(crate) in_flight_status_fetches: HashSet<String>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
@@ -218,6 +221,9 @@ impl LoginApp {
             chat_caches: HashMap::new(),
             users_by_id: HashMap::new(),
             avatars: HashMap::new(),
+            file_previews: HashMap::new(),
+            image_preview_overrides: HashMap::new(),
+            in_flight_status_fetches: HashSet::new(),
             active_timeline: Arc::new(Vec::new()),
             message_scroller,
             thread_scroller: ScrollHandle::new(),
@@ -561,6 +567,7 @@ impl LoginApp {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
                         this.merge_users(users, cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let post_list = payload.post_list;
                         let returned_count = post_list.order.len();
                         let mut new_items = Vec::with_capacity(returned_count);
@@ -1012,6 +1019,128 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&AvatarState> {
+        self.file_previews.get(file_id.trim())
+    }
+
+    pub(crate) fn is_image_preview_expanded(&self, file_id: &str) -> bool {
+        let override_state = self.image_preview_overrides.get(file_id.trim()).copied();
+        chat::resolve_image_preview_expanded(
+            self.display_settings().collapse_previews,
+            override_state,
+        )
+    }
+
+    pub(crate) fn toggle_image_preview(
+        &mut self,
+        file_id: &str,
+        has_preview_image: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = file_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let next = !self.is_image_preview_expanded(trimmed);
+        self.image_preview_overrides
+            .insert(trimmed.to_string(), next);
+        if next {
+            if matches!(self.file_previews.get(trimmed), Some(AvatarState::Failed)) {
+                self.file_previews.remove(trimmed);
+            }
+            self.ensure_file_preview_loaded(trimmed, has_preview_image, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_file_preview_loaded(
+        &mut self,
+        file_id: &str,
+        has_preview_image: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = file_id.trim();
+        if trimmed.is_empty() || self.file_previews.contains_key(trimmed) {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let target_id = trimmed.to_string();
+        self.file_previews
+            .insert(target_id.clone(), AvatarState::Loading);
+
+        cx.spawn(async move |this, cx| {
+            let fetch_id = target_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::fetch_file_preview(&session, &fetch_id, has_preview_image)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let next_state = match result {
+                    Ok(fetched) => {
+                        match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
+                            Some(format) => AvatarState::Ready(Arc::new(
+                                gpui_kit::Image::from_bytes(format, fetched.bytes),
+                            )),
+                            None => AvatarState::Failed,
+                        }
+                    }
+                    Err(_) => AvatarState::Failed,
+                };
+                this.file_previews.insert(target_id, next_state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_expanded_image_previews(
+        &mut self,
+        files: Vec<(String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        for (file_id, has_preview_image) in files {
+            if self.is_image_preview_expanded(&file_id) {
+                self.ensure_file_preview_loaded(&file_id, has_preview_image, cx);
+            }
+        }
+    }
+
+    fn ensure_active_thread_image_previews(&mut self, cx: &mut Context<Self>) {
+        let thread_images: Vec<(String, bool)> = self
+            .active_thread
+            .as_ref()
+            .map(|t| {
+                t.posts_by_id
+                    .values()
+                    .flat_map(|p| {
+                        p.metadata
+                            .as_ref()
+                            .map(|m| m.files.iter())
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter(|f| mattermost::is_image_file(f))
+                    .map(|f| (f.id.clone(), f.has_preview_image))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.ensure_expanded_image_previews(thread_images, cx);
+    }
+
+    fn ensure_post_authors_statuses_loaded(
+        &mut self,
+        posts: &HashMap<String, mattermost::Post>,
+        cx: &mut Context<Self>,
+    ) {
+        let author_ids: Vec<&str> = posts.values().map(|p| p.user_id.as_str()).collect();
+        self.ensure_user_statuses_loaded(author_ids, cx);
+    }
+
     fn merge_users(
         &mut self,
         users: impl IntoIterator<Item = (String, MattermostUser)>,
@@ -1033,6 +1162,63 @@ impl LoginApp {
             user_ids_to_load.push(id);
         }
         self.ensure_avatars_loaded(user_ids_to_load, cx);
+    }
+
+    fn ensure_user_statuses_loaded<'a>(
+        &mut self,
+        user_ids: impl IntoIterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let empty_statuses = HashMap::new();
+        let known_statuses = self
+            .sidebar_data
+            .as_ref()
+            .map(|d| &d.statuses_by_user_id)
+            .unwrap_or(&empty_statuses);
+        let missing = mattermost::collect_missing_status_user_ids(
+            user_ids,
+            known_statuses,
+            &self.in_flight_status_fetches,
+        );
+        if missing.is_empty() {
+            return;
+        }
+        for id in &missing {
+            self.in_flight_status_fetches.insert(id.clone());
+        }
+        cx.spawn(async move |this, cx| {
+            let fetch_ids = missing.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_user_statuses(&session, &fetch_ids) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for id in &missing {
+                    this.in_flight_status_fetches.remove(id);
+                }
+                if let Ok(statuses) = result
+                    && let Some(sidebar) = this.sidebar_data.as_mut()
+                {
+                    let mut changed = false;
+                    for st in statuses {
+                        let prev = sidebar
+                            .statuses_by_user_id
+                            .insert(st.user_id, st.status.clone());
+                        if prev.as_deref() != Some(st.status.as_str()) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn display_settings(&self) -> settings::DisplaySettings {
@@ -1108,12 +1294,19 @@ impl LoginApp {
         let display = self.display_settings();
         let tz = &display.timezone;
         let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
+        let empty_statuses = HashMap::new();
+        let statuses_by_user_id = self
+            .sidebar_data
+            .as_ref()
+            .map(|d| &d.statuses_by_user_id)
+            .unwrap_or(&empty_statuses);
         let new_rows = chat::build_timeline_rows_with_display(
             cache,
             &item,
             &self.users_by_id,
             &session.user,
             &display,
+            statuses_by_user_id,
             tz,
             today,
         );
@@ -1141,6 +1334,19 @@ impl LoginApp {
                 s.reset(new_len, cx);
             });
         }
+
+        let timeline_images: Vec<(String, bool)> = self
+            .active_timeline
+            .iter()
+            .filter_map(|row| match row {
+                chat::TimelineRow::Post { files, .. } => Some(files.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|f| mattermost::is_image_file(f))
+            .map(|f| (f.id.clone(), f.has_preview_image))
+            .collect();
+        self.ensure_expanded_image_previews(timeline_images, cx);
     }
 
     pub(crate) fn select_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
@@ -1278,6 +1484,7 @@ impl LoginApp {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
                         this.merge_users(users, cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let cache = this.chat_caches.entry(channel_id.clone()).or_default();
                         if is_older_page {
                             cache.is_loading_older = false;
@@ -1377,6 +1584,7 @@ impl LoginApp {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
                         this.merge_users(users, cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         let reply_count = payload
                             .post_list
                             .posts
@@ -1406,6 +1614,7 @@ impl LoginApp {
                             });
                             thread.chronological_ids = ids;
                             this.thread_scroller.scroll_to_bottom();
+                            this.ensure_active_thread_image_previews(cx);
                         }
                     }
                     Err(err) => {
@@ -2184,6 +2393,9 @@ impl LoginApp {
         self.chat_caches.clear();
         self.users_by_id.clear();
         self.avatars.clear();
+        self.file_previews.clear();
+        self.image_preview_overrides.clear();
+        self.in_flight_status_fetches.clear();
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
@@ -2927,8 +3139,14 @@ impl LoginApp {
         if let settings::PendingSettingsSave::Timezone(_) = &pending {
             self.apply_user_timezone(&session.user.id, user_timezone);
         }
+        if pending.clears_image_preview_overrides() {
+            self.image_preview_overrides.clear();
+        }
 
         self.sync_display_preferences_to_workspace(cx);
+        if pending.clears_image_preview_overrides() {
+            self.ensure_active_thread_image_previews(cx);
+        }
 
         let expected_user_id = session.user.id.clone();
         let pending_for_task = pending.clone();
@@ -3524,14 +3742,18 @@ impl Render for LoginApp {
                                 );
                             }
                             "1" | "2" | "3" => {
-                                let idx = match ks.key.as_str() {
-                                    "1" => 0,
-                                    "2" => 1,
-                                    _ => 2,
-                                };
-                                if let Some(emoji) = this.quick_reaction_emojis.get(idx).cloned() {
-                                    this.close_post_overlay(cx);
-                                    this.toggle_post_reaction(post_id, emoji, cx);
+                                if this.display_settings().quick_reactions_active() {
+                                    let idx = match ks.key.as_str() {
+                                        "1" => 0,
+                                        "2" => 1,
+                                        _ => 2,
+                                    };
+                                    if let Some(emoji) =
+                                        this.quick_reaction_emojis.get(idx).cloned()
+                                    {
+                                        this.close_post_overlay(cx);
+                                        this.toggle_post_reaction(post_id, emoji, cx);
+                                    }
                                 }
                             }
                             _ => {}

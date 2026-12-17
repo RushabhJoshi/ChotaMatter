@@ -459,28 +459,84 @@ fn render_channel_row(
         }))
 }
 
+pub(crate) struct CollapsedSectionProjection<'a> {
+    pub visible_items: Vec<&'a SidebarChannelItem>,
+    pub has_hidden_unreads: bool,
+    pub hidden_mentions: i64,
+    pub hidden_has_urgent: bool,
+}
+
+pub(crate) fn project_section_visibility<'a>(
+    section: &'a SidebarSection,
+    selected_channel_id: Option<&str>,
+    filter_active: bool,
+    collapse_category_with_unreads: bool,
+) -> CollapsedSectionProjection<'a> {
+    if !section.collapsed || filter_active {
+        return CollapsedSectionProjection {
+            visible_items: section.items.iter().collect(),
+            has_hidden_unreads: false,
+            hidden_mentions: 0,
+            hidden_has_urgent: false,
+        };
+    }
+
+    let mut visible_items = Vec::new();
+    let mut has_hidden_unreads = false;
+    let mut hidden_mentions = 0i64;
+    let mut hidden_has_urgent = false;
+
+    for item in &section.items {
+        let is_selected = selected_channel_id == Some(item.channel.id.as_str());
+        let is_visible = if collapse_category_with_unreads {
+            is_selected
+        } else {
+            item.is_unread || is_selected
+        };
+
+        if is_visible {
+            visible_items.push(item);
+        } else {
+            if item.is_unread {
+                has_hidden_unreads = true;
+            }
+            if item.mentions > 0 {
+                hidden_mentions += item.mentions;
+                if item.has_urgent {
+                    hidden_has_urgent = true;
+                }
+            }
+        }
+    }
+
+    CollapsedSectionProjection {
+        visible_items,
+        has_hidden_unreads,
+        hidden_mentions,
+        hidden_has_urgent,
+    }
+}
+
 fn render_section(
     app: &LoginApp,
     section: &SidebarSection,
     selected_channel_id: Option<&str>,
     filter_active: bool,
+    collapse_category_with_unreads: bool,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let category_id = section.category_id.clone();
     let total_count = section.items.len();
 
-    let visible_items: Vec<&SidebarChannelItem> = if section.collapsed && !filter_active {
-        section
-            .items
-            .iter()
-            .filter(|item| item.is_unread || selected_channel_id == Some(item.channel.id.as_str()))
-            .collect()
-    } else {
-        section.items.iter().collect()
-    };
+    let projection = project_section_visibility(
+        section,
+        selected_channel_id,
+        filter_active,
+        collapse_category_with_unreads,
+    );
 
-    let mut channel_rows: Vec<AnyElement> = Vec::with_capacity(visible_items.len());
-    for item in &visible_items {
+    let mut channel_rows: Vec<AnyElement> = Vec::with_capacity(projection.visible_items.len());
+    for item in &projection.visible_items {
         let is_selected = selected_channel_id == Some(item.channel.id.as_str());
         channel_rows.push(render_channel_row(app, item, is_selected, cx).into_any_element());
     }
@@ -529,7 +585,11 @@ fn render_section(
                                 .text_ellipsis()
                                 .text_xs()
                                 .font_bold()
-                                .text_color(rgba(SIDEBAR_TEXT))
+                                .text_color(if projection.has_hidden_unreads {
+                                    rgb(SIDEBAR_TEXT_BRIGHT)
+                                } else {
+                                    rgba(SIDEBAR_TEXT)
+                                })
                                 .child(section.title.to_uppercase()),
                         )
                         .when(section.muted, |this| {
@@ -542,12 +602,49 @@ fn render_section(
                         }),
                 )
                 .when(
-                    section.collapsed && total_count > 0 && !filter_active,
+                    section.collapsed
+                        && !filter_active
+                        && (projection.hidden_mentions > 0 || total_count > 0),
                     |this| {
                         this.child(
-                            Label::new(total_count.to_string())
-                                .text_xs()
-                                .text_color(rgba(SIDEBAR_TEXT_MUTED)),
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(projection.hidden_mentions > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(18.))
+                                            .h(px(16.))
+                                            .px_1()
+                                            .rounded_full()
+                                            .bg(if projection.hidden_has_urgent {
+                                                rgb(URGENT_BG)
+                                            } else {
+                                                rgb(MENTION_BG)
+                                            })
+                                            .child(
+                                                Label::new(projection.hidden_mentions.to_string())
+                                                    .text_xs()
+                                                    .font_bold()
+                                                    .text_color(if projection.hidden_has_urgent {
+                                                        rgb(SIDEBAR_TEXT_BRIGHT)
+                                                    } else {
+                                                        rgb(MENTION_FG)
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when(total_count > 0, |this| {
+                                    this.child(
+                                        Label::new(total_count.to_string())
+                                            .text_xs()
+                                            .text_color(rgba(SIDEBAR_TEXT_MUTED)),
+                                    )
+                                }),
                         )
                     },
                 )
@@ -560,18 +657,21 @@ fn render_section(
                 .v_flex()
                 .w_full()
                 .gap_0p5()
-                .when(visible_items.is_empty() && !section.collapsed, |this| {
-                    this.child(
-                        div().px_4().py_1().child(
-                            Label::new(empty_section_placeholder(
-                                &section.category_type,
-                                filter_active,
-                            ))
-                            .text_xs()
-                            .text_color(rgba(SIDEBAR_TEXT_MUTED)),
-                        ),
-                    )
-                })
+                .when(
+                    projection.visible_items.is_empty() && !section.collapsed,
+                    |this| {
+                        this.child(
+                            div().px_4().py_1().child(
+                                Label::new(empty_section_placeholder(
+                                    &section.category_type,
+                                    filter_active,
+                                ))
+                                .text_xs()
+                                .text_color(rgba(SIDEBAR_TEXT_MUTED)),
+                            ),
+                        )
+                    },
+                )
                 .children(channel_rows),
         )
 }
@@ -679,6 +779,7 @@ fn render_sidebar(
     app: &LoginApp,
     session: &LoginSuccess,
     sections: &[SidebarSection],
+    collapse_category_with_unreads: bool,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let filter_active = !app.filter_query.trim().is_empty() || app.unread_only;
@@ -691,6 +792,7 @@ fn render_sidebar(
                     section,
                     app.selected_channel_id.as_deref(),
                     filter_active,
+                    collapse_category_with_unreads,
                     cx,
                 )
                 .into_any_element(),
@@ -805,11 +907,139 @@ pub fn render_workspace(
         .when(app.teams.len() > 1, |this| {
             this.child(render_team_rail(app, cx))
         })
-        .child(render_sidebar(app, session, &sections, cx))
+        .child(render_sidebar(
+            app,
+            session,
+            &sections,
+            display.collapse_category_with_unreads,
+            cx,
+        ))
         .child(crate::chat::render_chat_session(
             app,
             session,
             selected_item.as_ref(),
             cx,
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_section_visibility;
+    use crate::mattermost::{Channel, SidebarChannelItem, SidebarChannelKind, SidebarSection};
+
+    fn sample_channel_item(
+        id: &str,
+        is_unread: bool,
+        mentions: i64,
+        has_urgent: bool,
+    ) -> SidebarChannelItem {
+        SidebarChannelItem {
+            channel: Channel {
+                id: id.to_string(),
+                display_name: id.to_string(),
+                name: id.to_string(),
+                ..Default::default()
+            },
+            display_name: id.to_string(),
+            kind: SidebarChannelKind::Public,
+            is_unread,
+            mentions,
+            has_urgent,
+            is_muted: false,
+            is_favorite: false,
+        }
+    }
+
+    fn sample_collapsed_section() -> SidebarSection {
+        SidebarSection {
+            category_id: "cat1".to_string(),
+            category_type: "custom".to_string(),
+            title: "Projects".to_string(),
+            collapsed: true,
+            muted: false,
+            items: vec![
+                sample_channel_item("c_read", false, 0, false),
+                sample_channel_item("c_unread", true, 2, false),
+                sample_channel_item("c_urgent", true, 3, true),
+                sample_channel_item("c_selected", true, 4, false),
+            ],
+        }
+    }
+
+    #[test]
+    fn project_section_visibility_keeps_unreads_visible_when_setting_is_false() {
+        let section = sample_collapsed_section();
+        let proj = project_section_visibility(&section, Some("c_read"), false, false);
+        let ids: Vec<&str> = proj
+            .visible_items
+            .iter()
+            .map(|item| item.channel.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c_read", "c_unread", "c_urgent", "c_selected"]);
+        assert!(!proj.has_hidden_unreads);
+        assert_eq!(proj.hidden_mentions, 0);
+        assert!(!proj.hidden_has_urgent);
+    }
+
+    #[test]
+    fn project_section_visibility_hides_unreads_retains_selected_and_aggregates_hidden_mentions() {
+        let section = sample_collapsed_section();
+        let proj = project_section_visibility(&section, Some("c_selected"), false, true);
+        let ids: Vec<&str> = proj
+            .visible_items
+            .iter()
+            .map(|item| item.channel.id.as_str())
+            .collect();
+        // Only the selected channel remains visible; unread channels are hidden.
+        assert_eq!(ids, vec!["c_selected"]);
+        assert!(proj.has_hidden_unreads);
+        // Hidden mentions = c_unread (2) + c_urgent (3) = 5 (excludes visible c_selected's 4).
+        assert_eq!(proj.hidden_mentions, 5);
+        assert!(proj.hidden_has_urgent);
+
+        // When selected channel is in another category, no channels are visible here.
+        let proj_none = project_section_visibility(&section, Some("other"), false, true);
+        assert!(proj_none.visible_items.is_empty());
+        assert!(proj_none.has_hidden_unreads);
+        assert_eq!(proj_none.hidden_mentions, 9);
+        assert!(proj_none.hidden_has_urgent);
+    }
+
+    #[test]
+    fn project_section_visibility_expands_all_when_filter_active_or_uncollapsed() {
+        let section = sample_collapsed_section();
+        let proj_filtered = project_section_visibility(&section, Some("c_selected"), true, true);
+        assert_eq!(proj_filtered.visible_items.len(), 4);
+        assert!(!proj_filtered.has_hidden_unreads);
+        assert_eq!(proj_filtered.hidden_mentions, 0);
+        assert!(!proj_filtered.hidden_has_urgent);
+
+        let mut expanded = section;
+        expanded.collapsed = false;
+        let proj_expanded = project_section_visibility(&expanded, Some("c_selected"), false, true);
+        assert_eq!(proj_expanded.visible_items.len(), 4);
+        assert!(!proj_expanded.has_hidden_unreads);
+        assert_eq!(proj_expanded.hidden_mentions, 0);
+    }
+
+    #[test]
+    fn project_section_visibility_no_hidden_unreads_when_only_read_channels_hidden() {
+        let section = SidebarSection {
+            category_id: "cat2".to_string(),
+            category_type: "custom".to_string(),
+            title: "Archive".to_string(),
+            collapsed: true,
+            muted: false,
+            items: vec![
+                sample_channel_item("c_read_1", false, 0, false),
+                sample_channel_item("c_selected_unread", true, 2, false),
+            ],
+        };
+        let proj = project_section_visibility(&section, Some("c_selected_unread"), false, true);
+        assert_eq!(proj.visible_items.len(), 1);
+        assert_eq!(proj.visible_items[0].channel.id, "c_selected_unread");
+        assert!(!proj.has_hidden_unreads);
+        assert_eq!(proj.hidden_mentions, 0);
+        assert!(!proj.hidden_has_urgent);
+    }
 }

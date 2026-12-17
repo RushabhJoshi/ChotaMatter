@@ -342,6 +342,12 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub lock_teammate_name_display: String,
+    #[serde(
+        rename = "EnableEmojiPicker",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_emoji_picker: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -363,8 +369,35 @@ pub struct ClientLicense {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct UserStatus {
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
+}
+
+#[cfg(test)]
+pub fn parse_user_statuses(raw: &str) -> Result<Vec<UserStatus>, String> {
+    serde_json::from_str::<Vec<UserStatus>>(raw)
+        .map_err(|e| format!("Failed to parse user statuses response: {e}"))
+}
+
+pub fn collect_missing_status_user_ids<'a>(
+    candidate_ids: impl IntoIterator<Item = &'a str>,
+    known_statuses: &HashMap<String, String>,
+    in_flight: &HashSet<String>,
+) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut missing = Vec::new();
+    for id in candidate_ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || known_statuses.contains_key(trimmed)
+            || in_flight.contains(trimmed)
+            || !seen.insert(trimmed)
+        {
+            continue;
+        }
+        missing.push(trimmed.to_string());
+    }
+    missing
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +474,15 @@ pub struct FileInfo {
     pub width: i32,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub height: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub has_preview_image: bool,
+}
+
+pub fn is_image_file(file: &FileInfo) -> bool {
+    file.mime_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("image/")
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1101,18 +1143,11 @@ pub fn fetch_team_sidebar(
         status_ids.push(session.user.id.clone());
     }
 
-    let mut statuses_by_user_id: HashMap<String, String> = HashMap::new();
-    for chunk in status_ids.chunks(200) {
-        if let Ok(statuses) = auth_post_json::<Vec<String>, Vec<UserStatus>>(
-            session,
-            "/api/v4/users/status/ids",
-            &chunk.to_vec(),
-        ) {
-            for st in statuses {
-                statuses_by_user_id.insert(st.user_id, st.status);
-            }
-        }
-    }
+    let statuses_by_user_id: HashMap<String, String> = fetch_user_statuses(session, &status_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|st| (st.user_id, st.status))
+        .collect();
 
     Ok(TeamSidebarData {
         team_id: team_id.to_string(),
@@ -1123,6 +1158,25 @@ pub fn fetch_team_sidebar(
         statuses_by_user_id,
         preferences: preferences.to_vec(),
     })
+}
+
+pub fn fetch_user_statuses(
+    session: &LoginSuccess,
+    user_ids: &[String],
+) -> Result<Vec<UserStatus>, String> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all_statuses = Vec::new();
+    for chunk in user_ids.chunks(200) {
+        let statuses = auth_post_json::<Vec<String>, Vec<UserStatus>>(
+            session,
+            "/api/v4/users/status/ids",
+            &chunk.to_vec(),
+        )?;
+        all_statuses.extend(statuses);
+    }
+    Ok(all_statuses)
 }
 
 pub fn fetch_users_by_ids(
@@ -2130,17 +2184,15 @@ pub struct FetchedImage {
     pub content_type: Option<String>,
 }
 
-pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<FetchedImage, String> {
-    let trimmed_id = user_id.trim();
-    if trimmed_id.is_empty() {
-        return Err("User ID is required".to_string());
-    }
-    let token = require_token(session)?;
-    let encoded_id = percent_encode_path_segment(trimmed_id);
-    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+fn fetch_authenticated_image(
+    session: &LoginSuccess,
+    token: &str,
+    url: &str,
+    label: &str,
+) -> Result<FetchedImage, String> {
     let agent = build_agent();
     let response = agent
-        .get(&url)
+        .get(url)
         .header("Authorization", &format!("Bearer {token}"))
         .header("Origin", &session.server_url)
         .header("X-Requested-With", "XMLHttpRequest")
@@ -2149,7 +2201,7 @@ pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<Fetche
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("Failed to load avatar (HTTP {status})"));
+        return Err(format!("Failed to load {label} (HTTP {status})"));
     }
 
     let content_type = response
@@ -2161,16 +2213,62 @@ pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<Fetche
     let bytes = response
         .into_body()
         .read_to_vec()
-        .map_err(|err| format!("Failed to read avatar bytes: {err}"))?;
+        .map_err(|err| format!("Failed to read {label} bytes: {err}"))?;
 
     if bytes.is_empty() {
-        return Err("Empty avatar response".to_string());
+        return Err(format!("Empty {label} response"));
     }
 
     Ok(FetchedImage {
         bytes,
         content_type,
     })
+}
+
+pub fn fetch_user_avatar(session: &LoginSuccess, user_id: &str) -> Result<FetchedImage, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required".to_string());
+    }
+    let token = require_token(session)?;
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+    fetch_authenticated_image(session, &token, &url, "avatar")
+}
+
+pub fn file_preview_candidate_urls(
+    server_url: &str,
+    file_id: &str,
+    has_preview_image: bool,
+) -> Vec<String> {
+    let encoded_id = percent_encode_path_segment(file_id.trim());
+    let base = format!("{server_url}/api/v4/files/{encoded_id}");
+    if has_preview_image {
+        vec![format!("{base}/preview"), base]
+    } else {
+        vec![base]
+    }
+}
+
+pub fn fetch_file_preview(
+    session: &LoginSuccess,
+    file_id: &str,
+    has_preview_image: bool,
+) -> Result<FetchedImage, String> {
+    let trimmed_id = file_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("File ID is required".to_string());
+    }
+    let token = require_token(session)?;
+    let urls = file_preview_candidate_urls(&session.server_url, trimmed_id, has_preview_image);
+    let mut last_err = String::from("Failed to load file preview");
+    for url in urls {
+        match fetch_authenticated_image(session, &token, &url, "file preview") {
+            Ok(img) => return Ok(img),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
@@ -2815,6 +2913,102 @@ mod tests {
     }
 
     #[test]
+    fn file_info_has_preview_image_deserializes_bool_null_and_missing() {
+        let with_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f1",
+                "name": "photo.png",
+                "extension": "png",
+                "size": 1024,
+                "mime_type": "image/png",
+                "width": 800,
+                "height": 600,
+                "has_preview_image": true
+            }"#,
+        )
+        .unwrap();
+        assert!(with_preview.has_preview_image);
+
+        let without_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f2",
+                "has_preview_image": false
+            }"#,
+        )
+        .unwrap();
+        assert!(!without_preview.has_preview_image);
+
+        let null_preview: FileInfo = serde_json::from_str(
+            r#"{
+                "id": "f3",
+                "has_preview_image": null
+            }"#,
+        )
+        .unwrap();
+        assert!(!null_preview.has_preview_image);
+
+        let missing_preview: FileInfo = serde_json::from_str(r#"{"id": "f4"}"#).unwrap();
+        assert!(!missing_preview.has_preview_image);
+    }
+
+    #[test]
+    fn fetch_file_preview_rejects_empty_file_id() {
+        let session = LoginSuccess {
+            user: sample_user("u1", "alice", "Alice", "Smith"),
+            token: Some("tok".to_string()),
+            server_url: "https://mm.example.com".to_string(),
+        };
+        let err = fetch_file_preview(&session, "   ", true).unwrap_err();
+        assert_eq!(err, "File ID is required");
+    }
+
+    #[test]
+    fn file_preview_urls_prefer_preview_when_available_and_fall_back_to_raw_file() {
+        assert_eq!(
+            file_preview_candidate_urls("https://mm.example.com", "file123", true),
+            vec![
+                "https://mm.example.com/api/v4/files/file123/preview".to_string(),
+                "https://mm.example.com/api/v4/files/file123".to_string(),
+            ]
+        );
+        assert_eq!(
+            file_preview_candidate_urls("https://mm.example.com", "file123", false),
+            vec!["https://mm.example.com/api/v4/files/file123".to_string()]
+        );
+    }
+
+    #[test]
+    fn is_image_file_checks_image_mime_type_case_insensitively() {
+        let png = FileInfo {
+            mime_type: "image/png".to_string(),
+            ..Default::default()
+        };
+        let upper = FileInfo {
+            mime_type: "IMAGE/JPEG".to_string(),
+            ..Default::default()
+        };
+        let pdf = FileInfo {
+            mime_type: "application/pdf".to_string(),
+            ..Default::default()
+        };
+        assert!(is_image_file(&png));
+        assert!(is_image_file(&upper));
+        assert!(!is_image_file(&pdf));
+    }
+
+    #[test]
+    fn server_client_config_enable_emoji_picker_deserializes() {
+        let raw = r#"{"EnableEmojiPicker": "false"}"#;
+        let config: ServerClientConfig =
+            serde_json::from_str(raw).expect("ServerClientConfig should deserialize");
+        assert_eq!(config.enable_emoji_picker, "false");
+
+        let raw_null = r#"{"EnableEmojiPicker": null}"#;
+        let parsed_null: ServerClientConfig = serde_json::from_str(raw_null).unwrap();
+        assert_eq!(parsed_null.enable_emoji_picker, "");
+    }
+
+    #[test]
     fn server_client_config_and_license_deserialize_strings_nulls_and_missing_fields() {
         let config_raw = r#"{
             "CollapsedThreads": "default_on",
@@ -2946,5 +3140,36 @@ mod tests {
         assert_eq!(obj["timezone"]["useAutomaticTimezone"], "true");
         assert_eq!(obj["timezone"]["automaticTimezone"], "Asia/Kolkata");
         assert_eq!(obj["timezone"]["manualTimezone"], "Europe/London");
+    }
+
+    #[test]
+    fn batch_user_status_deserialization_and_missing_id_deduplication() {
+        let raw = r#"[
+            {"user_id": "u1", "status": "online"},
+            {"user_id": "u2", "status": "away"},
+            {"user_id": "u3", "status": "dnd"},
+            {"user_id": "u4", "status": "offline"},
+            {"user_id": "u5", "status": null}
+        ]"#;
+        let parsed = parse_user_statuses(raw).expect("batch user statuses should parse");
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].user_id, "u1");
+        assert_eq!(parsed[0].status, "online");
+        assert_eq!(parsed[1].status, "away");
+        assert_eq!(parsed[2].status, "dnd");
+        assert_eq!(parsed[3].status, "offline");
+        assert_eq!(parsed[4].status, "");
+
+        let mut known = HashMap::new();
+        known.insert("u1".to_string(), "online".to_string());
+        let mut in_flight = HashSet::new();
+        in_flight.insert("u2".to_string());
+
+        let missing = collect_missing_status_user_ids(
+            ["u1", "u2", "", "u3", "u4", "u3", "u1"],
+            &known,
+            &in_flight,
+        );
+        assert_eq!(missing, vec!["u3".to_string(), "u4".to_string()]);
     }
 }
