@@ -4132,6 +4132,7 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
+            collapse_category_with_unreads: false,
         };
 
         let rows = build_timeline_rows_with_display(
@@ -4191,6 +4192,7 @@ mod tests {
             teammate_name_display_locked: false,
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
+            collapse_category_with_unreads: false,
         };
         let ny_rows = build_timeline_rows_with_display(
             &cache,
