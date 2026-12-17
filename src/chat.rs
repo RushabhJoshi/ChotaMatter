@@ -37,6 +37,49 @@ const NEW_MESSAGES_COLOR: u32 = 0xd24b4e;
 const BOT_BADGE_BG: u32 = 0x1e325c;
 const PIN_BADGE_COLOR: u32 = 0xd97706;
 
+const USERNAME_COLORS_LIGHT: [u32; 8] = [
+    0x1d4ed8, // blue
+    0x047857, // emerald
+    0xb45309, // amber
+    0x7e22ce, // purple
+    0xbe123c, // rose
+    0x0f766e, // teal
+    0xc2410c, // orange
+    0x4338ca, // indigo
+];
+
+const USERNAME_COLORS_DARK: [u32; 8] = [
+    0x60a5fa, // blue
+    0x34d399, // emerald
+    0xfbbf24, // amber
+    0xc084fc, // purple
+    0xfb7185, // rose
+    0x2dd4bf, // teal
+    0xfb923c, // orange
+    0x818cf8, // indigo
+];
+
+pub fn author_username_color(author_key: &str, dark_theme: bool) -> u32 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in author_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let palette = if dark_theme {
+        &USERNAME_COLORS_DARK
+    } else {
+        &USERNAME_COLORS_LIGHT
+    };
+    palette[(hash as usize) % palette.len()]
+}
+
+pub fn channel_stream_max_width(mode: crate::settings::ChannelDisplayMode) -> Option<f32> {
+    match mode {
+        crate::settings::ChannelDisplayMode::Full => None,
+        crate::settings::ChannelDisplayMode::Centered => Some(960.0),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ChannelChatCache {
     pub chronological_ids: Vec<String>,
@@ -131,6 +174,8 @@ pub enum TimelineRow {
         timestamp: String,
         short_timestamp: String,
         consecutive: bool,
+        compact: bool,
+        colorize_username: bool,
         is_pinned: bool,
         is_edited: bool,
         is_deleted: bool,
@@ -617,6 +662,8 @@ pub fn build_timeline_rows_with_tz(
         crt_enabled,
         name_format,
         military_time,
+        false,
+        false,
         true,
         &empty_statuses,
         tz,
@@ -635,6 +682,8 @@ pub fn build_timeline_rows_with_display(
     tz: &jiff::tz::TimeZone,
     today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
+    let compact = display.message_display == crate::settings::MessageDisplay::Compact;
+    let colorize_username = compact && display.colorize_usernames;
     build_timeline_rows_core(
         cache,
         item,
@@ -643,6 +692,8 @@ pub fn build_timeline_rows_with_display(
         display.collapsed_reply_threads,
         display.teammate_name_display.as_str(),
         display.use_military_time,
+        compact,
+        colorize_username,
         display.availability_status_on_posts,
         statuses_by_user_id,
         tz,
@@ -659,6 +710,8 @@ fn build_timeline_rows_core(
     crt_enabled: bool,
     name_format: &str,
     military_time: bool,
+    compact: bool,
+    colorize_username: bool,
     availability_status_on_posts: bool,
     statuses_by_user_id: &HashMap<String, String>,
     tz: &jiff::tz::TimeZone,
@@ -810,6 +863,8 @@ fn build_timeline_rows_core(
             timestamp,
             short_timestamp,
             consecutive,
+            compact,
+            colorize_username,
             is_pinned: post.is_pinned,
             is_edited,
             is_deleted,
@@ -2244,6 +2299,7 @@ fn render_post_row_element(
     expand_key: &str,
     channel_id: &str,
     root_id: &str,
+    author_user_id: &str,
     author_name: &str,
     author_initials: &str,
     author_avatar: Option<Arc<gpui_kit::Image>>,
@@ -2252,6 +2308,8 @@ fn render_post_row_element(
     timestamp: &str,
     short_timestamp: &str,
     consecutive: bool,
+    compact: bool,
+    colorize_username: bool,
     is_pinned: bool,
     is_edited: bool,
     is_deleted: bool,
@@ -2305,6 +2363,17 @@ fn render_post_row_element(
     let show_quick_reactions = ui_state.show_quick_reactions;
     let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
+    let is_dark = cx.theme().mode.is_dark();
+    let author_name_color = if compact && colorize_username {
+        let key = if author_user_id.is_empty() {
+            author_name
+        } else {
+            author_user_id
+        };
+        rgb(author_username_color(key, is_dark)).into()
+    } else {
+        cx.theme().foreground
+    };
 
     let hover_weak = app_weak.clone();
     let hover_row_key = row_key_owned.clone();
@@ -2317,10 +2386,17 @@ fn render_post_row_element(
         .min_w_0()
         .items_start()
         .px_5()
-        .when(!consecutive, |this| this.pt_3())
-        .when(consecutive, |this| this.pt_0p5())
-        .pb(if is_last { px(20.) } else { px(4.) })
-        .gap_3()
+        .when(compact, |this| {
+            this.pt_1()
+                .pb(if is_last { px(20.) } else { px(2.) })
+                .gap_2()
+        })
+        .when(!compact, |this| {
+            this.when(!consecutive, |this| this.pt_3())
+                .when(consecutive, |this| this.pt_0p5())
+                .pb(if is_last { px(20.) } else { px(4.) })
+                .gap_3()
+        })
         .when(show_hover_bar, |this| {
             this.bg(cx.theme().secondary.opacity(0.45))
         })
@@ -2362,65 +2438,67 @@ fn render_post_row_element(
                 })
             },
         )
-        .child(
-            // Left gutter: 36px avatar on full posts, or subtle timestamp spacer on consecutive posts.
-            div()
-                .w(px(36.))
-                .flex_shrink_0()
-                .flex()
-                .justify_center()
-                .when(!consecutive, |this| {
-                    this.pt_0p5().child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(34.))
-                            .rounded_full()
-                            .bg(cx.theme().secondary)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(if let Some(image) = author_avatar {
-                                render_avatar_image(image)
-                            } else if author_is_bot {
-                                icon(AssetIconName::Bot, 16., cx.theme().primary, cx)
-                            } else {
-                                Label::new(author_initials.to_string())
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .into_any_element()
-                            })
-                            .when_some(author_status, |this, status| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(-1.))
-                                        .bottom(px(-1.))
-                                        .size(px(10.))
-                                        .rounded_full()
-                                        .border_2()
-                                        .border_color(cx.theme().background)
-                                        .bg(status_color(status)),
-                                )
-                            }),
-                    )
-                })
-                .when(consecutive, |this| {
-                    this.pt_1().child(
-                        Label::new(short_timestamp.to_string())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground.opacity(0.65)),
-                    )
-                }),
-        )
+        .when(!compact, |this| {
+            this.child(
+                // Left gutter: 36px avatar on full posts, or subtle timestamp spacer on consecutive posts.
+                div()
+                    .w(px(36.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .when(!consecutive, |this| {
+                        this.pt_0p5().child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(34.))
+                                .rounded_full()
+                                .bg(cx.theme().secondary)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(if let Some(image) = author_avatar {
+                                    render_avatar_image(image)
+                                } else if author_is_bot {
+                                    icon(AssetIconName::Bot, 16., cx.theme().primary, cx)
+                                } else {
+                                    Label::new(author_initials.to_string())
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .into_any_element()
+                                })
+                                .when_some(author_status, |this, status| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(-1.))
+                                            .bottom(px(-1.))
+                                            .size(px(10.))
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(cx.theme().background)
+                                            .bg(status_color(status)),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(consecutive, |this| {
+                        this.pt_1().child(
+                            Label::new(short_timestamp.to_string())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground.opacity(0.65)),
+                        )
+                    }),
+            )
+        })
         .child(
             div()
                 .v_flex()
                 .flex_1()
                 .min_w_0()
-                .when(!consecutive, |this| {
+                .when(!compact && !consecutive, |this| {
                     this.child(
                         div()
                             .h_flex()
@@ -2432,7 +2510,7 @@ fn render_post_row_element(
                                 Label::new(author_name.to_string())
                                     .text_sm()
                                     .font_semibold()
-                                    .text_color(cx.theme().foreground),
+                                    .text_color(author_name_color),
                             )
                             .when(author_is_bot, |this| {
                                 this.child(
@@ -2499,9 +2577,10 @@ fn render_post_row_element(
                             ),
                     )
                 })
-                .child(
-                    div()
+                .child({
+                    let body_column = div()
                         .v_flex()
+                        .flex_1()
                         .w_full()
                         .min_w_0()
                         .when(is_inline_reply, |this| {
@@ -2608,8 +2687,76 @@ fn render_post_row_element(
                                 app_weak.as_ref(),
                                 cx,
                             ))
-                        }),
-                )
+                        });
+
+                    if compact {
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .pt_0p5()
+                                    .child(
+                                        Label::new(short_timestamp.to_string())
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground.opacity(0.8)),
+                                    )
+                                    .child(
+                                        Label::new(author_name.to_string())
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(author_name_color),
+                                    )
+                                    .when(author_is_bot, |this| {
+                                        this.child(
+                                            div()
+                                                .px_1()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(rgb(BOT_BADGE_BG))
+                                                .child(
+                                                    Label::new("BOT")
+                                                        .text_xs()
+                                                        .font_bold()
+                                                        .text_color(rgb(0xffffff)),
+                                                ),
+                                        )
+                                    })
+                                    .when(is_pinned, |this| {
+                                        this.child(icon(
+                                            AssetIconName::Pin,
+                                            11.,
+                                            rgb(PIN_BADGE_COLOR),
+                                            cx,
+                                        ))
+                                    })
+                                    .when(is_saved, |this| {
+                                        this.child(icon_filled(
+                                            AssetIconName::Bookmark,
+                                            11.,
+                                            rgb(GOLD_STAR),
+                                            true,
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(
+                                        priority.and_then(|p| render_post_priority_badge(p, cx)),
+                                        |this, badge| this.child(badge),
+                                    ),
+                            )
+                            .child(body_column)
+                            .into_any_element()
+                    } else {
+                        body_column.into_any_element()
+                    }
+                })
                 .when(show_thread_chip && reply_count > 0, |this| {
                     let reply_label = if reply_count == 1 {
                         "1 reply".to_string()
@@ -2901,6 +3048,8 @@ fn render_timeline_row(
             timestamp,
             short_timestamp,
             consecutive,
+            compact,
+            colorize_username,
             is_pinned,
             is_edited,
             is_deleted,
@@ -2922,6 +3071,7 @@ fn render_timeline_row(
                 post_id,
                 channel_id,
                 root_id,
+                author_user_id,
                 author_name,
                 author_initials,
                 author_avatar,
@@ -2930,6 +3080,8 @@ fn render_timeline_row(
                 timestamp,
                 short_timestamp,
                 *consecutive,
+                *compact,
+                *colorize_username,
                 *is_pinned,
                 *is_edited,
                 *is_deleted,
@@ -2963,6 +3115,8 @@ fn render_thread_panel(
     let tz = &display.timezone;
     let name_format = display.teammate_name_display.as_str();
     let military_time = display.use_military_time;
+    let compact = display.message_display == crate::settings::MessageDisplay::Compact;
+    let colorize_username = compact && display.colorize_usernames;
     let root_post_id = thread.root_post_id.clone();
 
     let mut post_elements: Vec<AnyElement> = Vec::new();
@@ -3014,6 +3168,7 @@ fn render_thread_panel(
             &thread_post_id,
             &thread.channel_id,
             "",
+            &post.user_id,
             &author_name,
             &author_initials,
             author_avatar,
@@ -3022,6 +3177,8 @@ fn render_thread_panel(
             &timestamp,
             &short_timestamp,
             false,
+            compact,
+            colorize_username,
             post.is_pinned,
             is_edited,
             is_deleted,
@@ -3242,7 +3399,9 @@ pub fn render_chat_session(
 
     let timeline = app.active_timeline.clone();
     let row_count = timeline.len();
-    let crt_enabled = app.display_settings().collapsed_reply_threads;
+    let display = app.display_settings();
+    let crt_enabled = display.collapsed_reply_threads;
+    let stream_max_width = channel_stream_max_width(display.channel_display_mode);
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
@@ -3345,7 +3504,7 @@ pub fn render_chat_session(
                                         return div().into_any_element();
                                     };
                                     let is_last = ix + 1 == row_count;
-                                    render_timeline_row(
+                                    let row_el = render_timeline_row(
                                         row,
                                         is_last,
                                         &scroller_ch_id,
@@ -3353,7 +3512,17 @@ pub fn render_chat_session(
                                         &expanded_post_ids,
                                         &app_weak,
                                         cx,
-                                    )
+                                    );
+                                    if let Some(max_w) = stream_max_width {
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .justify_center()
+                                            .child(div().w_full().max_w(px(max_w)).child(row_el))
+                                            .into_any_element()
+                                    } else {
+                                        row_el
+                                    }
                                 },
                             )
                             .jump_button(false)
@@ -3405,15 +3574,28 @@ pub fn render_chat_session(
                     }
                 }),
         )
-        .child(render_composer(
-            app,
-            &app.channel_composer,
-            ComposerTarget::Channel {
-                channel_id: channel_id.clone(),
-            },
-            &format!("Write to {}", item.display_name),
-            cx,
-        ));
+        .child({
+            let composer_el = render_composer(
+                app,
+                &app.channel_composer,
+                ComposerTarget::Channel {
+                    channel_id: channel_id.clone(),
+                },
+                &format!("Write to {}", item.display_name),
+                cx,
+            );
+            if let Some(max_w) = stream_max_width {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .bg(cx.theme().background)
+                    .child(div().w_full().max_w(px(max_w)).child(composer_el))
+                    .into_any_element()
+            } else {
+                composer_el
+            }
+        });
 
     div()
         .h_flex()
@@ -4181,9 +4363,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, TimelineRow, bounded_image_preview_size,
-        build_timeline_rows_with_display, build_timeline_rows_with_tz, emoji_display,
-        format_channel_header_note, format_date_separator, format_file_size,
+        ChannelChatCache, TimelineRow, author_username_color, bounded_image_preview_size,
+        build_timeline_rows_with_display, build_timeline_rows_with_tz, channel_stream_max_width,
+        emoji_display, format_channel_header_note, format_date_separator, format_file_size,
         format_post_message_text, format_post_time, is_long_message, merge_posts_into_cache,
         resolve_image_preview_expanded, should_open_thread_on_post_click,
         should_trigger_quick_reaction_shortcut,
@@ -4652,6 +4834,9 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
             collapse_category_with_unreads: false,
+            message_display: crate::settings::MessageDisplay::Clean,
+            colorize_usernames: true,
+            channel_display_mode: crate::settings::ChannelDisplayMode::Full,
             collapse_previews: false,
             availability_status_on_posts: true,
             click_to_reply: true,
@@ -4720,6 +4905,9 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
             collapse_category_with_unreads: false,
+            message_display: crate::settings::MessageDisplay::Clean,
+            colorize_usernames: true,
+            channel_display_mode: crate::settings::ChannelDisplayMode::Full,
             collapse_previews: false,
             availability_status_on_posts: true,
             click_to_reply: true,
@@ -4771,6 +4959,154 @@ mod tests {
             r,
             TimelineRow::Post { post_id, timestamp, .. } if post_id == "p1" && timestamp == "07:30"
         )));
+    }
+
+    #[test]
+    fn author_username_color_is_deterministic_and_distributes_across_users() {
+        let c1 = author_username_color("user-alice", false);
+        let c2 = author_username_color("user-alice", false);
+        assert_eq!(c1, c2);
+
+        let dark_c1 = author_username_color("user-alice", true);
+        let dark_c2 = author_username_color("user-alice", true);
+        assert_eq!(dark_c1, dark_c2);
+
+        let empty = author_username_color("", false);
+        assert_ne!(empty, 0);
+
+        let mut distinct_light = std::collections::HashSet::new();
+        for id in ["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8"] {
+            distinct_light.insert(author_username_color(id, false));
+        }
+        assert!(distinct_light.len() >= 3);
+    }
+
+    #[test]
+    fn build_timeline_rows_with_display_projects_compact_and_colorize_usernames() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut users = HashMap::new();
+        users.insert(me.id.clone(), me.clone());
+
+        let tz = jiff::tz::TimeZone::UTC;
+        let today = jiff::civil::date(2026, 12, 17);
+        let epoch_ms = today
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("p1".into(), sample_post("p1", "u_me", epoch_ms, "Hello"));
+
+        let cache = ChannelChatCache {
+            chronological_ids: vec!["p1".into()],
+            posts_by_id,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let clean_display = crate::settings::DisplaySettings {
+            collapsed_reply_threads: false,
+            show_collapsed_reply_threads: true,
+            use_military_time: false,
+            teammate_name_display: crate::settings::TeammateNameDisplay::Username,
+            teammate_name_display_locked: false,
+            user_timezone: crate::mattermost::UserTimezone::default(),
+            timezone: tz.clone(),
+            collapse_category_with_unreads: false,
+            message_display: crate::settings::MessageDisplay::Clean,
+            colorize_usernames: true,
+            channel_display_mode: crate::settings::ChannelDisplayMode::Full,
+            collapse_previews: false,
+            availability_status_on_posts: true,
+            click_to_reply: true,
+            one_click_reactions_enabled: true,
+            emoji_picker_enabled: true,
+            render_emoticons_as_emoji: true,
+        };
+        let empty_statuses = HashMap::new();
+        let clean_rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &clean_display,
+            &empty_statuses,
+            &tz,
+            today,
+        );
+        assert!(clean_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post {
+                post_id,
+                compact: false,
+                colorize_username: false,
+                ..
+            } if post_id == "p1"
+        )));
+
+        let compact_colored_display = crate::settings::DisplaySettings {
+            message_display: crate::settings::MessageDisplay::Compact,
+            colorize_usernames: true,
+            ..clean_display.clone()
+        };
+        let compact_colored_rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &compact_colored_display,
+            &empty_statuses,
+            &tz,
+            today,
+        );
+        assert!(compact_colored_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post {
+                post_id,
+                compact: true,
+                colorize_username: true,
+                ..
+            } if post_id == "p1"
+        )));
+
+        let compact_plain_display = crate::settings::DisplaySettings {
+            message_display: crate::settings::MessageDisplay::Compact,
+            colorize_usernames: false,
+            ..clean_display
+        };
+        let compact_plain_rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &compact_plain_display,
+            &empty_statuses,
+            &tz,
+            today,
+        );
+        assert!(compact_plain_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post {
+                post_id,
+                compact: true,
+                colorize_username: false,
+                ..
+            } if post_id == "p1"
+        )));
+    }
+
+    #[test]
+    fn channel_stream_max_width_projects_full_and_centered_modes() {
+        assert_eq!(
+            channel_stream_max_width(crate::settings::ChannelDisplayMode::Full),
+            None
+        );
+        assert_eq!(
+            channel_stream_max_width(crate::settings::ChannelDisplayMode::Centered),
+            Some(960.0)
+        );
     }
 
     #[test]
@@ -4916,6 +5252,9 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
             collapse_category_with_unreads: false,
+            message_display: crate::settings::MessageDisplay::Clean,
+            colorize_usernames: true,
+            channel_display_mode: crate::settings::ChannelDisplayMode::Full,
             collapse_previews: false,
             availability_status_on_posts: true,
             click_to_reply: true,

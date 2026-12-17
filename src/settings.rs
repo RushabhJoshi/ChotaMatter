@@ -25,6 +25,9 @@ pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
 pub const PREF_USE_MILITARY_TIME: &str = "use_military_time";
 pub const PREF_NAME_FORMAT: &str = "name_format";
 pub const PREF_COLLAPSE_CATEGORY_WITH_UNREADS: &str = "collapse_category_with_unreads";
+pub const PREF_MESSAGE_DISPLAY: &str = "message_display";
+pub const PREF_COLORIZE_USERNAMES: &str = "colorize_usernames";
+pub const PREF_CHANNEL_DISPLAY_MODE: &str = "channel_display_mode";
 pub const PREF_COLLAPSE_PREVIEWS: &str = "collapse_previews";
 pub const PREF_AVAILABILITY_STATUS_ON_POSTS: &str = "availability_status_on_posts";
 pub const PREF_CLICK_TO_REPLY: &str = "click_to_reply";
@@ -43,6 +46,8 @@ pub enum DisplaySection {
     TeammateNameDisplay,
     Timezone,
     CollapseCategoryWithUnreads,
+    MessageDisplay,
+    ChannelDisplay,
     CollapsePreviews,
     AvailabilityStatusOnPosts,
     ClickToOpenThreads,
@@ -109,6 +114,66 @@ impl TeammateNameDisplay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageDisplay {
+    Clean,
+    Compact,
+}
+
+impl MessageDisplay {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "clean" => Some(Self::Clean),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::Clean => "Standard",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelDisplayMode {
+    Full,
+    Centered,
+}
+
+impl ChannelDisplayMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "full" => Some(Self::Full),
+            "centered" => Some(Self::Centered),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Centered => "centered",
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::Full => "Full width",
+            Self::Centered => "Fixed width, centered",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplaySettings {
     pub collapsed_reply_threads: bool,
@@ -119,6 +184,9 @@ pub struct DisplaySettings {
     pub user_timezone: UserTimezone,
     pub timezone: jiff::tz::TimeZone,
     pub collapse_category_with_unreads: bool,
+    pub message_display: MessageDisplay,
+    pub colorize_usernames: bool,
+    pub channel_display_mode: ChannelDisplayMode,
     pub collapse_previews: bool,
     pub availability_status_on_posts: bool,
     pub click_to_reply: bool,
@@ -288,6 +356,23 @@ impl DisplaySettings {
             PREF_RENDER_EMOTICONS_AS_EMOJI,
         ) != Some("false");
 
+        let message_display =
+            find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY)
+                .and_then(MessageDisplay::parse)
+                .unwrap_or(MessageDisplay::Clean);
+        let colorize_usernames = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_COLORIZE_USERNAMES,
+        ) != Some("false");
+        let channel_display_mode = find_preference(
+            preferences,
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_CHANNEL_DISPLAY_MODE,
+        )
+        .and_then(ChannelDisplayMode::parse)
+        .unwrap_or(ChannelDisplayMode::Full);
+
         Self {
             collapsed_reply_threads,
             show_collapsed_reply_threads,
@@ -297,6 +382,9 @@ impl DisplaySettings {
             user_timezone: user_timezone.clone(),
             timezone,
             collapse_category_with_unreads,
+            message_display,
+            colorize_usernames,
+            channel_display_mode,
             collapse_previews,
             availability_status_on_posts,
             click_to_reply,
@@ -312,6 +400,8 @@ impl DisplaySettings {
             DisplaySection::ClockDisplay
             | DisplaySection::Timezone
             | DisplaySection::CollapseCategoryWithUnreads
+            | DisplaySection::MessageDisplay
+            | DisplaySection::ChannelDisplay
             | DisplaySection::CollapsePreviews
             | DisplaySection::AvailabilityStatusOnPosts
             | DisplaySection::ClickToOpenThreads
@@ -351,6 +441,14 @@ impl DisplaySettings {
         } else {
             "Off"
         }
+    }
+
+    pub fn message_display_summary(&self) -> &'static str {
+        self.message_display.summary_label()
+    }
+
+    pub fn channel_display_mode_summary(&self) -> &'static str {
+        self.channel_display_mode.summary_label()
     }
 
     pub fn collapse_previews_summary(&self) -> &'static str {
@@ -415,6 +513,11 @@ pub enum DisplaySectionDraft {
     TeammateNameDisplay(TeammateNameDisplay),
     Timezone(TimezoneDraft),
     CollapseCategoryWithUnreads(bool),
+    MessageDisplay {
+        compact: bool,
+        colorize_usernames: bool,
+    },
+    ChannelDisplay(ChannelDisplayMode),
     CollapsePreviews(bool),
     AvailabilityStatusOnPosts(bool),
     ClickToOpenThreads(bool),
@@ -430,6 +533,8 @@ impl DisplaySectionDraft {
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
             Self::Timezone(_) => DisplaySection::Timezone,
             Self::CollapseCategoryWithUnreads(_) => DisplaySection::CollapseCategoryWithUnreads,
+            Self::MessageDisplay { .. } => DisplaySection::MessageDisplay,
+            Self::ChannelDisplay(_) => DisplaySection::ChannelDisplay,
             Self::CollapsePreviews(_) => DisplaySection::CollapsePreviews,
             Self::AvailabilityStatusOnPosts(_) => DisplaySection::AvailabilityStatusOnPosts,
             Self::ClickToOpenThreads(_) => DisplaySection::ClickToOpenThreads,
@@ -439,6 +544,42 @@ impl DisplaySectionDraft {
     }
 
     pub fn to_preferences(&self, user_id: &str) -> Option<Vec<Preference>> {
+        match self {
+            Self::MessageDisplay {
+                compact,
+                colorize_usernames,
+            } => {
+                return Some(vec![
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: DISPLAY_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_MESSAGE_DISPLAY.to_string(),
+                        value: if *compact {
+                            MessageDisplay::Compact.as_str()
+                        } else {
+                            MessageDisplay::Clean.as_str()
+                        }
+                        .to_string(),
+                    },
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: DISPLAY_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_COLORIZE_USERNAMES.to_string(),
+                        value: if *colorize_usernames { "true" } else { "false" }.to_string(),
+                    },
+                ]);
+            }
+            Self::ChannelDisplay(mode) => {
+                return Some(vec![Preference {
+                    user_id: user_id.to_string(),
+                    category: DISPLAY_SETTINGS_CATEGORY.to_string(),
+                    name: PREF_CHANNEL_DISPLAY_MODE.to_string(),
+                    value: mode.as_str().to_string(),
+                }]);
+            }
+            _ => {}
+        }
+
         let (name, value) = match self {
             Self::ThreadedDiscussions(enabled) => (
                 PREF_COLLAPSED_REPLY_THREADS,
@@ -453,7 +594,6 @@ impl DisplaySectionDraft {
                 PREF_COLLAPSE_PREVIEWS,
                 if *collapsed { "true" } else { "false" },
             ),
-            Self::Timezone(_) => return None,
             Self::CollapseCategoryWithUnreads(enabled) => (
                 PREF_COLLAPSE_CATEGORY_WITH_UNREADS,
                 if *enabled { "true" } else { "false" },
@@ -473,6 +613,9 @@ impl DisplaySectionDraft {
                 PREF_RENDER_EMOTICONS_AS_EMOJI,
                 if *enabled { "true" } else { "false" },
             ),
+            Self::Timezone(_) | Self::MessageDisplay { .. } | Self::ChannelDisplay(_) => {
+                return None;
+            }
         };
 
         Some(vec![Preference {
@@ -644,6 +787,13 @@ impl UserSettingsModalState {
                     resolved.collapse_category_with_unreads,
                 )
             }
+            DisplaySection::MessageDisplay => DisplaySectionDraft::MessageDisplay {
+                compact: resolved.message_display == MessageDisplay::Compact,
+                colorize_usernames: resolved.colorize_usernames,
+            },
+            DisplaySection::ChannelDisplay => {
+                DisplaySectionDraft::ChannelDisplay(resolved.channel_display_mode)
+            }
             DisplaySection::AvailabilityStatusOnPosts => {
                 DisplaySectionDraft::AvailabilityStatusOnPosts(
                     resolved.availability_status_on_posts,
@@ -805,6 +955,8 @@ fn render_setting_section(
         DisplaySection::TeammateNameDisplay => "name",
         DisplaySection::Timezone => "timezone",
         DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
+        DisplaySection::MessageDisplay => "message-display",
+        DisplaySection::ChannelDisplay => "channel-display",
         DisplaySection::CollapsePreviews => "collapse-previews",
         DisplaySection::AvailabilityStatusOnPosts => "availability",
         DisplaySection::ClickToOpenThreads => "click-to-reply",
@@ -1263,6 +1415,166 @@ pub fn render_user_settings_modal(
             None,
             modal,
             tz_controls,
+            cx,
+        ));
+    }
+
+    {
+        let (compact, colorize_usernames) = match modal.draft {
+            Some(DisplaySectionDraft::MessageDisplay {
+                compact,
+                colorize_usernames,
+            }) => (compact, colorize_usernames),
+            _ => (
+                resolved.message_display == MessageDisplay::Compact,
+                resolved.colorize_usernames,
+            ),
+        };
+        let mut options = vec![
+            render_radio_option(
+                "settings-message-display-clean",
+                MessageDisplay::Clean.summary_label(),
+                !compact,
+                move |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::MessageDisplay {
+                            compact: false,
+                            colorize_usernames,
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            render_radio_option(
+                "settings-message-display-compact",
+                MessageDisplay::Compact.summary_label(),
+                compact,
+                move |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::MessageDisplay {
+                            compact: true,
+                            colorize_usernames,
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ];
+
+        if compact {
+            options.push(
+                div()
+                    .id("settings-colorize-usernames-checkbox")
+                    .h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2p5()
+                    .pl_6()
+                    .pr_2p5()
+                    .py_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if colorize_usernames {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(cx.theme().background)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_display_settings_draft(
+                            DisplaySectionDraft::MessageDisplay {
+                                compact: true,
+                                colorize_usernames: !colorize_usernames,
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(16.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if colorize_usernames {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .when(colorize_usernames, |this| {
+                                this.bg(cx.theme().primary).child(icon(
+                                    AssetIconName::Check,
+                                    11.,
+                                    cx.theme().primary_foreground,
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .child(
+                        Label::new("Colorize usernames")
+                            .text_sm()
+                            .text_color(cx.theme().foreground),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        sections.push(render_setting_section(
+            DisplaySection::MessageDisplay,
+            "Message Display",
+            resolved.message_display_summary(),
+            "Select how messages in a channel should be laid out.",
+            None,
+            modal,
+            options,
+            cx,
+        ));
+    }
+
+    {
+        let current = match modal.draft {
+            Some(DisplaySectionDraft::ChannelDisplay(mode)) => mode,
+            _ => resolved.channel_display_mode,
+        };
+        let options = vec![
+            render_radio_option(
+                "settings-channel-display-full",
+                ChannelDisplayMode::Full.summary_label(),
+                current == ChannelDisplayMode::Full,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::ChannelDisplay(ChannelDisplayMode::Full),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            render_radio_option(
+                "settings-channel-display-centered",
+                ChannelDisplayMode::Centered.summary_label(),
+                current == ChannelDisplayMode::Centered,
+                |this, cx| {
+                    this.update_display_settings_draft(
+                        DisplaySectionDraft::ChannelDisplay(ChannelDisplayMode::Centered),
+                        cx,
+                    );
+                },
+                cx,
+            ),
+        ];
+        sections.push(render_setting_section(
+            DisplaySection::ChannelDisplay,
+            "Channel Display",
+            resolved.channel_display_mode_summary(),
+            "Select the width of the center channel.",
+            None,
+            modal,
+            options,
             cx,
         ));
     }
@@ -2172,6 +2484,184 @@ mod tests {
         assert_eq!(auto_payload.payload.use_automatic_timezone, "true");
         assert_eq!(auto_payload.payload.automatic_timezone, "Asia/Kolkata");
         modal.finish_save_ok();
+    }
+
+    #[test]
+    fn display_settings_resolve_message_and_channel_display_preferences() {
+        let defaults = resolve_test_settings(
+            &[],
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert_eq!(defaults.message_display, MessageDisplay::Clean);
+        assert!(defaults.colorize_usernames);
+        assert_eq!(defaults.channel_display_mode, ChannelDisplayMode::Full);
+
+        let custom_prefs = vec![
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY, "compact"),
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_COLORIZE_USERNAMES, "false"),
+            pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_CHANNEL_DISPLAY_MODE,
+                "centered",
+            ),
+        ];
+        let custom = resolve_test_settings(
+            &custom_prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert_eq!(custom.message_display, MessageDisplay::Compact);
+        assert!(!custom.colorize_usernames);
+        assert_eq!(custom.channel_display_mode, ChannelDisplayMode::Centered);
+
+        let invalid_prefs = vec![
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY, "unknown"),
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_COLORIZE_USERNAMES, "maybe"),
+            pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_CHANNEL_DISPLAY_MODE,
+                "narrow",
+            ),
+        ];
+        let fallback = resolve_test_settings(
+            &invalid_prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert_eq!(fallback.message_display, MessageDisplay::Clean);
+        assert!(fallback.colorize_usernames);
+        assert_eq!(fallback.channel_display_mode, ChannelDisplayMode::Full);
+    }
+
+    #[test]
+    fn save_message_display_emits_surgical_payload_and_rolls_back_on_error() {
+        let mut prefs = vec![
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "true"),
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY, "clean"),
+        ];
+        let mut user_tz = UserTimezone::default();
+        let resolved = resolve_test_settings(
+            &prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.begin_edit(DisplaySection::MessageDisplay, &resolved));
+        assert_eq!(modal.expanded_section, Some(DisplaySection::MessageDisplay));
+        assert_eq!(
+            modal.draft,
+            Some(DisplaySectionDraft::MessageDisplay {
+                compact: false,
+                colorize_usernames: true,
+            })
+        );
+
+        modal.set_draft(DisplaySectionDraft::MessageDisplay {
+            compact: true,
+            colorize_usernames: false,
+        });
+        let pending = modal
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
+            .expect("message display save should produce pending payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference save");
+        };
+        assert_eq!(pref_pending.payload.len(), 2);
+        assert_eq!(
+            pref_pending.payload,
+            vec![
+                pref(DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY, "compact"),
+                pref(DISPLAY_SETTINGS_CATEGORY, PREF_COLORIZE_USERNAMES, "false"),
+            ]
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY),
+            Some("compact")
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_COLORIZE_USERNAMES),
+            Some("false")
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY),
+            Some("clean")
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_COLORIZE_USERNAMES),
+            None
+        );
+    }
+
+    #[test]
+    fn save_channel_display_emits_surgical_payload_and_rolls_back_on_error() {
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_MESSAGE_DISPLAY,
+            "compact",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved = resolve_test_settings(
+            &prefs,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.begin_edit(DisplaySection::ChannelDisplay, &resolved));
+        assert_eq!(modal.expanded_section, Some(DisplaySection::ChannelDisplay));
+        assert_eq!(
+            modal.draft,
+            Some(DisplaySectionDraft::ChannelDisplay(
+                ChannelDisplayMode::Full
+            ))
+        );
+
+        modal.set_draft(DisplaySectionDraft::ChannelDisplay(
+            ChannelDisplayMode::Centered,
+        ));
+        let pending = modal
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
+            .expect("channel display save should produce pending payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference save");
+        };
+        assert_eq!(
+            pref_pending.payload,
+            vec![pref(
+                DISPLAY_SETTINGS_CATEGORY,
+                PREF_CHANNEL_DISPLAY_MODE,
+                "centered",
+            )]
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_CHANNEL_DISPLAY_MODE),
+            Some("centered")
+        );
+
+        modal.finish_save_err("Server 500".to_string(), &mut prefs, &mut user_tz, &pending);
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_CHANNEL_DISPLAY_MODE),
+            None
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_MESSAGE_DISPLAY),
+            Some("compact")
+        );
     }
 
     #[test]
