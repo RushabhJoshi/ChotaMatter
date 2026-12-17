@@ -440,8 +440,28 @@ pub fn date_presets(today: jiff::civil::Date) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn local_time_zone_offset_seconds() -> i32 {
-    jiff::ZonedDateTime::now().offset().seconds()
+pub fn time_zone_offset_seconds(tz: &jiff::tz::TimeZone) -> i32 {
+    jiff::Timestamp::now()
+        .to_zoned_datetime(tz.clone())
+        .offset()
+        .seconds()
+}
+
+pub fn format_search_result_timestamp(
+    create_at_ms: i64,
+    tz: &jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+    military_time: bool,
+) -> String {
+    let time_str = format_post_time(create_at_ms, tz, military_time);
+    let date_str = post_local_date(create_at_ms, tz)
+        .map(|d| format_date_separator(d, today))
+        .unwrap_or_default();
+    if date_str.is_empty() {
+        time_str
+    } else {
+        format!("{date_str} · {time_str}")
+    }
 }
 
 fn post_local_date(create_at_ms: i64, tz: &jiff::tz::TimeZone) -> Option<jiff::civil::Date> {
@@ -856,7 +876,9 @@ fn render_autocomplete_dropdown(
             prefix,
             negated,
         } => {
-            let today = jiff::ZonedDateTime::now().date();
+            let today = jiff::Timestamp::now()
+                .to_zoned_datetime(app.display_settings().timezone)
+                .date();
             let presets: Vec<_> = date_presets(today)
                 .into_iter()
                 .filter(|(label, date)| {
@@ -1065,10 +1087,8 @@ fn render_search_result_card(
         .get(&post.user_id)
         .map(|u| format!("@{}", u.username));
     let (channel_name, is_private) = channel_label_for_post(app, session, &post.channel_id);
-    let time_str = format_post_time(post.create_at, tz, military_time);
-    let date_str = post_local_date(post.create_at, tz)
-        .map(|d| format_date_separator(d, today))
-        .unwrap_or_default();
+    let formatted_timestamp =
+        format_search_result_timestamp(post.create_at, tz, today, military_time);
     let file_count = post
         .metadata
         .as_ref()
@@ -1133,7 +1153,7 @@ fn render_search_result_card(
                         ),
                 )
                 .child(
-                    Label::new(format!("{date_str} · {time_str}"))
+                    Label::new(formatted_timestamp)
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 ),
@@ -1623,9 +1643,9 @@ pub fn render_search_panel(
 ) -> impl IntoElement {
     let parsed = parse_search_query(&app.search.query);
     let active_filters = parsed.filter_tokens();
-    let tz = jiff::tz::TimeZone::system();
-    let today = jiff::ZonedDateTime::now().date();
     let display = app.display_settings();
+    let tz = &display.timezone;
+    let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
     let name_format = display.teammate_name_display.as_str();
     let military_time = display.use_military_time;
 
@@ -1872,7 +1892,7 @@ pub fn render_search_panel(
                                     session,
                                     item,
                                     idx,
-                                    &tz,
+                                    tz,
                                     today,
                                     name_format,
                                     military_time,
@@ -2120,5 +2140,49 @@ mod tests {
         assert!(matches_parsed_query(
             &p2, &q_or, &users, &channels, "u2", &tz, true
         ));
+    }
+
+    #[test]
+    fn format_search_result_timestamp_respects_user_timezone_and_clock_mode() {
+        let epoch_ms = jiff::civil::date(2026, 12, 16)
+            .at(22, 30, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let tokyo_tz = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
+
+        assert_eq!(
+            super::format_search_result_timestamp(
+                epoch_ms,
+                &ny_tz,
+                jiff::civil::date(2026, 12, 16),
+                false,
+            ),
+            "Today · 5:30 PM"
+        );
+        assert_eq!(
+            super::format_search_result_timestamp(
+                epoch_ms,
+                &tokyo_tz,
+                jiff::civil::date(2026, 12, 17),
+                true,
+            ),
+            "Today · 07:30"
+        );
+        assert_eq!(
+            super::format_search_result_timestamp(
+                epoch_ms,
+                &tokyo_tz,
+                jiff::civil::date(2026, 12, 16),
+                false,
+            ),
+            "Thursday, Dec 17 · 7:30 AM"
+        );
+
+        assert_eq!(super::time_zone_offset_seconds(&ny_tz), -18_000);
+        assert_eq!(super::time_zone_offset_seconds(&tokyo_tz), 32_400);
     }
 }

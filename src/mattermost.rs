@@ -31,6 +31,44 @@ where
     Ok(opt.unwrap_or_default().into_iter().flatten().collect())
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UserTimezone {
+    #[serde(
+        rename = "useAutomaticTimezone",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub use_automatic_timezone: String,
+    #[serde(
+        rename = "automaticTimezone",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub automatic_timezone: String,
+    #[serde(
+        rename = "manualTimezone",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub manual_timezone: String,
+}
+
+impl UserTimezone {
+    pub fn uses_automatic(&self) -> bool {
+        match self
+            .use_automatic_timezone
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "false" => false,
+            "true" => true,
+            "" => self.manual_timezone.trim().is_empty(),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct MattermostUser {
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -53,6 +91,8 @@ pub struct MattermostUser {
     pub delete_at: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub last_picture_update: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub timezone: UserTimezone,
 }
 
 impl MattermostUser {
@@ -911,6 +951,21 @@ pub fn fetch_client_license(session: &LoginSuccess) -> Result<ClientLicense, Str
 
 pub fn fetch_current_user(session: &LoginSuccess) -> Result<MattermostUser, String> {
     auth_get_json(session, "/api/v4/users/me")
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PatchUserTimezoneRequest {
+    pub timezone: UserTimezone,
+}
+
+pub fn patch_current_user_timezone(
+    session: &LoginSuccess,
+    timezone: &UserTimezone,
+) -> Result<MattermostUser, String> {
+    let body = PatchUserTimezoneRequest {
+        timezone: timezone.clone(),
+    };
+    auth_put_json(session, "/api/v4/users/me/patch", &body)
 }
 
 pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> Result<(), String> {
@@ -2836,5 +2891,60 @@ mod tests {
             .find(|i| i.channel.id == "c_dm_alice")
             .unwrap();
         assert_eq!(alice_dm.display_name, "alice");
+    }
+
+    #[test]
+    fn user_timezone_and_patch_request_roundtrip_and_handle_nulls() {
+        let user_raw = r#"{
+            "id": "u1",
+            "username": "alice",
+            "timezone": {
+                "useAutomaticTimezone": "false",
+                "automaticTimezone": "America/New_York",
+                "manualTimezone": "Asia/Tokyo"
+            }
+        }"#;
+        let user: MattermostUser =
+            serde_json::from_str(user_raw).expect("MattermostUser with timezone should parse");
+        assert_eq!(user.timezone.use_automatic_timezone, "false");
+        assert_eq!(user.timezone.automatic_timezone, "America/New_York");
+        assert_eq!(user.timezone.manual_timezone, "Asia/Tokyo");
+        assert!(!user.timezone.uses_automatic());
+
+        let user_null_tz: MattermostUser =
+            serde_json::from_str(r#"{"id": "u2", "timezone": null}"#).unwrap();
+        assert_eq!(user_null_tz.timezone, UserTimezone::default());
+        assert!(user_null_tz.timezone.uses_automatic());
+
+        let user_missing_tz: MattermostUser = serde_json::from_str(r#"{"id": "u3"}"#).unwrap();
+        assert_eq!(user_missing_tz.timezone, UserTimezone::default());
+
+        let inner_nulls: UserTimezone = serde_json::from_str(
+            r#"{"useAutomaticTimezone": null, "automaticTimezone": null, "manualTimezone": null}"#,
+        )
+        .unwrap();
+        assert_eq!(inner_nulls, UserTimezone::default());
+        assert!(inner_nulls.uses_automatic());
+
+        let manual_implied = UserTimezone {
+            use_automatic_timezone: String::new(),
+            automatic_timezone: String::new(),
+            manual_timezone: "Europe/London".to_string(),
+        };
+        assert!(!manual_implied.uses_automatic());
+
+        let patch = PatchUserTimezoneRequest {
+            timezone: UserTimezone {
+                use_automatic_timezone: "true".to_string(),
+                automatic_timezone: "Asia/Kolkata".to_string(),
+                manual_timezone: "Europe/London".to_string(),
+            },
+        };
+        let json = serde_json::to_value(&patch).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj["timezone"]["useAutomaticTimezone"], "true");
+        assert_eq!(obj["timezone"]["automaticTimezone"], "Asia/Kolkata");
+        assert_eq!(obj["timezone"]["manualTimezone"], "Europe/London");
     }
 }

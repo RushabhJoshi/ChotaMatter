@@ -100,6 +100,8 @@ pub(crate) struct LoginApp {
     pub(crate) forward_channel_filter_input: Entity<InputState>,
     pub(crate) forward_channel_filter: String,
     pub(crate) forward_comment_input: Entity<InputState>,
+    pub(crate) timezone_search_input: Entity<InputState>,
+    pub(crate) timezone_search_query: String,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
@@ -133,6 +135,9 @@ impl LoginApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search channels or people..."));
         let forward_comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add an optional message..."));
+        let timezone_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search timezones (e.g. New_York, Tokyo)...")
+        });
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -179,6 +184,11 @@ impl LoginApp {
                 &forward_channel_filter_input,
                 window,
                 Self::on_forward_filter_event,
+            ),
+            cx.subscribe_in(
+                &timezone_search_input,
+                window,
+                Self::on_timezone_search_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
@@ -233,6 +243,8 @@ impl LoginApp {
             forward_channel_filter_input,
             forward_channel_filter: String::new(),
             forward_comment_input,
+            timezone_search_input,
+            timezone_search_query: String::new(),
             user_settings_modal: None,
             search,
             toast_message: None,
@@ -520,7 +532,7 @@ impl LoginApp {
         let request = mattermost::PostSearchRequest {
             terms: terms.clone(),
             is_or_search: self.search.is_or_search,
-            time_zone_offset: search::local_time_zone_offset_seconds(),
+            time_zone_offset: search::time_zone_offset_seconds(&self.display_settings().timezone),
             include_deleted_channels: self.search.include_deleted_channels,
             page,
             per_page: search::SEARCH_PAGE_SIZE,
@@ -1024,8 +1036,15 @@ impl LoginApp {
     }
 
     pub(crate) fn display_settings(&self) -> settings::DisplaySettings {
+        let default_tz = mattermost::UserTimezone::default();
+        let user_tz = self
+            .session
+            .as_ref()
+            .map(|s| &s.user.timezone)
+            .unwrap_or(&default_tz);
         settings::DisplaySettings::resolve(
             &self.preferences,
+            user_tz,
             &self.server_client_config,
             &self.client_license,
         )
@@ -1087,15 +1106,15 @@ impl LoginApp {
         };
 
         let display = self.display_settings();
-        let tz = jiff::tz::TimeZone::system();
-        let today = jiff::ZonedDateTime::now().date();
+        let tz = &display.timezone;
+        let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
         let new_rows = chat::build_timeline_rows_with_display(
             cache,
             &item,
             &self.users_by_id,
             &session.user,
             &display,
-            &tz,
+            tz,
             today,
         );
         let new_len = new_rows.len();
@@ -1587,6 +1606,19 @@ impl LoginApp {
     ) {
         if matches!(event, InputEvent::Change) {
             self.forward_channel_filter = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_timezone_search_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change) {
+            self.timezone_search_query = state.read(cx).value().to_string();
             cx.notify();
         }
     }
@@ -2167,6 +2199,9 @@ impl LoginApp {
         self.forward_modal = None;
         self.user_settings_modal = None;
         self.forward_channel_filter.clear();
+        self.timezone_search_query.clear();
+        self.timezone_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.toast_message = None;
         self.channel_composer.clear_after_send(window, cx);
         self.thread_composer.clear_after_send(window, cx);
@@ -2757,12 +2792,19 @@ impl LoginApp {
 
                 match user_res {
                     Ok(user) => {
-                        if let Some(session) = this.session.as_mut() {
-                            session.user = user.clone();
-                        }
-                        this.users_by_id.insert(user.id.clone(), user.clone());
-                        if let Some(sidebar) = this.sidebar_data.as_mut() {
-                            sidebar.users_by_id.insert(user.id.clone(), user);
+                        let is_saving = this
+                            .user_settings_modal
+                            .as_ref()
+                            .is_some_and(|m| m.is_saving);
+                        if !is_saving {
+                            if let Some(session) = this.session.as_mut() {
+                                session.user = user.clone();
+                            }
+                            this.users_by_id.insert(user.id.clone(), user.clone());
+                            if let Some(sidebar) = this.sidebar_data.as_mut() {
+                                sidebar.users_by_id.insert(user.id.clone(), user);
+                            }
+                            this.rebuild_active_timeline(true, cx);
                         }
                     }
                     Err(err) if refresh_err.is_none() => {
@@ -2783,6 +2825,7 @@ impl LoginApp {
     pub(crate) fn close_user_settings(&mut self, cx: &mut Context<Self>) {
         if self.user_settings_modal.is_some() {
             self.user_settings_modal = None;
+            self.timezone_search_query.clear();
             cx.notify();
         }
     }
@@ -2796,6 +2839,7 @@ impl LoginApp {
         if let Some(modal) = self.user_settings_modal.as_mut()
             && modal.begin_edit(section, &resolved)
         {
+            self.timezone_search_query.clear();
             cx.notify();
         }
     }
@@ -2814,6 +2858,7 @@ impl LoginApp {
     pub(crate) fn cancel_display_settings_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
             modal.cancel_edit();
+            self.timezone_search_query.clear();
             cx.notify();
         }
     }
@@ -2823,20 +2868,59 @@ impl LoginApp {
             return;
         };
         let resolved = self.display_settings();
+        let mut user_timezone = session.user.timezone.clone();
         let Some(pending) = self.user_settings_modal.as_mut().and_then(|modal| {
-            modal.prepare_save(&session.user.id, &resolved, &mut self.preferences)
+            modal.prepare_save(
+                &session.user.id,
+                &resolved,
+                &mut self.preferences,
+                &mut user_timezone,
+            )
         }) else {
             return;
         };
 
+        if let settings::PendingSettingsSave::Timezone(_) = &pending {
+            if let Some(sess) = self.session.as_mut() {
+                sess.user.timezone = user_timezone.clone();
+            }
+            if let Some(u) = self.users_by_id.get_mut(&session.user.id) {
+                u.timezone = user_timezone.clone();
+            }
+            if let Some(sidebar) = self.sidebar_data.as_mut()
+                && let Some(u) = sidebar.users_by_id.get_mut(&session.user.id)
+            {
+                u.timezone = user_timezone;
+            }
+        }
+
         self.sync_display_preferences_to_workspace(cx);
 
         let expected_user_id = session.user.id.clone();
-        let payload = pending.payload.clone();
+        let pending_for_task = pending.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            enum SaveOutcome {
+                Preferences,
+                Timezone(mattermost::MattermostUser),
+            }
+
+            let result: Result<SaveOutcome, String> = cx
                 .background_executor()
-                .spawn(async move { mattermost::save_preferences(&session, &payload) })
+                .spawn(async move {
+                    match pending_for_task {
+                        settings::PendingSettingsSave::Preferences(pref_pending) => {
+                            mattermost::save_preferences(&session, &pref_pending.payload)?;
+                            Ok(SaveOutcome::Preferences)
+                        }
+                        settings::PendingSettingsSave::Timezone(tz_pending) => {
+                            let updated = mattermost::patch_current_user_timezone(
+                                &session,
+                                &tz_pending.payload,
+                            )?;
+                            Ok(SaveOutcome::Timezone(updated))
+                        }
+                    }
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2849,17 +2933,67 @@ impl LoginApp {
                 }
 
                 match result {
-                    Ok(()) => {
+                    Ok(SaveOutcome::Preferences) => {
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
                         }
                         cx.notify();
                     }
-                    Err(err) => {
+                    Ok(SaveOutcome::Timezone(updated_user)) => {
+                        if let Some(sess) = this.session.as_mut() {
+                            sess.user = updated_user.clone();
+                        }
+                        this.users_by_id
+                            .insert(updated_user.id.clone(), updated_user.clone());
+                        if let Some(sidebar) = this.sidebar_data.as_mut() {
+                            sidebar
+                                .users_by_id
+                                .insert(updated_user.id.clone(), updated_user);
+                        }
                         if let Some(modal) = this.user_settings_modal.as_mut() {
-                            modal.finish_save_err(err.clone(), &mut this.preferences, &pending);
+                            modal.finish_save_ok();
+                        }
+                        this.rebuild_active_timeline(true, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let mut rolled_back_tz = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.timezone.clone())
+                            .unwrap_or_default();
+                        if let Some(modal) = this.user_settings_modal.as_mut() {
+                            modal.finish_save_err(
+                                err.clone(),
+                                &mut this.preferences,
+                                &mut rolled_back_tz,
+                                &pending,
+                            );
                         } else {
-                            settings::rollback_preferences(&mut this.preferences, &pending);
+                            match &pending {
+                                settings::PendingSettingsSave::Preferences(pref_pending) => {
+                                    settings::rollback_preferences(
+                                        &mut this.preferences,
+                                        pref_pending,
+                                    );
+                                }
+                                settings::PendingSettingsSave::Timezone(tz_pending) => {
+                                    settings::rollback_timezone(&mut rolled_back_tz, tz_pending);
+                                }
+                            }
+                        }
+                        if let settings::PendingSettingsSave::Timezone(_) = &pending {
+                            if let Some(sess) = this.session.as_mut() {
+                                sess.user.timezone = rolled_back_tz.clone();
+                            }
+                            if let Some(u) = this.users_by_id.get_mut(&expected_user_id) {
+                                u.timezone = rolled_back_tz.clone();
+                            }
+                            if let Some(sidebar) = this.sidebar_data.as_mut()
+                                && let Some(u) = sidebar.users_by_id.get_mut(&expected_user_id)
+                            {
+                                u.timezone = rolled_back_tz;
+                            }
                         }
                         this.sync_display_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
@@ -3022,6 +3156,11 @@ impl LoginApp {
                 .is_focused(window)
             || self
                 .forward_comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .timezone_search_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)

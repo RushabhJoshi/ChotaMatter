@@ -1,7 +1,10 @@
+use std::sync::OnceLock;
+
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    input::Input,
     label::Label,
     scroll::ScrollableElement as _,
 };
@@ -13,7 +16,9 @@ use gpui_kit::{
 
 use crate::LoginApp;
 use crate::icons::icon;
-use crate::mattermost::{ClientLicense, Preference, ServerClientConfig, find_preference};
+use crate::mattermost::{
+    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference,
+};
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
@@ -30,6 +35,7 @@ pub enum DisplaySection {
     ThreadedDiscussions,
     ClockDisplay,
     TeammateNameDisplay,
+    Timezone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,13 +104,90 @@ pub struct DisplaySettings {
     pub use_military_time: bool,
     pub teammate_name_display: TeammateNameDisplay,
     pub teammate_name_display_locked: bool,
+    pub user_timezone: UserTimezone,
+    pub timezone: jiff::tz::TimeZone,
+}
+
+pub fn system_iana_timezone() -> String {
+    jiff::tz::TimeZone::system()
+        .iana_name()
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
+pub fn resolve_timezone(
+    user_tz: &UserTimezone,
+    system_tz: &jiff::tz::TimeZone,
+) -> jiff::tz::TimeZone {
+    if !user_tz.uses_automatic() {
+        let manual = user_tz.manual_timezone.trim();
+        if !manual.is_empty()
+            && let Ok(tz) = jiff::tz::TimeZone::get(manual)
+        {
+            return tz;
+        }
+    }
+    system_tz.clone()
+}
+
+pub fn available_iana_timezones() -> &'static [String] {
+    static ZONES: OnceLock<Vec<String>> = OnceLock::new();
+    ZONES.get_or_init(|| {
+        let mut zones: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|name| name.as_str().to_string())
+            .collect();
+        zones.sort();
+        zones.dedup();
+        zones
+    })
+}
+
+pub fn filter_iana_timezones(query: &str, limit: usize) -> Vec<&'static str> {
+    let zones = available_iana_timezones();
+    let normalized = query.trim().to_ascii_lowercase().replace(' ', "_");
+    if normalized.is_empty() {
+        return zones.iter().take(limit).map(String::as_str).collect();
+    }
+
+    let mut prefix_matches: Vec<&'static str> = Vec::new();
+    let mut substring_matches: Vec<&'static str> = Vec::new();
+
+    for zone in zones {
+        let lower = zone.to_ascii_lowercase();
+        if let Some(city) = lower.rsplit('/').next()
+            && city.starts_with(&normalized)
+        {
+            prefix_matches.push(zone.as_str());
+        } else if lower.starts_with(&normalized) {
+            prefix_matches.push(zone.as_str());
+        } else if lower.contains(&normalized) {
+            substring_matches.push(zone.as_str());
+        }
+    }
+
+    prefix_matches.extend(substring_matches);
+    prefix_matches.truncate(limit);
+    prefix_matches
 }
 
 impl DisplaySettings {
     pub fn resolve(
         preferences: &[Preference],
+        user_timezone: &UserTimezone,
         config: &ServerClientConfig,
         license: &ClientLicense,
+    ) -> Self {
+        let system_tz = jiff::tz::TimeZone::system();
+        Self::resolve_with_system_tz(preferences, user_timezone, config, license, &system_tz)
+    }
+
+    pub fn resolve_with_system_tz(
+        preferences: &[Preference],
+        user_timezone: &UserTimezone,
+        config: &ServerClientConfig,
+        license: &ClientLicense,
+        system_tz: &jiff::tz::TimeZone,
     ) -> Self {
         let crt_policy = CollapsedThreadsPolicy::from_config(&config.collapsed_threads);
         let show_collapsed_reply_threads = crt_policy.allows_user_preference();
@@ -148,19 +231,23 @@ impl DisplaySettings {
                 .unwrap_or(server_name_default)
         };
 
+        let timezone = resolve_timezone(user_timezone, system_tz);
+
         Self {
             collapsed_reply_threads,
             show_collapsed_reply_threads,
             use_military_time,
             teammate_name_display,
             teammate_name_display_locked,
+            user_timezone: user_timezone.clone(),
+            timezone,
         }
     }
 
     pub fn can_edit(&self, section: DisplaySection) -> bool {
         match section {
             DisplaySection::ThreadedDiscussions => self.show_collapsed_reply_threads,
-            DisplaySection::ClockDisplay => true,
+            DisplaySection::ClockDisplay | DisplaySection::Timezone => true,
             DisplaySection::TeammateNameDisplay => !self.teammate_name_display_locked,
         }
     }
@@ -184,6 +271,44 @@ impl DisplaySettings {
     pub fn teammate_name_display_summary(&self) -> &'static str {
         self.teammate_name_display.summary_label()
     }
+
+    pub fn timezone_summary(&self) -> String {
+        let iana = self.timezone.iana_name();
+        if self.user_timezone.uses_automatic() {
+            match iana {
+                Some(name) => format!("{name} (Automatic)"),
+                None => "System timezone (Automatic)".to_string(),
+            }
+        } else {
+            let manual = self.user_timezone.manual_timezone.trim();
+            if !manual.is_empty() {
+                manual.to_string()
+            } else {
+                iana.unwrap_or("System timezone").to_string()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimezoneDraft {
+    pub use_automatic: bool,
+    pub automatic_timezone: String,
+    pub manual_timezone: String,
+}
+
+impl TimezoneDraft {
+    pub fn to_user_timezone(&self) -> UserTimezone {
+        UserTimezone {
+            use_automatic_timezone: if self.use_automatic {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            },
+            automatic_timezone: self.automatic_timezone.clone(),
+            manual_timezone: self.manual_timezone.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +316,7 @@ pub enum DisplaySectionDraft {
     ThreadedDiscussions(bool),
     ClockDisplay(bool),
     TeammateNameDisplay(TeammateNameDisplay),
+    Timezone(TimezoneDraft),
 }
 
 impl DisplaySectionDraft {
@@ -199,10 +325,11 @@ impl DisplaySectionDraft {
             Self::ThreadedDiscussions(_) => DisplaySection::ThreadedDiscussions,
             Self::ClockDisplay(_) => DisplaySection::ClockDisplay,
             Self::TeammateNameDisplay(_) => DisplaySection::TeammateNameDisplay,
+            Self::Timezone(_) => DisplaySection::Timezone,
         }
     }
 
-    pub fn to_preferences(&self, user_id: &str) -> Vec<Preference> {
+    pub fn to_preferences(&self, user_id: &str) -> Option<Vec<Preference>> {
         let (name, value) = match self {
             Self::ThreadedDiscussions(enabled) => (
                 PREF_COLLAPSED_REPLY_THREADS,
@@ -213,14 +340,15 @@ impl DisplaySectionDraft {
                 if *military { "true" } else { "false" },
             ),
             Self::TeammateNameDisplay(fmt) => (PREF_NAME_FORMAT, fmt.as_str()),
+            Self::Timezone(_) => return None,
         };
 
-        vec![Preference {
+        Some(vec![Preference {
             user_id: user_id.to_string(),
             category: DISPLAY_SETTINGS_CATEGORY.to_string(),
             name: name.to_string(),
             value: value.to_string(),
-        }]
+        }])
     }
 }
 
@@ -276,6 +404,22 @@ pub fn rollback_preferences(preferences: &mut Vec<Preference>, pending: &Pending
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTimezoneSave {
+    pub payload: UserTimezone,
+    pub previous: UserTimezone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingSettingsSave {
+    Preferences(PendingPreferenceSave),
+    Timezone(PendingTimezoneSave),
+}
+
+pub fn rollback_timezone(user_timezone: &mut UserTimezone, pending: &PendingTimezoneSave) {
+    *user_timezone = pending.previous.clone();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSettingsModalState {
     pub active_tab: UserSettingsTab,
     pub expanded_section: Option<DisplaySection>,
@@ -318,6 +462,26 @@ impl UserSettingsModalState {
             DisplaySection::TeammateNameDisplay => {
                 DisplaySectionDraft::TeammateNameDisplay(resolved.teammate_name_display)
             }
+            DisplaySection::Timezone => {
+                let detected = system_iana_timezone();
+                let automatic_timezone = if detected.is_empty() {
+                    resolved.user_timezone.automatic_timezone.clone()
+                } else {
+                    detected
+                };
+                let manual_timezone = if !resolved.user_timezone.manual_timezone.trim().is_empty() {
+                    resolved.user_timezone.manual_timezone.clone()
+                } else if let Some(iana) = resolved.timezone.iana_name() {
+                    iana.to_string()
+                } else {
+                    "UTC".to_string()
+                };
+                DisplaySectionDraft::Timezone(TimezoneDraft {
+                    use_automatic: resolved.user_timezone.uses_automatic(),
+                    automatic_timezone,
+                    manual_timezone,
+                })
+            }
         };
 
         self.error = None;
@@ -343,7 +507,8 @@ impl UserSettingsModalState {
         user_id: &str,
         resolved: &DisplaySettings,
         preferences: &mut Vec<Preference>,
-    ) -> Option<PendingPreferenceSave> {
+        user_timezone: &mut UserTimezone,
+    ) -> Option<PendingSettingsSave> {
         if self.is_saving {
             return None;
         }
@@ -354,8 +519,19 @@ impl UserSettingsModalState {
             return None;
         }
 
-        let payload = draft.to_preferences(user_id);
-        let pending = apply_optimistic_preferences(preferences, payload);
+        let pending = match draft {
+            DisplaySectionDraft::Timezone(tz_draft) => {
+                let payload = tz_draft.to_user_timezone();
+                let previous = user_timezone.clone();
+                *user_timezone = payload.clone();
+                PendingSettingsSave::Timezone(PendingTimezoneSave { payload, previous })
+            }
+            other => {
+                let payload = other.to_preferences(user_id)?;
+                PendingSettingsSave::Preferences(apply_optimistic_preferences(preferences, payload))
+            }
+        };
+
         self.expanded_section = None;
         self.is_saving = true;
         self.error = None;
@@ -370,11 +546,19 @@ impl UserSettingsModalState {
         &mut self,
         err: String,
         preferences: &mut Vec<Preference>,
-        pending: &PendingPreferenceSave,
+        user_timezone: &mut UserTimezone,
+        pending: &PendingSettingsSave,
     ) {
         self.is_saving = false;
         self.error = Some(err);
-        rollback_preferences(preferences, pending);
+        match pending {
+            PendingSettingsSave::Preferences(pref_pending) => {
+                rollback_preferences(preferences, pref_pending);
+            }
+            PendingSettingsSave::Timezone(tz_pending) => {
+                rollback_timezone(user_timezone, tz_pending);
+            }
+        }
     }
 }
 
@@ -450,6 +634,7 @@ fn render_setting_section(
         DisplaySection::ThreadedDiscussions => "crt",
         DisplaySection::ClockDisplay => "clock",
         DisplaySection::TeammateNameDisplay => "name",
+        DisplaySection::Timezone => "timezone",
     };
 
     if !is_expanded {
@@ -718,6 +903,195 @@ pub fn render_user_settings_modal(
         ));
     }
 
+    {
+        let tz_draft = match &modal.draft {
+            Some(DisplaySectionDraft::Timezone(draft)) => draft.clone(),
+            _ => TimezoneDraft {
+                use_automatic: resolved.user_timezone.uses_automatic(),
+                automatic_timezone: system_iana_timezone(),
+                manual_timezone: resolved.user_timezone.manual_timezone.clone(),
+            },
+        };
+        let detected_label = if tz_draft.automatic_timezone.trim().is_empty() {
+            "System timezone".to_string()
+        } else {
+            tz_draft.automatic_timezone.clone()
+        };
+
+        let mut tz_controls: Vec<AnyElement> = Vec::new();
+
+        let toggle_draft = tz_draft.clone();
+        tz_controls.push(
+            div()
+                .id("settings-tz-auto-checkbox")
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2p5()
+                .py_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if tz_draft.use_automatic {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .bg(cx.theme().background)
+                .cursor_pointer()
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut next = toggle_draft.clone();
+                    next.use_automatic = !next.use_automatic;
+                    if !next.use_automatic && next.manual_timezone.trim().is_empty() {
+                        next.manual_timezone = if !next.automatic_timezone.trim().is_empty() {
+                            next.automatic_timezone.clone()
+                        } else {
+                            "UTC".to_string()
+                        };
+                    }
+                    this.update_display_settings_draft(DisplaySectionDraft::Timezone(next), cx);
+                }))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(if tz_draft.use_automatic {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .when(tz_draft.use_automatic, |this| {
+                                    this.bg(cx.theme().primary).child(icon(
+                                        AssetIconName::Check,
+                                        11.,
+                                        cx.theme().primary_foreground,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            Label::new("Set automatically")
+                                .text_sm()
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+                .child(
+                    Label::new(format!("Detected: {detected_label}"))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element(),
+        );
+
+        if tz_draft.use_automatic {
+            tz_controls.push(
+                Label::new(format!(
+                    "Using your operating system timezone ({detected_label})."
+                ))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+            );
+        } else {
+            let matches = filter_iana_timezones(&app.timezone_search_query, 60);
+            let selected_display = if tz_draft.manual_timezone.trim().is_empty() {
+                "None".to_string()
+            } else {
+                tz_draft.manual_timezone.clone()
+            };
+            tz_controls.push(
+                Label::new(format!("Selected: {selected_display}"))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().foreground)
+                    .into_any_element(),
+            );
+            tz_controls.push(
+                Input::new(&app.timezone_search_input)
+                    .small()
+                    .into_any_element(),
+            );
+            tz_controls.push(
+                div()
+                    .id("settings-tz-list")
+                    .v_flex()
+                    .w_full()
+                    .max_h(px(180.))
+                    .overflow_y_scrollbar()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .p_1()
+                    .gap_0p5()
+                    .when(matches.is_empty(), |this| {
+                        this.child(
+                            div().p_2().child(
+                                Label::new("No matching timezones")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                        )
+                    })
+                    .children(matches.into_iter().map(|tz_name| {
+                        let is_selected = tz_draft.manual_timezone == tz_name;
+                        let mut next_draft = tz_draft.clone();
+                        next_draft.manual_timezone = tz_name.to_string();
+                        div()
+                            .id(SharedString::from(format!("settings-tz-opt-{tz_name}")))
+                            .h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_selected, |s| s.bg(cx.theme().accent))
+                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                            .child(
+                                Label::new(tz_name.to_string())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .when(is_selected, |this| {
+                                this.child(icon(AssetIconName::Check, 13., cx.theme().primary, cx))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_display_settings_draft(
+                                    DisplaySectionDraft::Timezone(next_draft.clone()),
+                                    cx,
+                                );
+                            }))
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let summary = resolved.timezone_summary();
+        sections.push(render_setting_section(
+            DisplaySection::Timezone,
+            "Timezone",
+            &summary,
+            "Select the timezone used for timestamps and date separators.",
+            None,
+            modal,
+            tz_controls,
+            cx,
+        ));
+    }
+
     div()
         .id("user-settings-modal-backdrop")
         .absolute()
@@ -907,7 +1281,7 @@ pub fn render_user_settings_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mattermost::{ClientLicense, Preference, ServerClientConfig};
+    use crate::mattermost::{ClientLicense, Preference, ServerClientConfig, UserTimezone};
 
     fn pref(category: &str, name: &str, value: &str) -> Preference {
         Preference {
@@ -918,9 +1292,17 @@ mod tests {
         }
     }
 
+    fn resolve_test_settings(
+        preferences: &[Preference],
+        config: &ServerClientConfig,
+        license: &ClientLicense,
+    ) -> DisplaySettings {
+        DisplaySettings::resolve(preferences, &UserTimezone::default(), config, license)
+    }
+
     #[test]
     fn display_settings_resolve_defaults_and_user_preferences() {
-        let resolved_default = DisplaySettings::resolve(
+        let resolved_default = resolve_test_settings(
             &[],
             &ServerClientConfig::default(),
             &ClientLicense::default(),
@@ -943,7 +1325,7 @@ mod tests {
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "true"),
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_NAME_FORMAT, "full_name"),
         ];
-        let resolved_custom = DisplaySettings::resolve(
+        let resolved_custom = resolve_test_settings(
             &prefs,
             &ServerClientConfig::default(),
             &ClientLicense::default(),
@@ -975,7 +1357,7 @@ mod tests {
             ..Default::default()
         };
         let resolved_disabled =
-            DisplaySettings::resolve(&on_pref, &disabled, &ClientLicense::default());
+            resolve_test_settings(&on_pref, &disabled, &ClientLicense::default());
         assert!(!resolved_disabled.show_collapsed_reply_threads);
         assert!(!resolved_disabled.collapsed_reply_threads);
 
@@ -984,7 +1366,7 @@ mod tests {
             ..Default::default()
         };
         let resolved_always_on =
-            DisplaySettings::resolve(&off_pref, &always_on, &ClientLicense::default());
+            resolve_test_settings(&off_pref, &always_on, &ClientLicense::default());
         assert!(!resolved_always_on.show_collapsed_reply_threads);
         assert!(resolved_always_on.collapsed_reply_threads);
 
@@ -993,12 +1375,12 @@ mod tests {
             ..Default::default()
         };
         let resolved_default_on_unset =
-            DisplaySettings::resolve(&[], &default_on, &ClientLicense::default());
+            resolve_test_settings(&[], &default_on, &ClientLicense::default());
         assert!(resolved_default_on_unset.show_collapsed_reply_threads);
         assert!(resolved_default_on_unset.collapsed_reply_threads);
 
         let resolved_default_on_off =
-            DisplaySettings::resolve(&off_pref, &default_on, &ClientLicense::default());
+            resolve_test_settings(&off_pref, &default_on, &ClientLicense::default());
         assert!(resolved_default_on_off.show_collapsed_reply_threads);
         assert!(!resolved_default_on_off.collapsed_reply_threads);
 
@@ -1007,12 +1389,12 @@ mod tests {
             ..Default::default()
         };
         let resolved_default_off_unset =
-            DisplaySettings::resolve(&[], &default_off, &ClientLicense::default());
+            resolve_test_settings(&[], &default_off, &ClientLicense::default());
         assert!(resolved_default_off_unset.show_collapsed_reply_threads);
         assert!(!resolved_default_off_unset.collapsed_reply_threads);
 
         let resolved_default_off_on =
-            DisplaySettings::resolve(&on_pref, &default_off, &ClientLicense::default());
+            resolve_test_settings(&on_pref, &default_off, &ClientLicense::default());
         assert!(resolved_default_off_on.show_collapsed_reply_threads);
         assert!(resolved_default_off_on.collapsed_reply_threads);
     }
@@ -1032,7 +1414,7 @@ mod tests {
 
         // Server default applies when user has no preference.
         let resolved_server_default =
-            DisplaySettings::resolve(&[], &config, &ClientLicense::default());
+            resolve_test_settings(&[], &config, &ClientLicense::default());
         assert_eq!(
             resolved_server_default.teammate_name_display,
             TeammateNameDisplay::NicknameFullName
@@ -1041,7 +1423,7 @@ mod tests {
         assert!(!resolved_server_default.teammate_name_display_locked);
 
         let resolved_unlocked_user =
-            DisplaySettings::resolve(&user_pref, &config, &ClientLicense::default());
+            resolve_test_settings(&user_pref, &config, &ClientLicense::default());
         assert!(!resolved_unlocked_user.teammate_name_display_locked);
         assert_eq!(
             resolved_unlocked_user.teammate_name_display,
@@ -1053,7 +1435,7 @@ mod tests {
             is_licensed: "true".to_string(),
             lock_teammate_name_display: "true".to_string(),
         };
-        let resolved_locked = DisplaySettings::resolve(&user_pref, &config, &locked_license);
+        let resolved_locked = resolve_test_settings(&user_pref, &config, &locked_license);
         assert!(resolved_locked.teammate_name_display_locked);
         assert_eq!(
             resolved_locked.teammate_name_display,
@@ -1063,7 +1445,7 @@ mod tests {
 
     #[test]
     fn user_settings_modal_single_section_draft_and_immediate_revert() {
-        let resolved = DisplaySettings::resolve(
+        let resolved = resolve_test_settings(
             &[],
             &ServerClientConfig::default(),
             &ClientLicense::default(),
@@ -1115,7 +1497,7 @@ mod tests {
             is_licensed: "true".to_string(),
             lock_teammate_name_display: "true".to_string(),
         };
-        let resolved = DisplaySettings::resolve(&[], &hidden_crt, &locked_license);
+        let resolved = resolve_test_settings(&[], &hidden_crt, &locked_license);
 
         let mut modal = UserSettingsModalState::open();
         assert!(!modal.begin_edit(DisplaySection::ThreadedDiscussions, &resolved));
@@ -1134,7 +1516,8 @@ mod tests {
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "false"),
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_NAME_FORMAT, "username"),
         ];
-        let resolved = DisplaySettings::resolve(
+        let mut user_tz = UserTimezone::default();
+        let resolved = resolve_test_settings(
             &prefs,
             &ServerClientConfig::default(),
             &ClientLicense::default(),
@@ -1146,11 +1529,14 @@ mod tests {
         modal.set_draft(DisplaySectionDraft::ClockDisplay(true));
 
         let pending = modal
-            .prepare_save("u1", &resolved, &mut prefs)
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
             .expect("save should produce pending payload");
-        assert_eq!(pending.payload.len(), 1);
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
         assert_eq!(
-            pending.payload[0],
+            pref_pending.payload[0],
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "true")
         );
         // Optimistic update applied immediately, section collapsed, saving true.
@@ -1181,7 +1567,12 @@ mod tests {
         );
 
         // API error rolls back to previous value and records error.
-        modal.finish_save_err("Server rejected".to_string(), &mut prefs, &pending);
+        modal.finish_save_err(
+            "Server rejected".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
         assert!(!modal.is_saving);
         assert_eq!(modal.error.as_deref(), Some("Server rejected"));
         assert_eq!(
@@ -1194,7 +1585,7 @@ mod tests {
         assert_eq!(prefs.len(), 3);
 
         // Saving a previously absent key inserts it optimistically and rollback removes it.
-        let resolved_after = DisplaySettings::resolve(
+        let resolved_after = resolve_test_settings(
             &prefs,
             &ServerClientConfig::default(),
             &ClientLicense::default(),
@@ -1202,10 +1593,13 @@ mod tests {
         assert!(modal.begin_edit(DisplaySection::ThreadedDiscussions, &resolved_after));
         modal.set_draft(DisplaySectionDraft::ThreadedDiscussions(true));
         let pending_crt = modal
-            .prepare_save("u1", &resolved_after, &mut prefs)
+            .prepare_save("u1", &resolved_after, &mut prefs, &mut user_tz)
             .expect("CRT save should produce pending payload");
+        let PendingSettingsSave::Preferences(crt_pending) = &pending_crt else {
+            panic!("expected preference save");
+        };
         assert_eq!(
-            pending_crt.payload,
+            crt_pending.payload,
             vec![pref(
                 DISPLAY_SETTINGS_CATEGORY,
                 PREF_COLLAPSED_REPLY_THREADS,
@@ -1213,7 +1607,12 @@ mod tests {
             )]
         );
         assert_eq!(prefs.len(), 4);
-        modal.finish_save_err("Network error".to_string(), &mut prefs, &pending_crt);
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending_crt,
+        );
         assert_eq!(prefs.len(), 3);
         assert!(!prefs.iter().any(|p| p.name == PREF_COLLAPSED_REPLY_THREADS));
 
@@ -1223,10 +1622,13 @@ mod tests {
             TeammateNameDisplay::FullName,
         ));
         let pending_name = modal
-            .prepare_save("u1", &resolved_after, &mut prefs)
+            .prepare_save("u1", &resolved_after, &mut prefs, &mut user_tz)
             .expect("Name format save should produce pending payload");
+        let PendingSettingsSave::Preferences(name_pending) = &pending_name else {
+            panic!("expected preference save");
+        };
         assert_eq!(
-            pending_name.payload,
+            name_pending.payload,
             vec![pref(
                 DISPLAY_SETTINGS_CATEGORY,
                 PREF_NAME_FORMAT,
@@ -1235,5 +1637,162 @@ mod tests {
         );
         modal.finish_save_ok();
         assert!(!modal.is_saving);
+    }
+
+    #[test]
+    fn resolve_timezone_handles_automatic_manual_and_unrecognized_fallback() {
+        let system_tz = jiff::tz::TimeZone::get("America/Los_Angeles").unwrap();
+
+        let auto_tz = crate::mattermost::UserTimezone {
+            use_automatic_timezone: "true".to_string(),
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "Asia/Tokyo".to_string(),
+        };
+        assert_eq!(resolve_timezone(&auto_tz, &system_tz), system_tz);
+
+        let manual_valid = crate::mattermost::UserTimezone {
+            use_automatic_timezone: "false".to_string(),
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "Asia/Tokyo".to_string(),
+        };
+        assert_eq!(
+            resolve_timezone(&manual_valid, &system_tz),
+            jiff::tz::TimeZone::get("Asia/Tokyo").unwrap()
+        );
+
+        let manual_invalid = crate::mattermost::UserTimezone {
+            use_automatic_timezone: "false".to_string(),
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "Mars/Olympus".to_string(),
+        };
+        assert_eq!(resolve_timezone(&manual_invalid, &system_tz), system_tz);
+
+        let manual_empty = crate::mattermost::UserTimezone {
+            use_automatic_timezone: "false".to_string(),
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: String::new(),
+        };
+        assert_eq!(resolve_timezone(&manual_empty, &system_tz), system_tz);
+
+        let default_resolved = DisplaySettings::resolve_with_system_tz(
+            &[],
+            &crate::mattermost::UserTimezone::default(),
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+            &system_tz,
+        );
+        assert_eq!(default_resolved.timezone, system_tz);
+        assert!(default_resolved.timezone_summary().ends_with("(Automatic)"));
+    }
+
+    #[test]
+    fn filter_iana_timezones_matches_case_insensitively_and_normalizes_spaces() {
+        let all = available_iana_timezones();
+        assert!(!all.is_empty());
+        assert!(all.iter().any(|z| z == "UTC"));
+        assert!(all.iter().any(|z| z == "America/New_York"));
+
+        let ny = filter_iana_timezones("new york", 20);
+        assert!(ny.contains(&"America/New_York"));
+
+        let tokyo = filter_iana_timezones("tokyo", 20);
+        assert!(tokyo.contains(&"Asia/Tokyo"));
+
+        let limited = filter_iana_timezones("", 5);
+        assert_eq!(limited.len(), 5);
+    }
+
+    #[test]
+    fn save_timezone_section_applies_optimistically_and_rolls_back_on_error() {
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+            "false",
+        )];
+        let mut user_tz = UserTimezone {
+            use_automatic_timezone: "true".to_string(),
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "UTC".to_string(),
+        };
+        let resolved = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.begin_edit(DisplaySection::Timezone, &resolved));
+        modal.set_draft(DisplaySectionDraft::Timezone(TimezoneDraft {
+            use_automatic: false,
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "Europe/London".to_string(),
+        }));
+        modal.cancel_edit();
+        assert!(user_tz.uses_automatic());
+        assert_eq!(user_tz.manual_timezone, "UTC");
+
+        // Re-open, select manual Europe/London, and prepare_save.
+        assert!(modal.begin_edit(DisplaySection::Timezone, &resolved));
+        modal.set_draft(DisplaySectionDraft::Timezone(TimezoneDraft {
+            use_automatic: false,
+            automatic_timezone: "America/Los_Angeles".to_string(),
+            manual_timezone: "Europe/London".to_string(),
+        }));
+        let pending = modal
+            .prepare_save("u1", &resolved, &mut prefs, &mut user_tz)
+            .expect("timezone save should produce pending patch");
+        let PendingSettingsSave::Timezone(tz_pending) = &pending else {
+            panic!("expected timezone pending save");
+        };
+        assert_eq!(
+            tz_pending.payload,
+            UserTimezone {
+                use_automatic_timezone: "false".to_string(),
+                automatic_timezone: "America/Los_Angeles".to_string(),
+                manual_timezone: "Europe/London".to_string(),
+            }
+        );
+        // Optimistic update applied immediately, preferences untouched.
+        assert!(!user_tz.uses_automatic());
+        assert_eq!(user_tz.manual_timezone, "Europe/London");
+        assert_eq!(prefs.len(), 1);
+        assert!(modal.is_saving);
+
+        // API error rolls back user_timezone.
+        modal.finish_save_err(
+            "Patch rejected".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Patch rejected"));
+        assert!(user_tz.uses_automatic());
+        assert_eq!(user_tz.manual_timezone, "UTC");
+
+        // Saving automatic emits useAutomaticTimezone = "true".
+        let resolved_auto = DisplaySettings::resolve(
+            &prefs,
+            &user_tz,
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        assert!(modal.begin_edit(DisplaySection::Timezone, &resolved_auto));
+        modal.set_draft(DisplaySectionDraft::Timezone(TimezoneDraft {
+            use_automatic: true,
+            automatic_timezone: "Asia/Kolkata".to_string(),
+            manual_timezone: "UTC".to_string(),
+        }));
+        let pending_auto = modal
+            .prepare_save("u1", &resolved_auto, &mut prefs, &mut user_tz)
+            .expect("automatic timezone save should produce pending patch");
+        let PendingSettingsSave::Timezone(auto_payload) = &pending_auto else {
+            panic!("expected timezone pending save");
+        };
+        assert_eq!(auto_payload.payload.use_automatic_timezone, "true");
+        assert_eq!(auto_payload.payload.automatic_timezone, "Asia/Kolkata");
+        modal.finish_save_ok();
     }
 }

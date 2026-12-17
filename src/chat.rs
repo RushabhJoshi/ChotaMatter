@@ -2455,8 +2455,8 @@ fn render_thread_panel(
     channel_title: &str,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
-    let tz = jiff::tz::TimeZone::system();
     let display = app.display_settings();
+    let tz = &display.timezone;
     let name_format = display.teammate_name_display.as_str();
     let military_time = display.use_military_time;
     let root_post_id = thread.root_post_id.clone();
@@ -2472,7 +2472,7 @@ fn render_thread_panel(
         }
         let (author_name, author_initials, author_is_bot) =
             resolve_post_author(post, &app.users_by_id, name_format);
-        let timestamp = format_post_time(post.create_at, &tz, military_time);
+        let timestamp = format_post_time(post.create_at, tz, military_time);
         let short_timestamp = timestamp
             .split_whitespace()
             .next()
@@ -2926,10 +2926,9 @@ pub fn render_chat_session(
         .into_any_element()
 }
 
-fn compute_remind_timestamps() -> Vec<(&'static str, i64)> {
-    let zoned = jiff::ZonedDateTime::now();
+fn compute_remind_timestamps(tz: &jiff::tz::TimeZone) -> Vec<(&'static str, i64)> {
+    let zoned = jiff::Timestamp::now().to_zoned_datetime(tz.clone());
     let now_secs = zoned.timestamp().as_second();
-    let tz = jiff::tz::TimeZone::system();
 
     let tomorrow_9am = zoned
         .date()
@@ -2952,7 +2951,7 @@ fn compute_remind_timestamps() -> Vec<(&'static str, i64)> {
         .date()
         .checked_add(jiff::Span::new().days(days_until_monday))
         .ok()
-        .and_then(|d| d.at(9, 0, 0, 0).to_zoned_datetime(tz).ok())
+        .and_then(|d| d.at(9, 0, 0, 0).to_zoned_datetime(tz.clone()).ok())
         .map(|z| z.timestamp().as_second())
         .unwrap_or(now_secs + 7 * 86_400);
 
@@ -3174,7 +3173,7 @@ pub fn render_post_overlay(
             let pid_back = post_id.clone();
             let rkey_back = row_key.clone();
             let ch_back = channel_id.clone();
-            let options = compute_remind_timestamps();
+            let options = compute_remind_timestamps(&app.display_settings().timezone);
 
             div()
                 .id("post-remind-dropdown")
@@ -4131,6 +4130,8 @@ mod tests {
             use_military_time: true,
             teammate_name_display: crate::settings::TeammateNameDisplay::Username,
             teammate_name_display_locked: false,
+            user_timezone: crate::mattermost::UserTimezone::default(),
+            timezone: tz.clone(),
         };
 
         let rows = build_timeline_rows_with_display(
@@ -4151,6 +4152,86 @@ mod tests {
                 timestamp,
                 ..
             } if post_id == "root" && author_name == "alice" && timestamp == "16:05"
+        )));
+    }
+
+    #[test]
+    fn build_timeline_rows_with_display_formats_dates_and_times_in_user_timezone() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut users = HashMap::new();
+        users.insert(me.id.clone(), me.clone());
+
+        // 2026-12-16 22:30:00 UTC
+        let epoch_ms = jiff::civil::date(2026, 12, 16)
+            .at(22, 30, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert(
+            "p1".into(),
+            sample_post("p1", "u_me", epoch_ms, "Cross-day"),
+        );
+
+        let cache = ChannelChatCache {
+            chronological_ids: vec!["p1".into()],
+            posts_by_id,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let ny_display = crate::settings::DisplaySettings {
+            collapsed_reply_threads: false,
+            show_collapsed_reply_threads: true,
+            use_military_time: false,
+            teammate_name_display: crate::settings::TeammateNameDisplay::Username,
+            teammate_name_display_locked: false,
+            user_timezone: crate::mattermost::UserTimezone::default(),
+            timezone: ny_tz.clone(),
+        };
+        let ny_rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &ny_display,
+            &ny_tz,
+            jiff::civil::date(2026, 12, 16),
+        );
+        assert!(ny_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::DateSeparator { label } if label == "Today"
+        )));
+        assert!(ny_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post { post_id, timestamp, .. } if post_id == "p1" && timestamp == "5:30 PM"
+        )));
+
+        let tokyo_tz = jiff::tz::TimeZone::get("Asia/Tokyo").unwrap();
+        let tokyo_display = crate::settings::DisplaySettings {
+            use_military_time: true,
+            timezone: tokyo_tz.clone(),
+            ..ny_display
+        };
+        let tokyo_rows = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &tokyo_display,
+            &tokyo_tz,
+            jiff::civil::date(2026, 12, 17),
+        );
+        assert!(tokyo_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::DateSeparator { label } if label == "Today"
+        )));
+        assert!(tokyo_rows.iter().any(|r| matches!(
+            r,
+            TimelineRow::Post { post_id, timestamp, .. } if post_id == "p1" && timestamp == "07:30"
         )));
     }
 }
