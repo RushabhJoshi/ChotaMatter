@@ -415,6 +415,19 @@ pub enum PendingSettingsSave {
     Timezone(PendingTimezoneSave),
 }
 
+impl PendingSettingsSave {
+    pub fn rollback(&self, preferences: &mut Vec<Preference>, user_timezone: &mut UserTimezone) {
+        match self {
+            Self::Preferences(pref_pending) => {
+                rollback_preferences(preferences, pref_pending);
+            }
+            Self::Timezone(tz_pending) => {
+                rollback_timezone(user_timezone, tz_pending);
+            }
+        }
+    }
+}
+
 pub fn rollback_timezone(user_timezone: &mut UserTimezone, pending: &PendingTimezoneSave) {
     *user_timezone = pending.previous.clone();
 }
@@ -551,14 +564,7 @@ impl UserSettingsModalState {
     ) {
         self.is_saving = false;
         self.error = Some(err);
-        match pending {
-            PendingSettingsSave::Preferences(pref_pending) => {
-                rollback_preferences(preferences, pref_pending);
-            }
-            PendingSettingsSave::Timezone(tz_pending) => {
-                rollback_timezone(user_timezone, tz_pending);
-            }
-        }
+        pending.rollback(preferences, user_timezone);
     }
 }
 
@@ -693,8 +699,8 @@ fn render_setting_section(
                         .small()
                         .ghost()
                         .label("Edit")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.edit_display_settings_section(section, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_display_settings_section(section, Some(window), cx);
                         })),
                 )
             })
@@ -734,8 +740,8 @@ fn render_setting_section(
                         .primary()
                         .disabled(modal.is_saving)
                         .label(if modal.is_saving { "Saving..." } else { "Save" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_display_settings_section(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_display_settings_section(Some(window), cx);
                         })),
                 )
                 .child(
@@ -744,8 +750,8 @@ fn render_setting_section(
                         .ghost()
                         .disabled(modal.is_saving)
                         .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cancel_display_settings_edit(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_display_settings_edit(Some(window), cx);
                         })),
                 ),
         )
@@ -1102,8 +1108,8 @@ pub fn render_user_settings_modal(
         .bg(rgba(0x00000066))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_user_settings(cx);
+            cx.listener(|this, _, window, cx| {
+                this.close_user_settings(Some(window), cx);
             }),
         )
         .child(
@@ -1167,8 +1173,8 @@ pub fn render_user_settings_modal(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_user_settings(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_user_settings(Some(window), cx);
                                 })),
                         ),
                 )

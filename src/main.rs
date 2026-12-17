@@ -2797,13 +2797,7 @@ impl LoginApp {
                             .as_ref()
                             .is_some_and(|m| m.is_saving);
                         if !is_saving {
-                            if let Some(session) = this.session.as_mut() {
-                                session.user = user.clone();
-                            }
-                            this.users_by_id.insert(user.id.clone(), user.clone());
-                            if let Some(sidebar) = this.sidebar_data.as_mut() {
-                                sidebar.users_by_id.insert(user.id.clone(), user);
-                            }
+                            this.apply_updated_user(user);
                             this.rebuild_active_timeline(true, cx);
                         }
                     }
@@ -2822,10 +2816,50 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn close_user_settings(&mut self, cx: &mut Context<Self>) {
+    fn clear_timezone_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.timezone_search_query.clear();
+        if let Some(window) = window {
+            self.timezone_search_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    fn apply_user_timezone(&mut self, user_id: &str, timezone: mattermost::UserTimezone) {
+        if let Some(sess) = self.session.as_mut()
+            && sess.user.id == user_id
+        {
+            sess.user.timezone = timezone.clone();
+        }
+        if let Some(u) = self.users_by_id.get_mut(user_id) {
+            u.timezone = timezone.clone();
+        }
+        if let Some(sidebar) = self.sidebar_data.as_mut()
+            && let Some(u) = sidebar.users_by_id.get_mut(user_id)
+        {
+            u.timezone = timezone;
+        }
+    }
+
+    fn apply_updated_user(&mut self, user: mattermost::MattermostUser) {
+        if let Some(sess) = self.session.as_mut()
+            && sess.user.id == user.id
+        {
+            sess.user = user.clone();
+        }
+        self.users_by_id.insert(user.id.clone(), user.clone());
+        if let Some(sidebar) = self.sidebar_data.as_mut() {
+            sidebar.users_by_id.insert(user.id.clone(), user);
+        }
+    }
+
+    pub(crate) fn close_user_settings(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if self.user_settings_modal.is_some() {
             self.user_settings_modal = None;
-            self.timezone_search_query.clear();
+            self.clear_timezone_search(window, cx);
             cx.notify();
         }
     }
@@ -2833,13 +2867,14 @@ impl LoginApp {
     pub(crate) fn edit_display_settings_section(
         &mut self,
         section: settings::DisplaySection,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let resolved = self.display_settings();
         if let Some(modal) = self.user_settings_modal.as_mut()
             && modal.begin_edit(section, &resolved)
         {
-            self.timezone_search_query.clear();
+            self.clear_timezone_search(window, cx);
             cx.notify();
         }
     }
@@ -2855,15 +2890,23 @@ impl LoginApp {
         }
     }
 
-    pub(crate) fn cancel_display_settings_edit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_display_settings_edit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
             modal.cancel_edit();
-            self.timezone_search_query.clear();
+            self.clear_timezone_search(window, cx);
             cx.notify();
         }
     }
 
-    pub(crate) fn save_display_settings_section(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_display_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -2880,18 +2923,9 @@ impl LoginApp {
             return;
         };
 
+        self.clear_timezone_search(window, cx);
         if let settings::PendingSettingsSave::Timezone(_) = &pending {
-            if let Some(sess) = self.session.as_mut() {
-                sess.user.timezone = user_timezone.clone();
-            }
-            if let Some(u) = self.users_by_id.get_mut(&session.user.id) {
-                u.timezone = user_timezone.clone();
-            }
-            if let Some(sidebar) = self.sidebar_data.as_mut()
-                && let Some(u) = sidebar.users_by_id.get_mut(&session.user.id)
-            {
-                u.timezone = user_timezone;
-            }
+            self.apply_user_timezone(&session.user.id, user_timezone);
         }
 
         self.sync_display_preferences_to_workspace(cx);
@@ -2940,16 +2974,7 @@ impl LoginApp {
                         cx.notify();
                     }
                     Ok(SaveOutcome::Timezone(updated_user)) => {
-                        if let Some(sess) = this.session.as_mut() {
-                            sess.user = updated_user.clone();
-                        }
-                        this.users_by_id
-                            .insert(updated_user.id.clone(), updated_user.clone());
-                        if let Some(sidebar) = this.sidebar_data.as_mut() {
-                            sidebar
-                                .users_by_id
-                                .insert(updated_user.id.clone(), updated_user);
-                        }
+                        this.apply_updated_user(updated_user);
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
                         }
@@ -2970,30 +2995,10 @@ impl LoginApp {
                                 &pending,
                             );
                         } else {
-                            match &pending {
-                                settings::PendingSettingsSave::Preferences(pref_pending) => {
-                                    settings::rollback_preferences(
-                                        &mut this.preferences,
-                                        pref_pending,
-                                    );
-                                }
-                                settings::PendingSettingsSave::Timezone(tz_pending) => {
-                                    settings::rollback_timezone(&mut rolled_back_tz, tz_pending);
-                                }
-                            }
+                            pending.rollback(&mut this.preferences, &mut rolled_back_tz);
                         }
                         if let settings::PendingSettingsSave::Timezone(_) = &pending {
-                            if let Some(sess) = this.session.as_mut() {
-                                sess.user.timezone = rolled_back_tz.clone();
-                            }
-                            if let Some(u) = this.users_by_id.get_mut(&expected_user_id) {
-                                u.timezone = rolled_back_tz.clone();
-                            }
-                            if let Some(sidebar) = this.sidebar_data.as_mut()
-                                && let Some(u) = sidebar.users_by_id.get_mut(&expected_user_id)
-                            {
-                                u.timezone = rolled_back_tz;
-                            }
+                            this.apply_user_timezone(&expected_user_id, rolled_back_tz);
                         }
                         this.sync_display_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
@@ -3393,7 +3398,7 @@ impl Render for LoginApp {
                 let ks = &event.keystroke;
                 if this.user_settings_modal.is_some() {
                     if ks.key == "escape" {
-                        this.close_user_settings(cx);
+                        this.close_user_settings(Some(window), cx);
                     }
                     return;
                 }
