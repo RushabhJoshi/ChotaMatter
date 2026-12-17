@@ -23,6 +23,9 @@ use mattermost::{
     build_sidebar_sections,
 };
 
+const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+
 #[derive(Clone)]
 pub(crate) enum AvatarState {
     Loading,
@@ -233,19 +236,13 @@ impl LoginApp {
         app
     }
 
-    fn apply_authenticated_session(
-        &mut self,
-        session: LoginSuccess,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_authenticated_session(&mut self, session: LoginSuccess, cx: &mut Context<Self>) {
         let user_id = session.user.id.clone();
         self.error_message = None;
         self.session = Some(session);
         self.sidebar_loading = true;
         self.sidebar_error = None;
         self.ensure_avatar_loaded(&user_id, cx);
-        window.resize(size(px(1200.0), px(780.0)));
         self.load_initial_workspace(cx);
     }
 
@@ -297,7 +294,7 @@ impl LoginApp {
                                 eprintln!("Warning: failed to load session from OS keyring: {err}");
                             }
                             RestoreOutcome::Restored(session) => {
-                                this.apply_authenticated_session(session, window, cx);
+                                this.apply_authenticated_session(session, cx);
                             }
                             RestoreOutcome::Failed { server_url, error } => {
                                 this.server_input.update(cx, |state, cx| {
@@ -616,7 +613,7 @@ impl LoginApp {
                     .spawn(async move { mattermost::login(&server_url, &login_id, &password) })
                     .await;
 
-                let _ = cx.update(|window, cx| {
+                let _ = cx.update(|_window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_loading = false;
                         match result {
@@ -635,7 +632,7 @@ impl LoginApp {
                                         })
                                         .detach();
                                 }
-                                this.apply_authenticated_session(session, window, cx);
+                                this.apply_authenticated_session(session, cx);
                             }
                             Err(err) => {
                                 this.error_message = Some(err.into());
@@ -2123,7 +2120,6 @@ impl LoginApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        window.resize(size(px(520.0), px(580.0)));
         cx.notify();
     }
 
@@ -3216,7 +3212,11 @@ fn main() {
     application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
 
-        let bounds = Bounds::centered(None, size(px(520.0), px(580.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+            cx,
+        );
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
