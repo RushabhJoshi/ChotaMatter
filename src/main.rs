@@ -81,6 +81,7 @@ pub(crate) struct LoginApp {
     pub(crate) avatars: HashMap<String, AvatarState>,
     pub(crate) file_previews: HashMap<String, AvatarState>,
     pub(crate) image_preview_overrides: HashMap<String, bool>,
+    pub(crate) in_flight_status_fetches: HashSet<String>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
@@ -222,6 +223,7 @@ impl LoginApp {
             avatars: HashMap::new(),
             file_previews: HashMap::new(),
             image_preview_overrides: HashMap::new(),
+            in_flight_status_fetches: HashSet::new(),
             active_timeline: Arc::new(Vec::new()),
             message_scroller,
             thread_scroller: ScrollHandle::new(),
@@ -564,7 +566,14 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
+                        let author_ids: Vec<String> = payload
+                            .post_list
+                            .posts
+                            .values()
+                            .map(|p| p.user_id.clone())
+                            .collect();
                         this.merge_users(users, cx);
+                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
                         let post_list = payload.post_list;
                         let returned_count = post_list.order.len();
                         let mut new_items = Vec::with_capacity(returned_count);
@@ -1130,6 +1139,63 @@ impl LoginApp {
         self.ensure_avatars_loaded(user_ids_to_load, cx);
     }
 
+    fn ensure_user_statuses_loaded<'a>(
+        &mut self,
+        user_ids: impl IntoIterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let empty_statuses = HashMap::new();
+        let known_statuses = self
+            .sidebar_data
+            .as_ref()
+            .map(|d| &d.statuses_by_user_id)
+            .unwrap_or(&empty_statuses);
+        let missing = mattermost::collect_missing_status_user_ids(
+            user_ids,
+            known_statuses,
+            &self.in_flight_status_fetches,
+        );
+        if missing.is_empty() {
+            return;
+        }
+        for id in &missing {
+            self.in_flight_status_fetches.insert(id.clone());
+        }
+        cx.spawn(async move |this, cx| {
+            let fetch_ids = missing.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_user_statuses(&session, &fetch_ids) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for id in &missing {
+                    this.in_flight_status_fetches.remove(id);
+                }
+                if let Ok(statuses) = result
+                    && let Some(sidebar) = this.sidebar_data.as_mut()
+                {
+                    let mut changed = false;
+                    for st in statuses {
+                        let prev = sidebar
+                            .statuses_by_user_id
+                            .insert(st.user_id, st.status.clone());
+                        if prev.as_deref() != Some(st.status.as_str()) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn display_settings(&self) -> settings::DisplaySettings {
         let default_tz = mattermost::UserTimezone::default();
         let user_tz = self
@@ -1203,12 +1269,19 @@ impl LoginApp {
         let display = self.display_settings();
         let tz = &display.timezone;
         let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
+        let empty_statuses = HashMap::new();
+        let statuses_by_user_id = self
+            .sidebar_data
+            .as_ref()
+            .map(|d| &d.statuses_by_user_id)
+            .unwrap_or(&empty_statuses);
         let new_rows = chat::build_timeline_rows_with_display(
             cache,
             &item,
             &self.users_by_id,
             &session.user,
             &display,
+            statuses_by_user_id,
             tz,
             today,
         );
@@ -1385,7 +1458,14 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
+                        let author_ids: Vec<String> = payload
+                            .post_list
+                            .posts
+                            .values()
+                            .map(|p| p.user_id.clone())
+                            .collect();
                         this.merge_users(users, cx);
+                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
                         let cache = this.chat_caches.entry(channel_id.clone()).or_default();
                         if is_older_page {
                             cache.is_loading_older = false;
@@ -1484,7 +1564,14 @@ impl LoginApp {
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
+                        let author_ids: Vec<String> = payload
+                            .post_list
+                            .posts
+                            .values()
+                            .map(|p| p.user_id.clone())
+                            .collect();
                         this.merge_users(users, cx);
+                        this.ensure_user_statuses_loaded(author_ids.iter().map(String::as_str), cx);
                         let reply_count = payload
                             .post_list
                             .posts
@@ -2314,6 +2401,7 @@ impl LoginApp {
         self.avatars.clear();
         self.file_previews.clear();
         self.image_preview_overrides.clear();
+        self.in_flight_status_fetches.clear();
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;

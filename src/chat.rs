@@ -127,6 +127,7 @@ pub enum TimelineRow {
         author_name: String,
         author_initials: String,
         author_is_bot: bool,
+        author_status: Option<String>,
         timestamp: String,
         short_timestamp: String,
         consecutive: bool,
@@ -577,6 +578,24 @@ fn build_channel_intro(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+pub fn resolve_post_author_status(
+    user_id: &str,
+    author_is_bot: bool,
+    availability_status_on_posts: bool,
+    statuses_by_user_id: &HashMap<String, String>,
+) -> Option<String> {
+    if !availability_status_on_posts || author_is_bot {
+        return None;
+    }
+    Some(
+        statuses_by_user_id
+            .get(user_id)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "offline".to_string()),
+    )
+}
+
 pub fn build_timeline_rows_with_tz(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
@@ -589,6 +608,7 @@ pub fn build_timeline_rows_with_tz(
     let crt_enabled = is_crt_enabled(preferences);
     let name_format = teammate_name_display(preferences);
     let military_time = use_military_time(preferences);
+    let empty_statuses = HashMap::new();
     build_timeline_rows_core(
         cache,
         item,
@@ -597,17 +617,21 @@ pub fn build_timeline_rows_with_tz(
         crt_enabled,
         name_format,
         military_time,
+        true,
+        &empty_statuses,
         tz,
         today,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_timeline_rows_with_display(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
     users_by_id: &HashMap<String, MattermostUser>,
     current_user: &MattermostUser,
     display: &crate::settings::DisplaySettings,
+    statuses_by_user_id: &HashMap<String, String>,
     tz: &jiff::tz::TimeZone,
     today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
@@ -619,6 +643,8 @@ pub fn build_timeline_rows_with_display(
         display.collapsed_reply_threads,
         display.teammate_name_display.as_str(),
         display.use_military_time,
+        display.availability_status_on_posts,
+        statuses_by_user_id,
         tz,
         today,
     )
@@ -633,6 +659,8 @@ fn build_timeline_rows_core(
     crt_enabled: bool,
     name_format: &str,
     military_time: bool,
+    availability_status_on_posts: bool,
+    statuses_by_user_id: &HashMap<String, String>,
     tz: &jiff::tz::TimeZone,
     today: jiff::civil::Date,
 ) -> Vec<TimelineRow> {
@@ -764,6 +792,13 @@ fn build_timeline_rows_core(
             .unwrap_or(&timestamp)
             .to_string();
 
+        let author_status = resolve_post_author_status(
+            &post.user_id,
+            author_is_bot,
+            availability_status_on_posts,
+            statuses_by_user_id,
+        );
+
         rows.push(TimelineRow::Post {
             post_id: post.id.clone(),
             root_id: post.root_id.clone(),
@@ -771,6 +806,7 @@ fn build_timeline_rows_core(
             author_name,
             author_initials,
             author_is_bot,
+            author_status,
             timestamp,
             short_timestamp,
             consecutive,
@@ -1974,6 +2010,7 @@ fn render_post_row_element(
     author_initials: &str,
     author_avatar: Option<Arc<gpui_kit::Image>>,
     author_is_bot: bool,
+    author_status: Option<&str>,
     timestamp: &str,
     short_timestamp: &str,
     consecutive: bool,
@@ -2086,6 +2123,7 @@ fn render_post_row_element(
                 .when(!consecutive, |this| {
                     this.pt_0p5().child(
                         div()
+                            .relative()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2104,6 +2142,19 @@ fn render_post_row_element(
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
                                     .into_any_element()
+                            })
+                            .when_some(author_status, |this, status| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(-1.))
+                                        .bottom(px(-1.))
+                                        .size(px(10.))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(cx.theme().background)
+                                        .bg(status_color(status)),
+                                )
                             }),
                     )
                 })
@@ -2595,6 +2646,7 @@ fn render_timeline_row(
             author_name,
             author_initials,
             author_is_bot,
+            author_status,
             timestamp,
             short_timestamp,
             consecutive,
@@ -2623,6 +2675,7 @@ fn render_timeline_row(
                 author_initials,
                 author_avatar,
                 *author_is_bot,
+                author_status.as_deref(),
                 timestamp,
                 short_timestamp,
                 *consecutive,
@@ -2692,6 +2745,18 @@ fn render_thread_panel(
         let thread_post_id = format!("thread-{}", post.id);
         let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
         let author_avatar = app.avatar_image(&post.user_id);
+        let empty_statuses = HashMap::new();
+        let statuses_by_user_id = app
+            .sidebar_data
+            .as_ref()
+            .map(|d| &d.statuses_by_user_id)
+            .unwrap_or(&empty_statuses);
+        let author_status = resolve_post_author_status(
+            &post.user_id,
+            author_is_bot,
+            display.availability_status_on_posts,
+            statuses_by_user_id,
+        );
         post_elements.push(render_post_row_element(
             &post.id,
             &format!("thread:{}", post.id),
@@ -2702,6 +2767,7 @@ fn render_thread_panel(
             &author_initials,
             author_avatar,
             author_is_bot,
+            author_status.as_deref(),
             &timestamp,
             &short_timestamp,
             false,
@@ -4333,14 +4399,17 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: tz.clone(),
             collapse_previews: false,
+            availability_status_on_posts: true,
         };
 
+        let statuses = HashMap::new();
         let rows = build_timeline_rows_with_display(
             &cache,
             &sample_item(),
             &users,
             &me,
             &display,
+            &statuses,
             &tz,
             today,
         );
@@ -4393,13 +4462,16 @@ mod tests {
             user_timezone: crate::mattermost::UserTimezone::default(),
             timezone: ny_tz.clone(),
             collapse_previews: false,
+            availability_status_on_posts: true,
         };
+        let empty_statuses = HashMap::new();
         let ny_rows = build_timeline_rows_with_display(
             &cache,
             &sample_item(),
             &users,
             &me,
             &ny_display,
+            &empty_statuses,
             &ny_tz,
             jiff::civil::date(2026, 12, 16),
         );
@@ -4424,6 +4496,7 @@ mod tests {
             &users,
             &me,
             &tokyo_display,
+            &empty_statuses,
             &tokyo_tz,
             jiff::civil::date(2026, 12, 17),
         );
@@ -4451,5 +4524,116 @@ mod tests {
         assert_eq!(bounded_image_preview_size(400, 1200), (100.0, 300.0));
         assert_eq!(bounded_image_preview_size(200, 150), (200.0, 150.0));
         assert_eq!(bounded_image_preview_size(0, 0), (320.0, 180.0));
+    }
+
+    #[test]
+    fn build_timeline_rows_with_display_resolves_author_presence_when_enabled() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let today = jiff::civil::date(2026, 12, 16);
+        let me = sample_user("u_me", "me", "Me", "User");
+        let alice = sample_user("u_alice", "alice", "Alice", "Smith");
+        let bob = sample_user("u_bob", "bob", "Bob", "Jones");
+        let carol = sample_user("u_carol", "carol", "Carol", "Lee");
+        let mut bot = sample_user("u_bot", "bot", "Bot", "User");
+        bot.is_bot = true;
+
+        let mut users = HashMap::new();
+        users.insert(me.id.clone(), me.clone());
+        users.insert(alice.id.clone(), alice.clone());
+        users.insert(bob.id.clone(), bob.clone());
+        users.insert(carol.id.clone(), carol.clone());
+        users.insert(bot.id.clone(), bot.clone());
+
+        let t0 = jiff::civil::date(2026, 12, 16)
+            .at(10, 0, 0, 0)
+            .to_zoned_datetime(tz.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("p1".into(), sample_post("p1", "u_alice", t0, "hi"));
+        posts_by_id.insert("p2".into(), sample_post("p2", "u_bob", t0 + 1000, "yo"));
+        posts_by_id.insert("p3".into(), sample_post("p3", "u_carol", t0 + 2000, "hey"));
+        posts_by_id.insert(
+            "p4".into(),
+            sample_post("p4", "u_unknown", t0 + 3000, "offline"),
+        );
+        posts_by_id.insert("p5".into(), sample_post("p5", "u_bot", t0 + 4000, "beep"));
+
+        let cache = ChannelChatCache {
+            chronological_ids: vec![
+                "p1".into(),
+                "p2".into(),
+                "p3".into(),
+                "p4".into(),
+                "p5".into(),
+            ],
+            posts_by_id,
+            has_loaded_once: true,
+            ..Default::default()
+        };
+
+        let mut statuses = HashMap::new();
+        statuses.insert("u_alice".into(), "online".into());
+        statuses.insert("u_bob".into(), "dnd".into());
+        statuses.insert("u_carol".into(), "away".into());
+        statuses.insert("u_bot".into(), "online".into());
+
+        let display_on = crate::settings::DisplaySettings {
+            collapsed_reply_threads: false,
+            show_collapsed_reply_threads: true,
+            use_military_time: false,
+            teammate_name_display: crate::settings::TeammateNameDisplay::Username,
+            teammate_name_display_locked: false,
+            user_timezone: crate::mattermost::UserTimezone::default(),
+            timezone: tz.clone(),
+            collapse_previews: false,
+            availability_status_on_posts: true,
+        };
+
+        let rows_on = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &display_on,
+            &statuses,
+            &tz,
+            today,
+        );
+        let status_for = |rows: &[TimelineRow], target_id: &str| -> Option<String> {
+            rows.iter().find_map(|r| match r {
+                TimelineRow::Post {
+                    post_id,
+                    author_status,
+                    ..
+                } if post_id == target_id => author_status.clone(),
+                _ => None,
+            })
+        };
+        assert_eq!(status_for(&rows_on, "p1").as_deref(), Some("online"));
+        assert_eq!(status_for(&rows_on, "p2").as_deref(), Some("dnd"));
+        assert_eq!(status_for(&rows_on, "p3").as_deref(), Some("away"));
+        assert_eq!(status_for(&rows_on, "p4").as_deref(), Some("offline"));
+        assert_eq!(status_for(&rows_on, "p5"), None);
+
+        let display_off = crate::settings::DisplaySettings {
+            availability_status_on_posts: false,
+            ..display_on
+        };
+        let rows_off = build_timeline_rows_with_display(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &display_off,
+            &statuses,
+            &tz,
+            today,
+        );
+        for id in ["p1", "p2", "p3", "p4", "p5"] {
+            assert_eq!(status_for(&rows_off, id), None);
+        }
     }
 }
