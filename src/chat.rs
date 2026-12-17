@@ -22,10 +22,11 @@ use crate::composer::{
 use crate::icons::{icon, icon_filled, render_avatar_image};
 use crate::mattermost::{
     ChannelPostsPayload, ChannelStats, FileInfo, LoginSuccess, MattermostUser, MessageAttachment,
-    Post, PostPriorityMetadata, Preference, SidebarChannelItem, SidebarChannelKind,
-    build_sidebar_sections_with_display, is_crt_enabled, is_image_file, is_post_saved,
-    teammate_name_display, use_military_time,
+    Post, PostPriorityMetadata, SidebarChannelItem, SidebarChannelKind,
+    build_sidebar_sections_with_display, is_image_file, is_post_saved,
 };
+#[cfg(test)]
+use crate::mattermost::{Preference, is_crt_enabled, teammate_name_display, use_military_time};
 use crate::sidebar::{GOLD_STAR, status_color};
 
 const POST_COLLAPSE_TIMEOUT_MS: i64 = 300_000;
@@ -652,6 +653,7 @@ struct TimelineBuildOptions<'a> {
     today: jiff::civil::Date,
 }
 
+#[cfg(test)]
 pub fn build_timeline_rows_with_tz(
     cache: &ChannelChatCache,
     item: &SidebarChannelItem,
