@@ -1699,6 +1699,7 @@ pub fn render_user_settings_modal(
         .id("user-settings-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
@@ -1723,6 +1724,7 @@ pub fn render_user_settings_modal(
                 .border_color(cx.theme().border)
                 .shadow_lg()
                 .overflow_hidden()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1867,12 +1869,12 @@ pub fn render_user_settings_modal(
                                 })
                                 .child(
                                     div()
-                                        .id("user-settings-display-scroll")
                                         .v_flex()
                                         .flex_1()
                                         .min_h_0()
                                         .w_full()
                                         .overflow_y_scrollbar()
+                                        .id("user-settings-display-scroll")
                                         .children(sections),
                                 ),
                         ),
