@@ -3984,16 +3984,18 @@ pub fn render_chat_session(
                 this.child(crate::search::render_search_panel(app, session, cx))
             }
             crate::search::RhsMode::Thread => {
-                if let Some(thread) = app
-                    .active_thread
-                    .as_ref()
-                    .filter(|t| t.channel_id == channel_id)
-                {
+                if let Some(thread) = app.active_thread.as_ref() {
+                    let thread_channel_title = if thread.channel_id == channel_id {
+                        item.display_name.clone()
+                    } else {
+                        crate::search::channel_label_for_post(app, session, &thread.channel_id)
+                            .channel_name
+                    };
                     this.child(render_thread_panel(
                         app,
                         session,
                         thread,
-                        &item.display_name,
+                        &thread_channel_title,
                         cx,
                     ))
                 } else {
