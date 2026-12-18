@@ -520,6 +520,13 @@ pub(crate) fn project_section_visibility<'a>(
     }
 }
 
+/// Returns `true` when the "Mark as Read" action should appear in the Unreads Category header.
+pub fn should_show_mark_all_read(section: &SidebarSection, filter_query: &str) -> bool {
+    section.category_type == UNREADS_CATEGORY_TYPE
+        && !section.items.is_empty()
+        && filter_query.trim().is_empty()
+}
+
 fn render_section(
     app: &LoginApp,
     section: &SidebarSection,
@@ -530,6 +537,7 @@ fn render_section(
 ) -> impl IntoElement {
     let category_id = section.category_id.clone();
     let is_unreads_section = section.category_type == UNREADS_CATEGORY_TYPE;
+    let show_mark_all_read = should_show_mark_all_read(section, &app.filter_query);
     let total_count = section.items.len();
 
     let projection = project_section_visibility(
@@ -655,6 +663,33 @@ fn render_section(
                         )
                     },
                 )
+                .when(show_mark_all_read, |this| {
+                    let unread_channel_ids: Vec<String> = section
+                        .items
+                        .iter()
+                        .map(|item| item.channel.id.clone())
+                        .collect();
+                    this.child(
+                        div()
+                            .id("unreads-mark-as-read-btn")
+                            .h_flex()
+                            .items_center()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
+                            .child(
+                                Label::new("Mark as Read")
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgba(SIDEBAR_TEXT)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mark_all_unreads_read(unread_channel_ids.clone(), cx);
+                            })),
+                    )
+                })
                 .when(!is_unreads_section, |this| {
                     this.on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_category_collapsed(category_id.clone(), cx);
@@ -937,8 +972,10 @@ pub fn render_workspace(
 
 #[cfg(test)]
 mod tests {
-    use super::project_section_visibility;
-    use crate::mattermost::{Channel, SidebarChannelItem, SidebarChannelKind, SidebarSection};
+    use super::{project_section_visibility, should_show_mark_all_read};
+    use crate::mattermost::{
+        Channel, SidebarChannelItem, SidebarChannelKind, SidebarSection, UNREADS_CATEGORY_TYPE,
+    };
 
     fn sample_channel_item(
         id: &str,
@@ -1054,5 +1091,37 @@ mod tests {
         assert!(!proj.has_hidden_unreads);
         assert_eq!(proj.hidden_mentions, 0);
         assert!(!proj.hidden_has_urgent);
+    }
+
+    #[test]
+    fn should_show_mark_all_read_only_for_non_empty_unreads_without_search_query() {
+        let unreads = SidebarSection {
+            category_id: "unreads".to_string(),
+            category_type: UNREADS_CATEGORY_TYPE.to_string(),
+            title: "Unreads".to_string(),
+            collapsed: false,
+            muted: false,
+            items: vec![sample_channel_item("c_unread", true, 1, false)],
+        };
+        assert!(should_show_mark_all_read(&unreads, ""));
+        assert!(should_show_mark_all_read(&unreads, "   "));
+        assert!(!should_show_mark_all_read(&unreads, "gen"));
+        assert!(!should_show_mark_all_read(&unreads, " gen "));
+
+        let empty_unreads = SidebarSection {
+            items: Vec::new(),
+            ..unreads
+        };
+        assert!(!should_show_mark_all_read(&empty_unreads, ""));
+
+        let regular = SidebarSection {
+            category_id: "cat_ch".to_string(),
+            category_type: "channels".to_string(),
+            title: "Channels".to_string(),
+            collapsed: false,
+            muted: false,
+            items: vec![sample_channel_item("c_unread", true, 1, false)],
+        };
+        assert!(!should_show_mark_all_read(&regular, ""));
     }
 }
