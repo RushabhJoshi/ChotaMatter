@@ -95,6 +95,8 @@ pub struct MattermostUser {
     pub last_picture_update: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub timezone: UserTimezone,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub notify_props: HashMap<String, String>,
 }
 
 impl MattermostUser {
@@ -256,8 +258,26 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ChannelNotifyProps {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mark_unread: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub push: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub email: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_sound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_notification_sound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_threads: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub push_threads: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ignore_channel_mentions: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel_auto_follow_threads: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -368,6 +388,36 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub enable_join_leave_message_by_default: String,
+    #[serde(
+        rename = "SendPushNotifications",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub send_push_notifications: String,
+    #[serde(
+        rename = "SendEmailNotifications",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub send_email_notifications: String,
+    #[serde(
+        rename = "EnableEmailBatching",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_email_batching: String,
+    #[serde(
+        rename = "ExperimentalEnableAutomaticReplies",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub experimental_enable_automatic_replies: String,
+    #[serde(
+        rename = "BuildEnterpriseReady",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub build_enterprise_ready: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -384,6 +434,20 @@ pub struct ClientLicense {
         deserialize_with = "deserialize_null_default"
     )]
     pub lock_teammate_name_display: String,
+    #[serde(
+        rename = "SkuShortName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub sku_short_name: String,
+}
+
+impl ClientLicense {
+    /// Returns `true` when the server is unlicensed or on the Starter/Free SKU,
+    /// matching upstream Mattermost's `isEnterpriseOrSKUStarterFree` check.
+    pub fn is_enterprise_or_sku_starter_free(&self) -> bool {
+        self.is_licensed != "true" || self.sku_short_name.eq_ignore_ascii_case("starter")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -1026,6 +1090,40 @@ pub fn patch_current_user_timezone(
 ) -> Result<MattermostUser, String> {
     let body = PatchUserTimezoneRequest {
         timezone: timezone.clone(),
+    };
+    auth_put_json(session, "/api/v4/users/me/patch", &body)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PatchUserNotifyPropsRequest {
+    pub notify_props: HashMap<String, String>,
+}
+
+/// Overwrites only `updates` in `existing`, preserving all other keys (such as
+/// `calls_mobile_*`, `push_*`, and unknown server/plugin keys).
+pub fn merge_notify_props(
+    existing: &HashMap<String, String>,
+    updates: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut merged = existing.clone();
+    for (key, value) in updates {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged
+}
+
+/// Safely updates `notify_props` via read-modify-write:
+/// 1. Re-fetches `GET /api/v4/users/me` so concurrent edits / unknown keys aren't lost.
+/// 2. Overwrites only the edited section's owned keys in the freshly fetched map.
+/// 3. Sends the complete merged map via `PUT /api/v4/users/me/patch`.
+pub fn patch_current_user_notify_props(
+    session: &LoginSuccess,
+    updates: &[(String, String)],
+) -> Result<MattermostUser, String> {
+    let fresh_user = fetch_current_user(session)?;
+    let merged = merge_notify_props(&fresh_user.notify_props, updates);
+    let body = PatchUserNotifyPropsRequest {
+        notify_props: merged,
     };
     auth_put_json(session, "/api/v4/users/me/patch", &body)
 }
@@ -2775,6 +2873,7 @@ mod tests {
                 mention_count: 0,
                 notify_props: ChannelNotifyProps {
                     mark_unread: "mention".into(),
+                    ..ChannelNotifyProps::default()
                 },
                 ..Default::default()
             },
@@ -4344,5 +4443,203 @@ mod tests {
             .map(|i| i.channel.id.as_str())
             .collect();
         assert_eq!(unread_ids, HashSet::from(["c_dm_0", "c_dm_1"]));
+    }
+
+    #[test]
+    fn mattermost_user_notify_props_deserializes_handles_nulls_and_preserves_unknown_keys() {
+        let raw = r#"{
+            "id": "u1",
+            "username": "alice",
+            "notify_props": {
+                "desktop": "mention",
+                "push": "all",
+                "push_status": "away",
+                "calls_mobile_sound": "true",
+                "custom_plugin_key": "custom_val"
+            }
+        }"#;
+        let user: MattermostUser = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            user.notify_props.get("desktop").map(String::as_str),
+            Some("mention")
+        );
+        assert_eq!(
+            user.notify_props.get("push").map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            user.notify_props.get("push_status").map(String::as_str),
+            Some("away")
+        );
+        assert_eq!(
+            user.notify_props
+                .get("calls_mobile_sound")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            user.notify_props
+                .get("custom_plugin_key")
+                .map(String::as_str),
+            Some("custom_val")
+        );
+
+        let roundtrip: MattermostUser =
+            serde_json::from_str(&serde_json::to_string(&user).unwrap()).unwrap();
+        assert_eq!(roundtrip.notify_props, user.notify_props);
+
+        let null_props: MattermostUser =
+            serde_json::from_str(r#"{"id": "u2", "notify_props": null}"#).unwrap();
+        assert!(null_props.notify_props.is_empty());
+
+        let missing_props: MattermostUser = serde_json::from_str(r#"{"id": "u3"}"#).unwrap();
+        assert!(missing_props.notify_props.is_empty());
+    }
+
+    #[test]
+    fn channel_notify_props_deserializes_all_notification_fields_and_handles_nulls() {
+        let raw = r#"{
+            "mark_unread": "mention",
+            "desktop": "all",
+            "push": "none",
+            "email": "default",
+            "desktop_sound": "off",
+            "desktop_notification_sound": "Bing",
+            "desktop_threads": "all",
+            "push_threads": "mention",
+            "ignore_channel_mentions": "on",
+            "channel_auto_follow_threads": "on"
+        }"#;
+        let props: ChannelNotifyProps = serde_json::from_str(raw).unwrap();
+        assert_eq!(props.mark_unread, "mention");
+        assert_eq!(props.desktop, "all");
+        assert_eq!(props.push, "none");
+        assert_eq!(props.email, "default");
+        assert_eq!(props.desktop_sound, "off");
+        assert_eq!(props.desktop_notification_sound, "Bing");
+        assert_eq!(props.desktop_threads, "all");
+        assert_eq!(props.push_threads, "mention");
+        assert_eq!(props.ignore_channel_mentions, "on");
+        assert_eq!(props.channel_auto_follow_threads, "on");
+
+        let nulls: ChannelNotifyProps = serde_json::from_str(
+            r#"{
+                "mark_unread": null,
+                "desktop": null,
+                "push": null,
+                "email": null,
+                "desktop_sound": null,
+                "desktop_notification_sound": null,
+                "desktop_threads": null,
+                "push_threads": null,
+                "ignore_channel_mentions": null,
+                "channel_auto_follow_threads": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(nulls.mark_unread, "");
+        assert_eq!(nulls.desktop, "");
+        assert_eq!(nulls.channel_auto_follow_threads, "");
+
+        let empty: ChannelNotifyProps = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.mark_unread, "");
+        assert_eq!(empty.desktop, "");
+    }
+
+    #[test]
+    fn server_client_config_and_license_notification_flags_and_sku_helper() {
+        let config_raw = r#"{
+            "SendPushNotifications": "true",
+            "SendEmailNotifications": "true",
+            "EnableEmailBatching": "false",
+            "ExperimentalEnableAutomaticReplies": "true",
+            "BuildEnterpriseReady": "true"
+        }"#;
+        let config: ServerClientConfig = serde_json::from_str(config_raw).unwrap();
+        assert_eq!(config.send_push_notifications, "true");
+        assert_eq!(config.send_email_notifications, "true");
+        assert_eq!(config.enable_email_batching, "false");
+        assert_eq!(config.experimental_enable_automatic_replies, "true");
+        assert_eq!(config.build_enterprise_ready, "true");
+
+        let config_nulls: ServerClientConfig = serde_json::from_str(
+            r#"{
+                "SendPushNotifications": null,
+                "SendEmailNotifications": null,
+                "EnableEmailBatching": null,
+                "ExperimentalEnableAutomaticReplies": null,
+                "BuildEnterpriseReady": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config_nulls, ServerClientConfig::default());
+
+        let license_starter: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "starter"}"#).unwrap();
+        assert_eq!(license_starter.sku_short_name, "starter");
+        assert!(license_starter.is_enterprise_or_sku_starter_free());
+
+        let license_unlicensed: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "false", "SkuShortName": null}"#).unwrap();
+        assert!(license_unlicensed.is_enterprise_or_sku_starter_free());
+        assert!(ClientLicense::default().is_enterprise_or_sku_starter_free());
+
+        let license_pro: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "professional"}"#)
+                .unwrap();
+        assert!(!license_pro.is_enterprise_or_sku_starter_free());
+
+        let license_ent: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "enterprise"}"#)
+                .unwrap();
+        assert!(!license_ent.is_enterprise_or_sku_starter_free());
+    }
+
+    #[test]
+    fn merge_notify_props_overwrites_owned_keys_and_preserves_unknown_keys() {
+        let mut existing = HashMap::new();
+        existing.insert("desktop".to_string(), "all".to_string());
+        existing.insert("desktop_sound".to_string(), "true".to_string());
+        existing.insert("push".to_string(), "mention".to_string());
+        existing.insert("push_status".to_string(), "online".to_string());
+        existing.insert("calls_mobile_sound".to_string(), "true".to_string());
+        existing.insert("unknown_custom_key".to_string(), "keep_me".to_string());
+
+        let updates = vec![
+            ("desktop".to_string(), "mention".to_string()),
+            ("mention_keys".to_string(), "alice,@here".to_string()),
+        ];
+
+        let merged = merge_notify_props(&existing, &updates);
+        assert_eq!(merged.get("desktop").map(String::as_str), Some("mention"));
+        assert_eq!(
+            merged.get("mention_keys").map(String::as_str),
+            Some("alice,@here")
+        );
+        assert_eq!(
+            merged.get("desktop_sound").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(merged.get("push").map(String::as_str), Some("mention"));
+        assert_eq!(
+            merged.get("push_status").map(String::as_str),
+            Some("online")
+        );
+        assert_eq!(
+            merged.get("calls_mobile_sound").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            merged.get("unknown_custom_key").map(String::as_str),
+            Some("keep_me")
+        );
+
+        let req = PatchUserNotifyPropsRequest {
+            notify_props: merged.clone(),
+        };
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert_eq!(encoded["notify_props"]["desktop"], "mention");
+        assert_eq!(encoded["notify_props"]["calls_mobile_sound"], "true");
+        assert_eq!(encoded["notify_props"]["unknown_custom_key"], "keep_me");
     }
 }
