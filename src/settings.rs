@@ -50,6 +50,15 @@ pub const PREF_FORMATTING: &str = "formatting";
 pub const PREF_JOIN_LEAVE: &str = "join_leave";
 pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
 
+pub const NOTIFICATIONS_CATEGORY: &str = "notifications";
+pub const PREF_EMAIL_INTERVAL: &str = "email_interval";
+pub const EMAIL_INTERVAL_IMMEDIATE: u64 = 30;
+pub const EMAIL_INTERVAL_FIFTEEN_MINUTES: u64 = 900;
+pub const EMAIL_INTERVAL_HOUR: u64 = 3600;
+pub const EMAIL_INTERVAL_NEVER: u64 = 0;
+pub const DEFAULT_AUTO_RESPONDER_MESSAGE: &str =
+    "Hello, I am out of office and unable to respond to messages.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
     Notifications,
@@ -111,6 +120,10 @@ pub enum AdvancedSection {
 pub enum NotificationSection {
     DesktopAndMobile,
     DesktopSounds,
+    Email,
+    AutoFollowChannelMentions,
+    ReplyNotifications,
+    AutomaticReplies,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +229,62 @@ impl PushStatusLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyNotificationLevel {
+    Any,
+    Root,
+    Never,
+}
+
+impl ReplyNotificationLevel {
+    pub fn from_prop(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("any") => Self::Any,
+            Some("root") => Self::Root,
+            _ => Self::Never,
+        }
+    }
+
+    pub fn as_prop(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Root => "root",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => {
+                "Trigger notifications on messages in reply threads that I start or participate in"
+            }
+            Self::Root => "Trigger notifications on messages in threads that I start",
+            Self::Never => {
+                "Do not trigger notifications on messages in reply threads unless I'm mentioned"
+            }
+        }
+    }
+}
+
+pub fn normalize_email_interval(
+    email_enabled: bool,
+    enable_email_batching: bool,
+    raw_interval: Option<&str>,
+) -> u64 {
+    if !email_enabled {
+        return EMAIL_INTERVAL_NEVER;
+    }
+    if !enable_email_batching {
+        return EMAIL_INTERVAL_IMMEDIATE;
+    }
+    match raw_interval.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(EMAIL_INTERVAL_IMMEDIATE) | Some(EMAIL_INTERVAL_NEVER) => EMAIL_INTERVAL_IMMEDIATE,
+        Some(EMAIL_INTERVAL_FIFTEEN_MINUTES) => EMAIL_INTERVAL_FIFTEEN_MINUTES,
+        Some(EMAIL_INTERVAL_HOUR) => EMAIL_INTERVAL_HOUR,
+        _ => EMAIL_INTERVAL_FIFTEEN_MINUTES,
+    }
+}
+
 pub fn are_desktop_and_mobile_settings_different(
     notify_props: &HashMap<String, String>,
     crt_enabled: bool,
@@ -251,11 +320,22 @@ pub struct NotificationSettings {
     pub crt_enabled: bool,
     pub desktop_sound: bool,
     pub desktop_notification_sound: NotificationSound,
+    pub send_email_notifications: bool,
+    pub enable_email_batching: bool,
+    pub email_enabled: bool,
+    pub email_interval: u64,
+    pub email_threads: bool,
+    pub channel_mention_auto_follow_threads: bool,
+    pub comments: ReplyNotificationLevel,
+    pub show_automatic_replies: bool,
+    pub auto_responder_active: bool,
+    pub auto_responder_message: String,
 }
 
 impl NotificationSettings {
     pub fn resolve(
         notify_props: &HashMap<String, String>,
+        preferences: &[Preference],
         server_config: &ServerClientConfig,
         crt_enabled: bool,
     ) -> Self {
@@ -294,6 +374,36 @@ impl NotificationSettings {
                 .map(String::as_str)
                 .unwrap_or("default"),
         );
+        let send_email_notifications = server_config.send_email_notifications == "true";
+        let enable_email_batching = server_config.enable_email_batching == "true";
+        let email_enabled = notify_props
+            .get("email")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let raw_interval =
+            find_preference(preferences, NOTIFICATIONS_CATEGORY, PREF_EMAIL_INTERVAL);
+        let email_interval =
+            normalize_email_interval(email_enabled, enable_email_batching, raw_interval);
+        let email_threads = notify_props
+            .get("email_threads")
+            .map(|v| v != "mention")
+            .unwrap_or(true);
+        let channel_mention_auto_follow_threads = notify_props
+            .get("channel_mention_auto_follow_threads")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let comments =
+            ReplyNotificationLevel::from_prop(notify_props.get("comments").map(String::as_str));
+        let show_automatic_replies = server_config.experimental_enable_automatic_replies == "true";
+        let auto_responder_active = notify_props
+            .get("auto_responder_active")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let auto_responder_message = notify_props
+            .get("auto_responder_message")
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_AUTO_RESPONDER_MESSAGE.to_string());
 
         Self {
             desktop,
@@ -306,6 +416,16 @@ impl NotificationSettings {
             crt_enabled,
             desktop_sound,
             desktop_notification_sound,
+            send_email_notifications,
+            enable_email_batching,
+            email_enabled,
+            email_interval,
+            email_threads,
+            channel_mention_auto_follow_threads,
+            comments,
+            show_automatic_replies,
+            auto_responder_active,
+            auto_responder_message,
         }
     }
 
@@ -353,6 +473,21 @@ impl NotificationSettings {
             )
         } else {
             "No sound".to_string()
+        }
+    }
+
+    pub fn show_reply_notifications(&self) -> bool {
+        !self.crt_enabled
+    }
+
+    pub fn can_edit(&self, section: NotificationSection) -> bool {
+        match section {
+            NotificationSection::DesktopAndMobile => true,
+            NotificationSection::DesktopSounds => true,
+            NotificationSection::Email => true,
+            NotificationSection::AutoFollowChannelMentions => true,
+            NotificationSection::ReplyNotifications => self.show_reply_notifications(),
+            NotificationSection::AutomaticReplies => self.show_automatic_replies,
         }
     }
 }
@@ -444,6 +579,10 @@ impl DesktopSoundsDraft {
 pub enum NotificationSectionDraft {
     DesktopAndMobile(DesktopAndMobileDraft),
     DesktopSounds(DesktopSoundsDraft),
+    Email { interval: u64, email_threads: bool },
+    AutoFollowChannelMentions(bool),
+    ReplyNotifications(ReplyNotificationLevel),
+    AutomaticReplies { active: bool, message: String },
 }
 
 impl NotificationSectionDraft {
@@ -451,13 +590,10 @@ impl NotificationSectionDraft {
         match self {
             Self::DesktopAndMobile(_) => NotificationSection::DesktopAndMobile,
             Self::DesktopSounds(_) => NotificationSection::DesktopSounds,
-        }
-    }
-
-    pub fn to_notify_props_updates(&self) -> Vec<(String, String)> {
-        match self {
-            Self::DesktopAndMobile(d) => d.to_notify_props_updates(),
-            Self::DesktopSounds(d) => d.to_notify_props_updates(),
+            Self::Email { .. } => NotificationSection::Email,
+            Self::AutoFollowChannelMentions(_) => NotificationSection::AutoFollowChannelMentions,
+            Self::ReplyNotifications(_) => NotificationSection::ReplyNotifications,
+            Self::AutomaticReplies { .. } => NotificationSection::AutomaticReplies,
         }
     }
 }
@@ -1398,6 +1534,31 @@ pub struct PendingTimezoneSave {
 pub struct PendingNotifyPropsSave {
     pub updates: Vec<(String, String)>,
     pub previous_notify_props: std::collections::HashMap<String, String>,
+    pub refresh_own_status: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEmailNotificationsSave {
+    pub preference_save: Option<PendingPreferenceSave>,
+    pub notify_props_save: PendingNotifyPropsSave,
+}
+
+pub fn execute_email_notifications_save<FPref, FNotify>(
+    preference_payload: Option<&[Preference]>,
+    notify_updates: &[(String, String)],
+    mut save_prefs: FPref,
+    mut patch_notify: FNotify,
+) -> Result<MattermostUser, String>
+where
+    FPref: FnMut(&[Preference]) -> Result<(), String>,
+    FNotify: FnMut(&[(String, String)]) -> Result<MattermostUser, String>,
+{
+    if let Some(prefs) = preference_payload
+        && !prefs.is_empty()
+    {
+        save_prefs(prefs)?;
+    }
+    patch_notify(notify_updates)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1405,6 +1566,7 @@ pub enum PendingSettingsSave {
     Preferences(PendingPreferenceSave),
     Timezone(PendingTimezoneSave),
     NotifyProps(PendingNotifyPropsSave),
+    EmailNotifications(PendingEmailNotificationsSave),
 }
 
 impl PendingSettingsSave {
@@ -1413,7 +1575,7 @@ impl PendingSettingsSave {
             Self::Preferences(pref_pending) => pref_pending.payload.iter().any(|p| {
                 p.category == DISPLAY_SETTINGS_CATEGORY && p.name == PREF_COLLAPSE_PREVIEWS
             }),
-            Self::Timezone(_) | Self::NotifyProps(_) => false,
+            Self::Timezone(_) | Self::NotifyProps(_) | Self::EmailNotifications(_) => false,
         }
     }
 
@@ -1425,7 +1587,7 @@ impl PendingSettingsSave {
             Self::Timezone(tz_pending) => {
                 rollback_timezone(user_timezone, tz_pending);
             }
-            Self::NotifyProps(_) => {}
+            Self::NotifyProps(_) | Self::EmailNotifications(_) => {}
         }
     }
 
@@ -1438,6 +1600,15 @@ impl PendingSettingsSave {
         match self {
             Self::NotifyProps(np_pending) => {
                 *user_notify_props = np_pending.previous_notify_props.clone();
+            }
+            Self::EmailNotifications(email_pending) => {
+                if let Some(pref_pending) = &email_pending.preference_save {
+                    rollback_preferences(preferences, pref_pending);
+                }
+                *user_notify_props = email_pending
+                    .notify_props_save
+                    .previous_notify_props
+                    .clone();
             }
             other => other.rollback(preferences, user_timezone),
         }
@@ -1636,19 +1807,18 @@ impl UserSettingsModalState {
         true
     }
 
-    pub fn set_advanced_draft(&mut self, draft: AdvancedSectionDraft) {
-        self.cancel_edit();
-        self.expanded_advanced_section = Some(draft.section());
-        self.advanced_draft = Some(draft);
-    }
-
     pub fn begin_edit_notification(
         &mut self,
         section: NotificationSection,
         resolved: &NotificationSettings,
     ) -> bool {
-        if self.is_busy() {
+        if self.is_busy() || !resolved.can_edit(section) {
             return false;
+        }
+        if section == NotificationSection::Email && !resolved.send_email_notifications {
+            self.cancel_edit();
+            self.expanded_notification_section = Some(NotificationSection::Email);
+            return true;
         }
         let draft = match section {
             NotificationSection::DesktopAndMobile => NotificationSectionDraft::DesktopAndMobile(
@@ -1657,9 +1827,24 @@ impl UserSettingsModalState {
             NotificationSection::DesktopSounds => {
                 NotificationSectionDraft::DesktopSounds(DesktopSoundsDraft::from_resolved(resolved))
             }
+            NotificationSection::Email => NotificationSectionDraft::Email {
+                interval: resolved.email_interval,
+                email_threads: resolved.email_threads,
+            },
+            NotificationSection::AutoFollowChannelMentions => {
+                NotificationSectionDraft::AutoFollowChannelMentions(
+                    resolved.channel_mention_auto_follow_threads,
+                )
+            }
+            NotificationSection::ReplyNotifications => {
+                NotificationSectionDraft::ReplyNotifications(resolved.comments)
+            }
+            NotificationSection::AutomaticReplies => NotificationSectionDraft::AutomaticReplies {
+                active: resolved.auto_responder_active,
+                message: resolved.auto_responder_message.clone(),
+            },
         };
-        self.error = None;
-        self.confirm_deactivate_account = false;
+        self.cancel_edit();
         self.expanded_notification_section = Some(section);
         self.notification_draft = Some(draft);
         true
@@ -1669,8 +1854,16 @@ impl UserSettingsModalState {
         if self.is_busy() {
             return;
         }
+        self.error = None;
+        self.confirm_deactivate_account = false;
         self.expanded_notification_section = Some(draft.section());
         self.notification_draft = Some(draft);
+    }
+
+    pub fn set_advanced_draft(&mut self, draft: AdvancedSectionDraft) {
+        self.cancel_edit();
+        self.expanded_advanced_section = Some(draft.section());
+        self.advanced_draft = Some(draft);
     }
 
     pub fn cancel_edit(&mut self) {
@@ -1796,32 +1989,150 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_notify_props_save(
+        &mut self,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+        updates: Vec<(String, String)>,
+    ) -> PendingSettingsSave {
+        let np_pending = Self::apply_notify_props_updates(user_notify_props, updates, false);
+        self.start_saving();
+        PendingSettingsSave::NotifyProps(np_pending)
+    }
+
+    fn apply_notify_props_updates(
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+        updates: Vec<(String, String)>,
+        refresh_own_status: bool,
+    ) -> PendingNotifyPropsSave {
+        let previous_notify_props = user_notify_props.clone();
+        for (key, value) in &updates {
+            user_notify_props.insert(key.clone(), value.clone());
+        }
+        PendingNotifyPropsSave {
+            updates,
+            previous_notify_props,
+            refresh_own_status,
+        }
+    }
+
     pub fn prepare_notification_save(
         &mut self,
+        user_id: &str,
+        resolved: &NotificationSettings,
+        preferences: &mut Vec<Preference>,
         user_notify_props: &mut std::collections::HashMap<String, String>,
     ) -> Option<PendingSettingsSave> {
         if self.is_busy() {
             return None;
         }
         let draft = self.notification_draft.take()?;
-        let updates = draft.to_notify_props_updates();
-        Some(self.prepare_notify_props_save(user_notify_props, updates))
-    }
-
-    pub fn prepare_notify_props_save(
-        &mut self,
-        user_notify_props: &mut std::collections::HashMap<String, String>,
-        updates: Vec<(String, String)>,
-    ) -> PendingSettingsSave {
-        let previous_notify_props = user_notify_props.clone();
-        for (key, value) in &updates {
-            user_notify_props.insert(key.clone(), value.clone());
-        }
+        let pending = match draft {
+            NotificationSectionDraft::DesktopAndMobile(d) => {
+                let updates = d.to_notify_props_updates();
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
+            NotificationSectionDraft::DesktopSounds(d) => {
+                let updates = d.to_notify_props_updates();
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
+            NotificationSectionDraft::Email {
+                interval,
+                email_threads,
+            } => {
+                if !resolved.send_email_notifications {
+                    self.expanded_notification_section = None;
+                    return None;
+                }
+                let next_enabled = interval != EMAIL_INTERVAL_NEVER;
+                let preference_save = if interval != resolved.email_interval
+                    || next_enabled != resolved.email_enabled
+                {
+                    Some(apply_optimistic_preferences(
+                        preferences,
+                        vec![Preference {
+                            user_id: user_id.to_string(),
+                            category: NOTIFICATIONS_CATEGORY.to_string(),
+                            name: PREF_EMAIL_INTERVAL.to_string(),
+                            value: interval.to_string(),
+                        }],
+                    ))
+                } else {
+                    None
+                };
+                let updates = vec![
+                    (
+                        "email".to_string(),
+                        if next_enabled { "true" } else { "false" }.to_string(),
+                    ),
+                    (
+                        "email_threads".to_string(),
+                        if email_threads { "all" } else { "mention" }.to_string(),
+                    ),
+                ];
+                let notify_props_save =
+                    Self::apply_notify_props_updates(user_notify_props, updates, false);
+                PendingSettingsSave::EmailNotifications(PendingEmailNotificationsSave {
+                    preference_save,
+                    notify_props_save,
+                })
+            }
+            NotificationSectionDraft::AutoFollowChannelMentions(enabled) => {
+                let updates = vec![(
+                    "channel_mention_auto_follow_threads".to_string(),
+                    if enabled { "true" } else { "false" }.to_string(),
+                )];
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
+            NotificationSectionDraft::ReplyNotifications(level) => {
+                if !resolved.show_reply_notifications() {
+                    self.expanded_notification_section = None;
+                    return None;
+                }
+                let updates = vec![("comments".to_string(), level.as_prop().to_string())];
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
+            NotificationSectionDraft::AutomaticReplies { active, message } => {
+                if !resolved.show_automatic_replies {
+                    self.expanded_notification_section = None;
+                    return None;
+                }
+                let final_message = if message.trim().is_empty() {
+                    DEFAULT_AUTO_RESPONDER_MESSAGE.to_string()
+                } else {
+                    message
+                };
+                let updates = vec![
+                    (
+                        "auto_responder_active".to_string(),
+                        if active { "true" } else { "false" }.to_string(),
+                    ),
+                    ("auto_responder_message".to_string(), final_message),
+                ];
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    true,
+                ))
+            }
+        };
         self.start_saving();
-        PendingSettingsSave::NotifyProps(PendingNotifyPropsSave {
-            updates,
-            previous_notify_props,
-        })
+        Some(pending)
     }
 
     fn start_saving(&mut self) {
@@ -2210,49 +2521,11 @@ fn render_setting_section(
     )
 }
 
-fn render_notification_setting_section(
-    section: NotificationSection,
-    title: &str,
-    summary: &str,
-    description: &str,
+fn render_desktop_notification_sections(
     modal: &UserSettingsModalState,
-    options: Vec<AnyElement>,
-    cx: &mut Context<LoginApp>,
-) -> AnyElement {
-    let is_expanded = modal.expanded_notification_section == Some(section);
-    let key = match section {
-        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
-        NotificationSection::DesktopSounds => "desktop-notification-sounds",
-    };
-
-    render_setting_section_frame(
-        SettingSectionFrame {
-            key,
-            is_expanded,
-            title,
-            summary,
-            description,
-            locked_notice: None,
-            is_saving: modal.is_saving,
-        },
-        options,
-        move |this, window, cx| {
-            this.edit_notification_settings_section(section, Some(window), cx);
-        },
-        |this, window, cx| {
-            this.save_notification_settings_section(Some(window), cx);
-        },
-        cx,
-    )
-}
-
-fn render_notifications_tab_sections(
-    app: &LoginApp,
-    modal: &UserSettingsModalState,
+    resolved: &NotificationSettings,
     cx: &mut Context<LoginApp>,
 ) -> Vec<AnyElement> {
-    let resolved = app.notification_settings();
-
     let desktop_mobile_draft = match &modal.notification_draft {
         Some(NotificationSectionDraft::DesktopAndMobile(d)) => d.clone(),
         _ => DesktopAndMobileDraft::from_resolved(&resolved),
@@ -2521,6 +2794,7 @@ fn render_notifications_tab_sections(
             "Desktop and mobile notifications",
             &resolved.desktop_and_mobile_summary(),
             "",
+            true,
             modal,
             desktop_mobile_options,
             cx,
@@ -2530,6 +2804,7 @@ fn render_notifications_tab_sections(
             "Desktop notification sounds",
             &resolved.desktop_sounds_summary(),
             "",
+            true,
             modal,
             sound_options,
             cx,
@@ -2571,6 +2846,343 @@ fn render_sidebar_setting_section(
         },
         cx,
     )
+}
+
+fn render_notification_setting_section(
+    section: NotificationSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    can_save: bool,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_notification_section == Some(section);
+    let key = match section {
+        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
+        NotificationSection::DesktopSounds => "desktop-notification-sounds",
+        NotificationSection::Email => "notif-email",
+        NotificationSection::AutoFollowChannelMentions => "notif-autofollow",
+        NotificationSection::ReplyNotifications => "notif-replies",
+        NotificationSection::AutomaticReplies => "notif-ooo",
+    };
+
+    if is_expanded && !can_save {
+        return div()
+            .id(SharedString::from(format!("settings-editor-{key}")))
+            .v_flex()
+            .w_full()
+            .gap_3()
+            .p_4()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Label::new(title.to_string())
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground),
+            )
+            .child(div().v_flex().w_full().gap_2().children(options))
+            .child(
+                div().h_flex().items_center().gap_2().pt_1().child(
+                    Button::new(SharedString::from(format!("settings-cancel-{key}")))
+                        .small()
+                        .ghost()
+                        .disabled(modal.is_saving)
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_settings_edit(Some(window), cx);
+                        })),
+                ),
+            )
+            .into_any_element();
+    }
+
+    render_setting_section_frame(
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice: None,
+            is_saving: modal.is_saving,
+        },
+        options,
+        move |this, window, cx| {
+            this.edit_notification_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_notification_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_notification_sections(
+    app: &LoginApp,
+    modal: &UserSettingsModalState,
+    notifications: &NotificationSettings,
+    cx: &mut Context<LoginApp>,
+) -> Vec<AnyElement> {
+    let mut items = render_desktop_notification_sections(modal, notifications, cx);
+
+    // Section 3: Email notifications
+    let email_summary = if !notifications.send_email_notifications {
+        "Email notifications are not enabled"
+    } else if notifications.enable_email_batching {
+        match notifications.email_interval {
+            EMAIL_INTERVAL_IMMEDIATE => "As soon as you're away for 5 minutes",
+            EMAIL_INTERVAL_FIFTEEN_MINUTES => "Every 15 minutes",
+            EMAIL_INTERVAL_HOUR => "Every hour",
+            _ => "Never",
+        }
+    } else if notifications.email_interval != EMAIL_INTERVAL_NEVER {
+        "On"
+    } else {
+        "Off"
+    };
+    let (selected_interval, selected_email_threads) = match modal.notification_draft {
+        Some(NotificationSectionDraft::Email {
+            interval,
+            email_threads,
+        }) => (interval, email_threads),
+        _ => (notifications.email_interval, notifications.email_threads),
+    };
+    let mut email_options: Vec<AnyElement> = Vec::new();
+    let email_description = if !notifications.send_email_notifications {
+        email_options.push(
+            Label::new("Email notifications have not been enabled by your System Administrator.")
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+        );
+        ""
+    } else {
+        if notifications.enable_email_batching {
+            for (suffix, label, interval_val) in [
+                (
+                    "30",
+                    "As soon as you're away for 5 minutes",
+                    EMAIL_INTERVAL_IMMEDIATE,
+                ),
+                ("900", "Every 15 minutes", EMAIL_INTERVAL_FIFTEEN_MINUTES),
+                ("3600", "Every hour", EMAIL_INTERVAL_HOUR),
+                ("0", "Never", EMAIL_INTERVAL_NEVER),
+            ] {
+                email_options.push(render_radio_option(
+                    format!("settings-notif-email-{suffix}"),
+                    label,
+                    selected_interval == interval_val,
+                    move |this, cx| {
+                        this.update_notification_settings_draft(
+                            NotificationSectionDraft::Email {
+                                interval: interval_val,
+                                email_threads: selected_email_threads,
+                            },
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+        } else {
+            email_options.push(
+                Label::new("Send email notifications")
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().foreground)
+                    .into_any_element(),
+            );
+            for (suffix, label, interval_val) in [
+                ("on", "On", EMAIL_INTERVAL_IMMEDIATE),
+                ("off", "Off", EMAIL_INTERVAL_NEVER),
+            ] {
+                email_options.push(render_radio_option(
+                    format!("settings-notif-email-{suffix}"),
+                    label,
+                    (selected_interval != EMAIL_INTERVAL_NEVER)
+                        == (interval_val != EMAIL_INTERVAL_NEVER),
+                    move |this, cx| {
+                        this.update_notification_settings_draft(
+                            NotificationSectionDraft::Email {
+                                interval: interval_val,
+                                email_threads: selected_email_threads,
+                            },
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+        }
+        if notifications.crt_enabled && selected_interval != EMAIL_INTERVAL_NEVER {
+            email_options.push(render_checkbox_option(
+                "settings-notif-email-threads",
+                "Notify me about replies to threads I'm following",
+                selected_email_threads,
+                false,
+                move |this, cx| {
+                    this.update_notification_settings_draft(
+                        NotificationSectionDraft::Email {
+                            interval: selected_interval,
+                            email_threads: !selected_email_threads,
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ));
+        }
+        if notifications.enable_email_batching {
+            "Email notifications are sent for mentions and direct messages when you are offline or away for more than 5 minutes."
+        } else {
+            "When enabled, email notifications are sent for mentions and direct messages when you are offline or away for more than 5 minutes."
+        }
+    };
+    items.push(render_notification_setting_section(
+        NotificationSection::Email,
+        "Email notifications",
+        email_summary,
+        email_description,
+        notifications.send_email_notifications,
+        modal,
+        email_options,
+        cx,
+    ));
+
+    // Section 4: Auto-follow threads on channel-wide mentions
+    let selected_autofollow = match modal.notification_draft {
+        Some(NotificationSectionDraft::AutoFollowChannelMentions(v)) => v,
+        _ => notifications.channel_mention_auto_follow_threads,
+    };
+    let autofollow_options = [("on", "On", true), ("off", "Off", false)]
+        .into_iter()
+        .map(|(suffix, label, val)| {
+            render_radio_option(
+                format!("settings-notif-autofollow-{suffix}"),
+                label,
+                selected_autofollow == val,
+                move |this, cx| {
+                    this.update_notification_settings_draft(
+                        NotificationSectionDraft::AutoFollowChannelMentions(val),
+                        cx,
+                    );
+                },
+                cx,
+            )
+        })
+        .collect();
+    items.push(render_notification_setting_section(
+        NotificationSection::AutoFollowChannelMentions,
+        "Auto-follow threads on channel-wide mentions",
+        if notifications.channel_mention_auto_follow_threads {
+            "On"
+        } else {
+            "Off"
+        },
+        "When enabled, @channel, @all, and @here mentions auto-follow the thread. Disabling stops the auto-follow. Notifications may still trigger based on your keyword settings.",
+        true,
+        modal,
+        autofollow_options,
+        cx,
+    ));
+
+    // Section 7: Reply notifications (CRT off only)
+    if notifications.show_reply_notifications() {
+        let selected_comments = match modal.notification_draft {
+            Some(NotificationSectionDraft::ReplyNotifications(v)) => v,
+            _ => notifications.comments,
+        };
+        let reply_options = [
+            ReplyNotificationLevel::Any,
+            ReplyNotificationLevel::Root,
+            ReplyNotificationLevel::Never,
+        ]
+        .into_iter()
+        .map(|level| {
+            render_radio_option(
+                format!("settings-notif-comments-{}", level.as_prop()),
+                level.label(),
+                selected_comments == level,
+                move |this, cx| {
+                    this.update_notification_settings_draft(
+                        NotificationSectionDraft::ReplyNotifications(level),
+                        cx,
+                    );
+                },
+                cx,
+            )
+        })
+        .collect();
+        items.push(render_notification_setting_section(
+            NotificationSection::ReplyNotifications,
+            "Reply notifications",
+            notifications.comments.label(),
+            "In addition to notifications for when you're mentioned, select if you would like to receive notifications on reply threads.",
+            true,
+            modal,
+            reply_options,
+            cx,
+        ));
+    }
+
+    // Section 8: Automatic direct message replies (ExperimentalEnableAutomaticReplies gated)
+    if notifications.show_automatic_replies {
+        let (selected_active, selected_message) = match &modal.notification_draft {
+            Some(NotificationSectionDraft::AutomaticReplies { active, message }) => {
+                (*active, message.clone())
+            }
+            _ => (
+                notifications.auto_responder_active,
+                notifications.auto_responder_message.clone(),
+            ),
+        };
+        let ooo_options = vec![
+            render_checkbox_option(
+                "settings-notif-ooo-active",
+                "Enabled",
+                selected_active,
+                false,
+                move |this, cx| {
+                    this.update_notification_settings_draft(
+                        NotificationSectionDraft::AutomaticReplies {
+                            active: !selected_active,
+                            message: selected_message.clone(),
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            Label::new("Message")
+                .text_xs()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .into_any_element(),
+            Input::new(&app.auto_responder_message_input)
+                .small()
+                .into_any_element(),
+        ];
+        items.push(render_notification_setting_section(
+            NotificationSection::AutomaticReplies,
+            "Automatic direct message replies",
+            if notifications.auto_responder_active {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            "Set a custom message that will be automatically sent in response to Direct Messages. Mentions in Public and Private Channels will not trigger the automated reply. Enabling Automatic Replies sets your status to Out of Office and disables email and push notifications.",
+            true,
+            modal,
+            ooo_options,
+            cx,
+        ));
+    }
+
+    items
 }
 
 fn render_advanced_setting_section(
@@ -3671,7 +4283,13 @@ pub fn render_user_settings_modal(
                                         })
                                         .children(match modal.active_tab {
                                             UserSettingsTab::Notifications => {
-                                                render_notifications_tab_sections(app, modal, cx)
+                                                let notifications = app.notification_settings();
+                                                render_notification_sections(
+                                                    app,
+                                                    modal,
+                                                    &notifications,
+                                                    cx,
+                                                )
                                             }
                                             UserSettingsTab::Display => sections,
                                             UserSettingsTab::Sidebar => {
@@ -5980,7 +6598,7 @@ mod tests {
             send_push_notifications: "true".to_string(),
             ..Default::default()
         };
-        let resolved = NotificationSettings::resolve(&notify_props, &config, true);
+        let resolved = NotificationSettings::resolve(&notify_props, &[], &config, true);
         assert!(resolved.different_mobile);
 
         let mut modal = UserSettingsModalState::open();
@@ -5996,8 +6614,9 @@ mod tests {
             },
         ));
 
+        let mut prefs = Vec::new();
         let pending = modal
-            .prepare_notification_save(&mut notify_props)
+            .prepare_notification_save("u1", &resolved, &mut prefs, &mut notify_props)
             .expect("pending notification save");
         assert!(matches!(pending, PendingSettingsSave::NotifyProps(_)));
         assert_eq!(notify_props.get("desktop").map(String::as_str), Some("all"));
@@ -6040,7 +6659,7 @@ mod tests {
             send_push_notifications: "true".to_string(),
             ..Default::default()
         };
-        let resolved = NotificationSettings::resolve(&notify_props, &push_enabled, false);
+        let resolved = NotificationSettings::resolve(&notify_props, &[], &push_enabled, false);
         assert_eq!(
             resolved.desktop_and_mobile_summary(),
             "All new messages on desktop; nothing on mobile"
@@ -6049,7 +6668,7 @@ mod tests {
 
         notify_props.insert("push".to_string(), "all".to_string());
         notify_props.insert("desktop_sound".to_string(), "false".to_string());
-        let resolved_same = NotificationSettings::resolve(&notify_props, &push_enabled, false);
+        let resolved_same = NotificationSettings::resolve(&notify_props, &[], &push_enabled, false);
         assert_eq!(
             resolved_same.desktop_and_mobile_summary(),
             "All new messages"
@@ -6059,10 +6678,303 @@ mod tests {
         let push_disabled = ServerClientConfig::default();
         notify_props.insert("desktop".to_string(), "mention".to_string());
         notify_props.insert("push".to_string(), "none".to_string());
-        let resolved_no_push = NotificationSettings::resolve(&notify_props, &push_disabled, false);
+        let resolved_no_push =
+            NotificationSettings::resolve(&notify_props, &[], &push_disabled, false);
         assert_eq!(
             resolved_no_push.desktop_and_mobile_summary(),
             "Mentions, direct messages, and group messages"
         );
+    }
+
+    #[test]
+    fn normalize_email_interval_matches_upstream_get_email_interval() {
+        // Email disabled always normalizes to 0 regardless of batching or stored pref.
+        assert_eq!(normalize_email_interval(false, true, Some("900")), 0);
+        assert_eq!(normalize_email_interval(false, false, Some("30")), 0);
+        assert_eq!(normalize_email_interval(false, true, None), 0);
+
+        // Email enabled with batching on: 30, 900, 3600 kept; 0 -> 30; invalid/absent -> 900.
+        assert_eq!(normalize_email_interval(true, true, Some("30")), 30);
+        assert_eq!(normalize_email_interval(true, true, Some("900")), 900);
+        assert_eq!(normalize_email_interval(true, true, Some("3600")), 3600);
+        assert_eq!(normalize_email_interval(true, true, Some("0")), 30);
+        assert_eq!(normalize_email_interval(true, true, Some("123")), 900);
+        assert_eq!(normalize_email_interval(true, true, None), 900);
+
+        // Email enabled with batching off: always 30.
+        assert_eq!(normalize_email_interval(true, false, Some("30")), 30);
+        assert_eq!(normalize_email_interval(true, false, Some("900")), 30);
+        assert_eq!(normalize_email_interval(true, false, Some("0")), 30);
+        assert_eq!(normalize_email_interval(true, false, None), 30);
+    }
+
+    #[test]
+    fn notification_settings_resolve_defaults_and_gating_for_sections_3_4_7_8() {
+        let notify_props = std::collections::HashMap::new();
+        let prefs = Vec::new();
+        let config = ServerClientConfig::default();
+
+        let resolved = NotificationSettings::resolve(&notify_props, &prefs, &config, false);
+        assert!(!resolved.send_email_notifications);
+        assert!(!resolved.enable_email_batching);
+        assert!(!resolved.crt_enabled);
+        assert!(resolved.email_enabled);
+        assert_eq!(resolved.email_interval, 30);
+        assert!(resolved.email_threads);
+        assert!(resolved.channel_mention_auto_follow_threads);
+        assert_eq!(resolved.comments, ReplyNotificationLevel::Never);
+        assert!(resolved.show_reply_notifications());
+        assert!(!resolved.show_automatic_replies);
+        assert!(!resolved.auto_responder_active);
+        assert_eq!(
+            resolved.auto_responder_message,
+            DEFAULT_AUTO_RESPONDER_MESSAGE
+        );
+
+        // Enable server flags + CRT + explicit notify_props + email_interval pref.
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("email".to_string(), "true".to_string());
+        notify_props.insert("email_threads".to_string(), "mention".to_string());
+        notify_props.insert(
+            "channel_mention_auto_follow_threads".to_string(),
+            "false".to_string(),
+        );
+        notify_props.insert("comments".to_string(), "root".to_string());
+        notify_props.insert("auto_responder_active".to_string(), "true".to_string());
+        notify_props.insert("auto_responder_message".to_string(), "On PTO".to_string());
+
+        let prefs = vec![Preference {
+            user_id: "u1".to_string(),
+            category: NOTIFICATIONS_CATEGORY.to_string(),
+            name: PREF_EMAIL_INTERVAL.to_string(),
+            value: "3600".to_string(),
+        }];
+        let config = ServerClientConfig {
+            send_email_notifications: "true".to_string(),
+            enable_email_batching: "true".to_string(),
+            experimental_enable_automatic_replies: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+
+        let resolved = NotificationSettings::resolve(&notify_props, &prefs, &config, true);
+        assert!(resolved.send_email_notifications);
+        assert!(resolved.enable_email_batching);
+        assert!(resolved.crt_enabled);
+        assert!(resolved.email_enabled);
+        assert_eq!(resolved.email_interval, 3600);
+        assert!(!resolved.email_threads);
+        assert!(!resolved.channel_mention_auto_follow_threads);
+        assert_eq!(resolved.comments, ReplyNotificationLevel::Root);
+        assert!(!resolved.show_reply_notifications());
+        assert!(resolved.show_automatic_replies);
+        assert!(resolved.auto_responder_active);
+        assert_eq!(resolved.auto_responder_message, "On PTO");
+    }
+
+    #[test]
+    fn email_notifications_two_step_save_ordering_and_rollback() {
+        let mut prefs = vec![Preference {
+            user_id: "u1".to_string(),
+            category: NOTIFICATIONS_CATEGORY.to_string(),
+            name: PREF_EMAIL_INTERVAL.to_string(),
+            value: "900".to_string(),
+        }];
+        let mut tz = UserTimezone::default();
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("email".to_string(), "true".to_string());
+        notify_props.insert("email_threads".to_string(), "all".to_string());
+        notify_props.insert("calls_mobile_sound".to_string(), "true".to_string());
+
+        let config = ServerClientConfig {
+            send_email_notifications: "true".to_string(),
+            enable_email_batching: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let resolved = NotificationSettings::resolve(&notify_props, &prefs, &config, true);
+
+        let mut modal = UserSettingsModalState::open();
+        assert!(modal.begin_edit_notification(NotificationSection::Email, &resolved));
+        modal.set_notification_draft(NotificationSectionDraft::Email {
+            interval: 3600,
+            email_threads: false,
+        });
+
+        let pending = modal
+            .prepare_notification_save("u1", &resolved, &mut prefs, &mut notify_props)
+            .expect("email save should prepare pending save");
+
+        assert_eq!(
+            find_preference(&prefs, NOTIFICATIONS_CATEGORY, PREF_EMAIL_INTERVAL),
+            Some("3600")
+        );
+        assert_eq!(notify_props.get("email").map(String::as_str), Some("true"));
+        assert_eq!(
+            notify_props.get("email_threads").map(String::as_str),
+            Some("mention")
+        );
+
+        let call_order = std::cell::RefCell::new(Vec::new());
+        let email_pending = match &pending {
+            PendingSettingsSave::EmailNotifications(ep) => ep,
+            other => panic!("expected EmailNotifications pending save, got {other:?}"),
+        };
+        let pref_payload = email_pending
+            .preference_save
+            .as_ref()
+            .map(|p| p.payload.as_slice());
+
+        let res = execute_email_notifications_save(
+            pref_payload,
+            &email_pending.notify_props_save.updates,
+            |p| {
+                call_order.borrow_mut().push("save_prefs");
+                assert_eq!(p.len(), 1);
+                assert_eq!(p[0].category, NOTIFICATIONS_CATEGORY);
+                assert_eq!(p[0].name, PREF_EMAIL_INTERVAL);
+                assert_eq!(p[0].value, "3600");
+                Ok(())
+            },
+            |updates| {
+                call_order.borrow_mut().push("patch_notify");
+                assert!(updates.contains(&("email".to_string(), "true".to_string())));
+                assert!(updates.contains(&("email_threads".to_string(), "mention".to_string())));
+                Ok(MattermostUser::default())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(*call_order.borrow(), vec!["save_prefs", "patch_notify"]);
+
+        // If save_prefs fails, patch_notify must NOT be called.
+        let call_order_err = std::cell::RefCell::new(Vec::new());
+        let res_err = execute_email_notifications_save(
+            pref_payload,
+            &email_pending.notify_props_save.updates,
+            |_| {
+                call_order_err.borrow_mut().push("save_prefs");
+                Err("pref failed".to_string())
+            },
+            |_| {
+                call_order_err.borrow_mut().push("patch_notify");
+                Ok(MattermostUser::default())
+            },
+        );
+        assert_eq!(res_err.unwrap_err(), "pref failed");
+        assert_eq!(*call_order_err.borrow(), vec!["save_prefs"]);
+
+        // Rollback restores both preference and notify_props and preserves unknown keys.
+        modal.finish_save_err_with_notify_props(
+            "pref failed".to_string(),
+            &mut prefs,
+            &mut tz,
+            &mut notify_props,
+            &pending,
+        );
+        assert_eq!(
+            find_preference(&prefs, NOTIFICATIONS_CATEGORY, PREF_EMAIL_INTERVAL),
+            Some("900")
+        );
+        assert_eq!(
+            notify_props.get("email_threads").map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            notify_props.get("calls_mobile_sound").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn notification_sections_4_7_8_gating_save_and_auto_responder_default_fallback() {
+        let mut prefs = Vec::new();
+        let mut notify_props = std::collections::HashMap::new();
+        let config_gated = ServerClientConfig::default();
+
+        // Section 7 hidden/blocked when CRT is enabled; Section 8 blocked when flag != "true".
+        let resolved_crt =
+            NotificationSettings::resolve(&notify_props, &prefs, &config_gated, true);
+        let mut modal = UserSettingsModalState::open();
+        assert!(
+            !modal.begin_edit_notification(NotificationSection::ReplyNotifications, &resolved_crt)
+        );
+        assert!(
+            !modal.begin_edit_notification(NotificationSection::AutomaticReplies, &resolved_crt)
+        );
+
+        // Section 4: Auto-follow threads.
+        assert!(modal.begin_edit_notification(
+            NotificationSection::AutoFollowChannelMentions,
+            &resolved_crt
+        ));
+        modal.set_notification_draft(NotificationSectionDraft::AutoFollowChannelMentions(false));
+        let pending4 = modal
+            .prepare_notification_save("u1", &resolved_crt, &mut prefs, &mut notify_props)
+            .expect("section 4 should prepare save");
+        assert_eq!(
+            notify_props
+                .get("channel_mention_auto_follow_threads")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(matches!(
+            pending4,
+            PendingSettingsSave::NotifyProps(ref np) if !np.refresh_own_status
+        ));
+        modal.finish_save_ok();
+
+        // Section 7: Reply notifications when CRT is disabled.
+        let resolved_no_crt =
+            NotificationSettings::resolve(&notify_props, &prefs, &config_gated, false);
+        assert!(
+            modal
+                .begin_edit_notification(NotificationSection::ReplyNotifications, &resolved_no_crt)
+        );
+        modal.set_notification_draft(NotificationSectionDraft::ReplyNotifications(
+            ReplyNotificationLevel::Any,
+        ));
+        let pending7 = modal
+            .prepare_notification_save("u1", &resolved_no_crt, &mut prefs, &mut notify_props)
+            .expect("section 7 should prepare save");
+        assert_eq!(
+            notify_props.get("comments").map(String::as_str),
+            Some("any")
+        );
+        assert!(matches!(
+            pending7,
+            PendingSettingsSave::NotifyProps(ref np) if !np.refresh_own_status
+        ));
+        modal.finish_save_ok();
+
+        // Section 8: Automatic replies when ExperimentalEnableAutomaticReplies == "true".
+        let config_ooo = ServerClientConfig {
+            experimental_enable_automatic_replies: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let resolved_ooo = NotificationSettings::resolve(&notify_props, &prefs, &config_ooo, true);
+        assert!(
+            modal.begin_edit_notification(NotificationSection::AutomaticReplies, &resolved_ooo)
+        );
+        modal.set_notification_draft(NotificationSectionDraft::AutomaticReplies {
+            active: true,
+            message: "   ".to_string(),
+        });
+        let pending8 = modal
+            .prepare_notification_save("u1", &resolved_ooo, &mut prefs, &mut notify_props)
+            .expect("section 8 should prepare save");
+        assert_eq!(
+            notify_props
+                .get("auto_responder_active")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            notify_props
+                .get("auto_responder_message")
+                .map(String::as_str),
+            Some(DEFAULT_AUTO_RESPONDER_MESSAGE)
+        );
+        assert!(matches!(
+            pending8,
+            PendingSettingsSave::NotifyProps(ref np) if np.refresh_own_status
+        ));
     }
 }
