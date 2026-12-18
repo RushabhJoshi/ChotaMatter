@@ -195,6 +195,42 @@ pub fn plan_rhs_reply(post: &Post, current_rhs_mode: RhsMode) -> RhsReplyPlan {
     }
 }
 
+/// Applies a save/unsave state change for `post_id` to an open Saved Messages list.
+/// Returns `Some((removed_index, removed_item))` when an item is removed so callers
+/// can restore it at its original position on rollback.
+pub fn apply_saved_post_to_rhs_list(
+    mode: RhsMode,
+    results: &mut Vec<SearchResultItem>,
+    post: Option<Post>,
+    post_id: &str,
+    is_saved: bool,
+    restore_index: Option<usize>,
+) -> Option<(usize, SearchResultItem)> {
+    if mode != RhsMode::SavedMessages {
+        return None;
+    }
+
+    if is_saved {
+        if !results.iter().any(|item| item.post.id == post_id)
+            && let Some(post) = post
+        {
+            let insert_at = restore_index.unwrap_or(0).min(results.len());
+            results.insert(
+                insert_at,
+                SearchResultItem {
+                    post,
+                    matches: Vec::new(),
+                },
+            );
+        }
+        None
+    } else if let Some(idx) = results.iter().position(|item| item.post.id == post_id) {
+        Some((idx, results.remove(idx)))
+    } else {
+        None
+    }
+}
+
 fn is_channel_wide_mention(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
@@ -1368,6 +1404,9 @@ fn render_search_result_card(
     let jump_post_btn = post.clone();
     let reply_post_btn = post.clone();
 
+    let is_saved = crate::mattermost::is_post_saved(&app.preferences, &post.id);
+    let save_post_id = post.id.clone();
+
     let message_preview = if post.message.trim().is_empty() && file_count > 0 {
         format!("[{file_count} attached file(s)]")
     } else {
@@ -1375,6 +1414,8 @@ fn render_search_result_card(
     };
     let highlight_patterns = if app.search.mode == RhsMode::RecentMentions {
         mention_highlight_patterns(&session.user, &item.matches)
+    } else if app.search.mode == RhsMode::SavedMessages {
+        Vec::new()
     } else {
         item.matches
             .iter()
@@ -1504,6 +1545,40 @@ fn render_search_result_card(
                         .items_center()
                         .gap_1()
                         .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(("rhs-save-post-btn", idx))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(24.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(if is_saved {
+                                        "Remove from Saved"
+                                    } else {
+                                        "Save Message"
+                                    })
+                                    .build(window, cx)
+                                })
+                                .child(crate::icons::icon_filled(
+                                    AssetIconName::Bookmark,
+                                    13.,
+                                    if is_saved {
+                                        rgb(crate::sidebar::GOLD_STAR).into()
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                    is_saved,
+                                    cx,
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_save_post(save_post_id.clone(), cx);
+                                })),
+                        )
                         .child(
                             Button::new(("search-reply-btn", idx))
                                 .xsmall()
@@ -1813,6 +1888,36 @@ pub fn render_top_nav_bar(
                             this.toggle_recent_mentions(Some(window), cx);
                         }))
                 })
+                .child({
+                    let saved_active = app.search.mode == RhsMode::SavedMessages;
+                    div()
+                        .id("topnav-saved-messages-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(saved_active, |s| s.bg(cx.theme().accent))
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Saved messages")
+                                .build(window, cx)
+                        })
+                        .child(icon(
+                            AssetIconName::Bookmark,
+                            15.,
+                            if saved_active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            cx,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_saved_messages(Some(window), cx);
+                        }))
+                })
                 .child(
                     div()
                         .id("topnav-user-settings-btn")
@@ -2001,14 +2106,19 @@ pub fn render_search_panel(
     let military_time = display.use_military_time;
 
     let is_recent_mentions = app.search.mode == RhsMode::RecentMentions;
+    let is_saved_messages = app.search.mode == RhsMode::SavedMessages;
     let is_search_results = app.search.mode == RhsMode::SearchResults;
     let header_icon = if is_recent_mentions {
         AssetIconName::AtSign
+    } else if is_saved_messages {
+        AssetIconName::Bookmark
     } else {
         AssetIconName::Search
     };
     let header_title = if is_recent_mentions {
         "Recent Mentions"
+    } else if is_saved_messages {
+        "Saved messages"
     } else {
         "Search Results"
     };
@@ -2174,9 +2284,13 @@ pub fn render_search_panel(
                                 cx,
                             ))
                             .child(
-                                Label::new("Searching messages...")
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground),
+                                Label::new(if is_saved_messages {
+                                    "Loading saved messages..."
+                                } else {
+                                    "Searching messages..."
+                                })
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
                             )
                     } else if let Some(err) = app.search.error.as_ref() {
                         this.child(
@@ -2199,7 +2313,9 @@ pub fn render_search_panel(
                                         .xsmall()
                                         .label("Retry")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            if is_recent_mentions {
+                                            if is_saved_messages {
+                                                this.fetch_saved_messages(cx);
+                                            } else if is_recent_mentions {
                                                 this.fetch_recent_mentions(0, cx);
                                             } else {
                                                 this.submit_search(0, Some(window), cx);
@@ -2215,6 +2331,12 @@ pub fn render_search_panel(
                                 AssetIconName::AtSign,
                                 "No mentions yet",
                                 "Messages where someone mentions you or includes your trigger words are saved here.",
+                            )
+                        } else if is_saved_messages {
+                            (
+                                AssetIconName::Bookmark,
+                                "No saved messages yet",
+                                "To save something for later, click the bookmark icon on a message. Saved messages are only visible to you.",
                             )
                         } else {
                             (
@@ -2992,5 +3114,118 @@ mod tests {
                 should_fetch: false,
             }
         );
+    }
+
+    #[test]
+    fn saved_messages_local_toggle_adds_removes_deduplicates_and_rolls_back() {
+        use super::{RhsMode, SearchResultItem, apply_saved_post_to_rhs_list};
+
+        let p1 = sample_post("p1", "u1", "ch1", 1000, "First saved");
+        let p2 = sample_post("p2", "u2", "ch2", 2000, "Second saved");
+        let p3 = sample_post("p3", "u3", "ch3", 3000, "Third saved");
+
+        // No-op when RHS mode is not SavedMessages
+        let mut other_results = vec![SearchResultItem {
+            post: p1.clone(),
+            matches: vec![],
+        }];
+        assert!(
+            apply_saved_post_to_rhs_list(
+                RhsMode::RecentMentions,
+                &mut other_results,
+                Some(p2.clone()),
+                "p2",
+                true,
+                None,
+            )
+            .is_none()
+        );
+        assert_eq!(other_results.len(), 1);
+        assert!(
+            apply_saved_post_to_rhs_list(
+                RhsMode::SearchResults,
+                &mut other_results,
+                None,
+                "p1",
+                false,
+                None,
+            )
+            .is_none()
+        );
+        assert_eq!(other_results.len(), 1);
+
+        // Saving in SavedMessages prepends newest-first and deduplicates
+        let mut saved_results = vec![
+            SearchResultItem {
+                post: p2.clone(),
+                matches: vec![],
+            },
+            SearchResultItem {
+                post: p1.clone(),
+                matches: vec![],
+            },
+        ];
+        apply_saved_post_to_rhs_list(
+            RhsMode::SavedMessages,
+            &mut saved_results,
+            Some(p3.clone()),
+            "p3",
+            true,
+            None,
+        );
+        let ids: Vec<&str> = saved_results.iter().map(|i| i.post.id.as_str()).collect();
+        assert_eq!(ids, vec!["p3", "p2", "p1"]);
+
+        // Duplicate save is ignored
+        apply_saved_post_to_rhs_list(
+            RhsMode::SavedMessages,
+            &mut saved_results,
+            Some(p3.clone()),
+            "p3",
+            true,
+            None,
+        );
+        assert_eq!(saved_results.len(), 3);
+
+        // Unsaving removes p2 and returns its original index for rollback
+        let removed = apply_saved_post_to_rhs_list(
+            RhsMode::SavedMessages,
+            &mut saved_results,
+            None,
+            "p2",
+            false,
+            None,
+        );
+        let (orig_idx, removed_item) = removed.expect("unsave should return removed item");
+        assert_eq!(orig_idx, 1);
+        assert_eq!(removed_item.post.id, "p2");
+        let ids_after_unsave: Vec<&str> =
+            saved_results.iter().map(|i| i.post.id.as_str()).collect();
+        assert_eq!(ids_after_unsave, vec!["p3", "p1"]);
+
+        // Rollback of unsave restores p2 at its original index
+        apply_saved_post_to_rhs_list(
+            RhsMode::SavedMessages,
+            &mut saved_results,
+            Some(removed_item.post),
+            "p2",
+            true,
+            Some(orig_idx),
+        );
+        let ids_after_rollback: Vec<&str> =
+            saved_results.iter().map(|i| i.post.id.as_str()).collect();
+        assert_eq!(ids_after_rollback, vec!["p3", "p2", "p1"]);
+
+        // Rollback of save removes p3
+        apply_saved_post_to_rhs_list(
+            RhsMode::SavedMessages,
+            &mut saved_results,
+            None,
+            "p3",
+            false,
+            None,
+        );
+        let ids_final: Vec<&str> = saved_results.iter().map(|i| i.post.id.as_str()).collect();
+        assert_eq!(ids_final, vec!["p2", "p1"]);
     }
 }
