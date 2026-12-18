@@ -6,6 +6,7 @@ mod search;
 mod session_store;
 mod settings;
 mod sidebar;
+mod websocket;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -110,6 +111,9 @@ pub(crate) struct LoginApp {
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
+    pub(crate) own_status: Option<String>,
+    websocket_handle: Option<websocket::WebSocketClientHandle>,
+    websocket_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -265,6 +269,9 @@ impl LoginApp {
             search,
             toast_message: None,
             toast_seq: 0,
+            own_status: None,
+            websocket_handle: None,
+            websocket_generation: 0,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -279,7 +286,157 @@ impl LoginApp {
         self.sidebar_loading = true;
         self.sidebar_error = None;
         self.ensure_avatar_loaded(&user_id, cx);
+        self.start_websocket(cx);
         self.load_initial_workspace(cx);
+    }
+
+    fn stop_websocket(&mut self) {
+        self.websocket_generation = self.websocket_generation.wrapping_add(1);
+        if let Some(mut handle) = self.websocket_handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn start_websocket(&mut self, cx: &mut Context<Self>) {
+        self.stop_websocket();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(token) = session.token.clone().filter(|t| !t.is_empty()) else {
+            return;
+        };
+
+        let server_url = session.server_url.clone();
+        let generation = self.websocket_generation;
+        let (handle, rx) = websocket::start_websocket_client(server_url, token);
+        self.websocket_handle = Some(handle);
+
+        cx.spawn(async move |this, cx| {
+            let mut rx = Some(rx);
+            loop {
+                let Some(receiver) = rx.take() else {
+                    break;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let first = match receiver.recv() {
+                            Ok(ev) => ev,
+                            Err(_) => return None,
+                        };
+                        let mut batch = vec![first];
+                        while let Ok(ev) = receiver.try_recv() {
+                            batch.push(ev);
+                        }
+                        Some((receiver, batch))
+                    })
+                    .await;
+
+                let Some((returned_rx, batch)) = result else {
+                    break;
+                };
+                rx = Some(returned_rx);
+
+                let mut should_continue = true;
+                let _ = this.update(cx, |this, cx| {
+                    if this.websocket_generation != generation || this.session.is_none() {
+                        should_continue = false;
+                        return;
+                    }
+                    for event in batch {
+                        this.handle_websocket_event(event, cx);
+                    }
+                });
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_websocket_event(&mut self, event: websocket::WebSocketEvent, cx: &mut Context<Self>) {
+        match event {
+            websocket::WebSocketEvent::Posted(posted) => {
+                let Some(current_user_id) = self.session.as_ref().map(|s| s.user.id.clone()) else {
+                    return;
+                };
+                let channel_id = posted.post.channel_id.clone();
+                let is_active_channel =
+                    self.selected_channel_id.as_deref() == Some(channel_id.as_str());
+                let is_active_thread = self.active_thread.as_ref().is_some_and(|thread| {
+                    thread.channel_id == channel_id
+                        && (posted.post.root_id == thread.root_post_id
+                            || posted.post.id == thread.root_post_id)
+                });
+
+                if let Some(sidebar) = self.sidebar_data.as_mut() {
+                    mattermost::apply_posted_to_sidebar(
+                        sidebar,
+                        &current_user_id,
+                        &posted.post,
+                        &posted.mentions,
+                        is_active_channel,
+                        is_active_thread,
+                    );
+                }
+
+                let mut timeline_updated = false;
+                if let Some(cache) = self.chat_caches.get_mut(&channel_id)
+                    && cache.has_loaded_once
+                {
+                    timeline_updated =
+                        chat::append_realtime_post_to_cache(cache, posted.post.clone());
+                }
+
+                if let Some(thread) = self.active_thread.as_mut()
+                    && chat::append_realtime_post_to_thread(thread, posted.post.clone())
+                {
+                    self.thread_scroller.scroll_to_bottom();
+                }
+
+                if is_active_channel && timeline_updated {
+                    self.rebuild_active_timeline(false, cx);
+                }
+
+                if !posted.post.user_id.is_empty() {
+                    self.ensure_user_statuses_loaded(
+                        std::iter::once(posted.post.user_id.as_str()),
+                        cx,
+                    );
+                }
+
+                self.handle_posted_notification(&posted, cx);
+                cx.notify();
+            }
+            websocket::WebSocketEvent::StatusChange { user_id, status } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.user.id == user_id)
+                {
+                    self.own_status = Some(status.clone());
+                }
+                if let Some(sidebar) = self.sidebar_data.as_mut() {
+                    sidebar.statuses_by_user_id.insert(user_id, status);
+                }
+                cx.notify();
+            }
+            websocket::WebSocketEvent::UserUpdated(user) => {
+                self.apply_updated_user(user);
+                cx.notify();
+            }
+            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => {}
+        }
+    }
+
+    fn handle_posted_notification(
+        &mut self,
+        posted: &websocket::PostedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // Hook for Ticket #25: runtime desktop notifications and sound playback.
+        let _ = (posted, cx);
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,6 +892,7 @@ impl LoginApp {
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
                         this.client_license = workspace.client_license;
+                        this.own_status = workspace.own_status.or_else(|| this.own_status.take());
                         this.sidebar_error = None;
                         if let Some(sidebar) = &workspace.sidebar {
                             this.merge_users(
@@ -2485,7 +2643,9 @@ impl LoginApp {
                 }
             })
             .detach();
+        self.stop_websocket();
         self.session = None;
+        self.own_status = None;
         self.error_message = None;
         self.login_notice = None;
         self.teams.clear();
