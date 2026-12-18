@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::{
-    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference,
+    ClientLicense, MattermostUser, Preference, ServerClientConfig, UserTimezone, find_preference,
     resolve_group_unread_channels, visible_dm_limit,
 };
 
@@ -79,6 +79,7 @@ pub enum SidebarSection {
 pub enum AdvancedSection {
     SendOnCtrlEnter,
     UnreadScrollPosition,
+    DeactivateAccount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -621,10 +622,20 @@ impl UnreadScrollPosition {
 pub struct AdvancedSettings {
     pub send_on_ctrl_enter: SendOnCtrlEnterMode,
     pub unread_scroll_position: UnreadScrollPosition,
+    pub show_deactivate_account: bool,
 }
 
 impl AdvancedSettings {
+    #[cfg(test)]
     pub fn resolve(preferences: &[Preference]) -> Self {
+        Self::resolve_with_config(preferences, &ServerClientConfig::default(), None)
+    }
+
+    pub fn resolve_with_config(
+        preferences: &[Preference],
+        config: &ServerClientConfig,
+        user: Option<&MattermostUser>,
+    ) -> Self {
         let send_all = pref_bool_in_category(
             preferences,
             ADVANCED_SETTINGS_CATEGORY,
@@ -651,9 +662,15 @@ impl AdvancedSettings {
         )
         .map(UnreadScrollPosition::from_pref_value)
         .unwrap_or(UnreadScrollPosition::StartFromLeftOff);
+        let show_deactivate_account = user.is_some_and(|u| u.auth_service.trim().is_empty())
+            && config
+                .enable_user_deactivation
+                .trim()
+                .eq_ignore_ascii_case("true");
         Self {
             send_on_ctrl_enter,
             unread_scroll_position,
+            show_deactivate_account,
         }
     }
 
@@ -690,6 +707,7 @@ impl AdvancedSettings {
 pub enum AdvancedSectionDraft {
     SendOnCtrlEnter(SendOnCtrlEnterMode),
     UnreadScrollPosition(UnreadScrollPosition),
+    DeactivateAccount,
 }
 
 impl AdvancedSectionDraft {
@@ -697,6 +715,7 @@ impl AdvancedSectionDraft {
         match self {
             Self::SendOnCtrlEnter(_) => AdvancedSection::SendOnCtrlEnter,
             Self::UnreadScrollPosition(_) => AdvancedSection::UnreadScrollPosition,
+            Self::DeactivateAccount => AdvancedSection::DeactivateAccount,
         }
     }
 
@@ -727,6 +746,7 @@ impl AdvancedSectionDraft {
                     value: position.to_pref_value().to_string(),
                 }]
             }
+            Self::DeactivateAccount => Vec::new(),
         }
     }
 }
@@ -989,6 +1009,8 @@ pub struct UserSettingsModalState {
     pub sidebar_draft: Option<SidebarSectionDraft>,
     pub expanded_advanced_section: Option<AdvancedSection>,
     pub advanced_draft: Option<AdvancedSectionDraft>,
+    pub confirm_deactivate_account: bool,
+    pub is_deactivating: bool,
     pub is_refreshing: bool,
     pub is_saving: bool,
     pub error: Option<String>,
@@ -1004,10 +1026,20 @@ impl UserSettingsModalState {
             sidebar_draft: None,
             expanded_advanced_section: None,
             advanced_draft: None,
+            confirm_deactivate_account: false,
+            is_deactivating: false,
             is_refreshing: true,
             is_saving: false,
             error: None,
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.is_saving || self.is_deactivating
+    }
+
+    pub fn can_close(&self) -> bool {
+        !self.is_busy()
     }
 
     pub fn finish_refresh(&mut self, error: Option<String>) {
@@ -1018,7 +1050,7 @@ impl UserSettingsModalState {
     }
 
     pub fn begin_edit(&mut self, section: DisplaySection, resolved: &DisplaySettings) -> bool {
-        if self.is_saving || !resolved.can_edit(section) {
+        if self.is_busy() || !resolved.can_edit(section) {
             return false;
         }
         let draft = match section {
@@ -1091,7 +1123,7 @@ impl UserSettingsModalState {
         section: SidebarSection,
         resolved: &SidebarSettings,
     ) -> bool {
-        if self.is_saving {
+        if self.is_busy() {
             return false;
         }
         let draft = match section {
@@ -1123,7 +1155,9 @@ impl UserSettingsModalState {
         section: AdvancedSection,
         resolved: &AdvancedSettings,
     ) -> bool {
-        if self.is_saving {
+        if self.is_busy()
+            || (section == AdvancedSection::DeactivateAccount && !resolved.show_deactivate_account)
+        {
             return false;
         }
         let draft = match section {
@@ -1133,6 +1167,7 @@ impl UserSettingsModalState {
             AdvancedSection::UnreadScrollPosition => {
                 AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position)
             }
+            AdvancedSection::DeactivateAccount => AdvancedSectionDraft::DeactivateAccount,
         };
         self.set_advanced_draft(draft);
         true
@@ -1145,6 +1180,9 @@ impl UserSettingsModalState {
     }
 
     pub fn cancel_edit(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         self.error = None;
         self.expanded_section = None;
         self.draft = None;
@@ -1152,15 +1190,48 @@ impl UserSettingsModalState {
         self.sidebar_draft = None;
         self.expanded_advanced_section = None;
         self.advanced_draft = None;
+        self.confirm_deactivate_account = false;
     }
 
     pub fn switch_tab(&mut self, tab: UserSettingsTab) -> bool {
-        if self.is_saving {
+        if self.is_busy() {
             return false;
         }
         self.active_tab = tab;
         self.cancel_edit();
         true
+    }
+
+    pub fn open_deactivate_confirmation(&mut self, resolved: &AdvancedSettings) -> bool {
+        if self.is_busy() || !resolved.show_deactivate_account {
+            return false;
+        }
+        self.error = None;
+        self.confirm_deactivate_account = true;
+        true
+    }
+
+    pub fn dismiss_deactivate_confirmation(&mut self) -> bool {
+        if self.is_deactivating {
+            return false;
+        }
+        self.confirm_deactivate_account = false;
+        true
+    }
+
+    pub fn start_deactivating(&mut self) -> bool {
+        if !self.confirm_deactivate_account || self.is_busy() {
+            return false;
+        }
+        self.error = None;
+        self.is_deactivating = true;
+        true
+    }
+
+    pub fn finish_deactivate_err(&mut self, err: impl Into<String>) {
+        self.is_deactivating = false;
+        self.confirm_deactivate_account = false;
+        self.error = Some(err.into());
     }
 
     pub fn prepare_save(
@@ -1170,7 +1241,7 @@ impl UserSettingsModalState {
         preferences: &mut Vec<Preference>,
         user_timezone: &mut UserTimezone,
     ) -> Option<PendingSettingsSave> {
-        if self.is_saving {
+        if self.is_busy() {
             return None;
         }
         let draft = self.draft.take()?;
@@ -1202,7 +1273,7 @@ impl UserSettingsModalState {
         user_id: &str,
         preferences: &mut Vec<Preference>,
     ) -> Option<PendingSettingsSave> {
-        if self.is_saving {
+        if self.is_busy() {
             return None;
         }
         let draft = self.sidebar_draft.take()?;
@@ -1218,7 +1289,13 @@ impl UserSettingsModalState {
         user_id: &str,
         preferences: &mut Vec<Preference>,
     ) -> Option<PendingSettingsSave> {
-        if self.is_saving {
+        if self.is_busy() {
+            return None;
+        }
+        if matches!(
+            self.advanced_draft,
+            Some(AdvancedSectionDraft::DeactivateAccount)
+        ) {
             return None;
         }
         let draft = self.advanced_draft.take()?;
@@ -1550,6 +1627,7 @@ fn render_advanced_setting_section(
     let key = match section {
         AdvancedSection::SendOnCtrlEnter => "send-on-ctrl-enter",
         AdvancedSection::UnreadScrollPosition => "unread-scroll-position",
+        AdvancedSection::DeactivateAccount => "deactivate-account",
     };
 
     render_setting_section_frame(
@@ -1571,6 +1649,197 @@ fn render_advanced_setting_section(
         },
         cx,
     )
+}
+
+fn render_deactivate_account_section(
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_advanced_section == Some(AdvancedSection::DeactivateAccount);
+    let is_busy = modal.is_busy();
+
+    if !is_expanded {
+        return div()
+            .id("settings-row-deactivate-account")
+            .h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_4()
+            .py_3p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        Label::new("Deactivate Account")
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground),
+                    )
+                    .child(
+                        Label::new("Click 'Edit' to deactivate your account")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                Button::new("settings-edit-deactivate-account")
+                    .small()
+                    .ghost()
+                    .disabled(is_busy)
+                    .label("Edit")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_advanced_settings_section(
+                            AdvancedSection::DeactivateAccount,
+                            Some(window),
+                            cx,
+                        );
+                    })),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .id("settings-editor-deactivate-account")
+        .v_flex()
+        .w_full()
+        .gap_3()
+        .p_4()
+        .bg(cx.theme().secondary)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            Label::new("Deactivate Account")
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground),
+        )
+        .child(
+            Label::new(
+                "Deactivating your account removes your ability to log in to this server and disables your access to all teams and channels. An administrator can reactivate your account later if needed.",
+            )
+            .text_xs()
+            .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .child(
+                    Button::new("settings-deactivate-account-btn")
+                        .small()
+                        .danger()
+                        .disabled(is_busy)
+                        .label("Deactivate")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_deactivate_account_confirmation(cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-cancel-deactivate-account")
+                        .small()
+                        .ghost()
+                        .disabled(is_busy)
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_settings_edit(Some(window), cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_deactivate_account_confirm_overlay(
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_deactivating = modal.is_deactivating;
+    div()
+        .id("deactivate-account-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0x00000099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_deactivate_confirmation(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("deactivate-account-confirm-card")
+                .w(px(440.))
+                .max_w_full()
+                .mx_4()
+                .v_flex()
+                .gap_4()
+                .p_5()
+                .rounded(px(12.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Label::new("Confirm Deactivation")
+                        .text_base()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground),
+                )
+                .child(
+                    Label::new(
+                        "Are you sure you want to deactivate your account? All of your active sessions will be signed out immediately, and you will no longer be able to sign in unless an administrator reactivates your account.",
+                    )
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("deactivate-confirm-cancel")
+                                .small()
+                                .ghost()
+                                .disabled(is_deactivating)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_deactivate_confirmation(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("deactivate-confirm-submit")
+                                .small()
+                                .danger()
+                                .disabled(is_deactivating)
+                                .label(if is_deactivating {
+                                    "Deactivating..."
+                                } else {
+                                    "Yes, deactivate my account"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_deactivate_account(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_settings_tab_button(
@@ -2553,7 +2822,6 @@ pub fn render_user_settings_modal(
                                                     )
                                                 })
                                                 .collect();
-
                                                 let selected_unread_scroll = match modal
                                                     .advanced_draft
                                                 {
@@ -2593,7 +2861,7 @@ pub fn render_user_settings_modal(
                                                 })
                                                 .collect();
 
-                                                vec![
+                                                let mut advanced_sections = vec![
                                                     render_advanced_setting_section(
                                                         AdvancedSection::SendOnCtrlEnter,
                                                         AdvancedSettings::send_on_ctrl_enter_title(),
@@ -2612,20 +2880,33 @@ pub fn render_user_settings_modal(
                                                         unread_scroll_options,
                                                         cx,
                                                     ),
-                                                ]
+                                                ];
+                                                if advanced.show_deactivate_account {
+                                                    advanced_sections.push(
+                                                        render_deactivate_account_section(
+                                                            modal, cx,
+                                                        ),
+                                                    );
+                                                }
+                                                advanced_sections
                                             }
                                         }),
                                 ),
                         ),
                 ),
         )
+        .when(modal.confirm_deactivate_account, |this| {
+            this.child(render_deactivate_account_confirm_overlay(modal, cx))
+        })
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mattermost::{ClientLicense, Preference, ServerClientConfig, UserTimezone};
+    use crate::mattermost::{
+        ClientLicense, MattermostUser, Preference, ServerClientConfig, UserTimezone,
+    };
 
     fn pref(category: &str, name: &str, value: &str) -> Preference {
         Preference {
@@ -4296,5 +4577,128 @@ mod tests {
         let rolled_back = SidebarSettings::resolve(&prefs, &config);
         assert!(!rolled_back.show_unread_section);
         assert_eq!(rolled_back.group_unread_channels_summary(), "Off");
+    }
+
+    #[test]
+    fn advanced_settings_deactivate_account_visibility_gating() {
+        let email_user = MattermostUser {
+            id: "u1".to_string(),
+            auth_service: String::new(),
+            ..MattermostUser::default()
+        };
+        let saml_user = MattermostUser {
+            id: "u2".to_string(),
+            auth_service: "saml".to_string(),
+            ..MattermostUser::default()
+        };
+        let config_enabled = ServerClientConfig {
+            enable_user_deactivation: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let config_disabled = ServerClientConfig {
+            enable_user_deactivation: "false".to_string(),
+            ..ServerClientConfig::default()
+        };
+
+        assert!(
+            AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&email_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&saml_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_disabled, Some(&email_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(
+                &[],
+                &ServerClientConfig::default(),
+                Some(&email_user)
+            )
+            .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_enabled, None)
+                .show_deactivate_account
+        );
+    }
+
+    #[test]
+    fn advanced_settings_deactivate_account_confirmation_and_in_flight_guard() {
+        let email_user = MattermostUser {
+            id: "u1".to_string(),
+            auth_service: String::new(),
+            ..MattermostUser::default()
+        };
+        let config_enabled = ServerClientConfig {
+            enable_user_deactivation: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let visible =
+            AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&email_user));
+        let hidden = AdvancedSettings::resolve(&[]);
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+
+        // Hidden section cannot be edited or confirmed.
+        assert!(!modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &hidden));
+        assert!(!modal.open_deactivate_confirmation(&hidden));
+        assert!(!modal.confirm_deactivate_account);
+
+        // Visible section expands and opens confirmation overlay.
+        assert!(modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &visible));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::DeactivateAccount)
+        );
+        modal.error = Some("Stale".to_string());
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.confirm_deactivate_account);
+        assert_eq!(modal.error, None);
+
+        // Dismissing confirmation leaves User Settings open.
+        assert!(modal.dismiss_deactivate_confirmation());
+        assert!(!modal.confirm_deactivate_account);
+
+        // Switching tabs dismisses confirmation cleanly when not in flight.
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.switch_tab(UserSettingsTab::Display));
+        assert!(!modal.confirm_deactivate_account);
+        assert_eq!(modal.expanded_advanced_section, None);
+
+        // Re-open on Advanced tab and start deactivation.
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &visible));
+        assert!(!modal.start_deactivating()); // Cannot start without confirmation open.
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.start_deactivating());
+        assert!(modal.is_deactivating);
+        assert!(!modal.can_close());
+
+        // In-flight guard blocks duplicate submissions, dismissal, tab switch, and edits.
+        assert!(!modal.start_deactivating());
+        assert!(!modal.dismiss_deactivate_confirmation());
+        assert!(modal.confirm_deactivate_account);
+        assert!(!modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+        assert!(!modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &visible));
+        modal.cancel_edit();
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::DeactivateAccount)
+        );
+
+        // Step-1 failure clears in-flight state, dismisses confirmation, and surfaces inline error.
+        modal.finish_deactivate_err("Failed to deactivate account");
+        assert!(!modal.is_deactivating);
+        assert!(!modal.confirm_deactivate_account);
+        assert_eq!(modal.error.as_deref(), Some("Failed to deactivate account"));
+        assert!(modal.can_close());
+        assert!(modal.switch_tab(UserSettingsTab::Display));
     }
 }

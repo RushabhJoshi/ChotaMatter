@@ -63,6 +63,7 @@ pub(crate) struct LoginApp {
     is_loading: bool,
     is_restoring_session: bool,
     error_message: Option<SharedString>,
+    login_notice: Option<SharedString>,
     pub(crate) session: Option<LoginSuccess>,
     pub(crate) teams: Vec<Team>,
     pub(crate) active_team_id: Option<String>,
@@ -213,6 +214,7 @@ impl LoginApp {
             is_loading: false,
             is_restoring_session: true,
             error_message: None,
+            login_notice: None,
             session: None,
             teams: Vec::new(),
             active_team_id: None,
@@ -272,6 +274,7 @@ impl LoginApp {
     fn apply_authenticated_session(&mut self, session: LoginSuccess, cx: &mut Context<Self>) {
         let user_id = session.user.id.clone();
         self.error_message = None;
+        self.login_notice = None;
         self.session = Some(session);
         self.sidebar_loading = true;
         self.sidebar_error = None;
@@ -637,6 +640,7 @@ impl LoginApp {
 
         self.is_loading = true;
         self.error_message = None;
+        self.login_notice = None;
         cx.notify();
 
         let entity = cx.entity().downgrade();
@@ -1249,7 +1253,11 @@ impl LoginApp {
     }
 
     pub(crate) fn advanced_settings(&self) -> settings::AdvancedSettings {
-        settings::AdvancedSettings::resolve(&self.preferences)
+        settings::AdvancedSettings::resolve_with_config(
+            &self.preferences,
+            &self.server_client_config,
+            self.session.as_ref().map(|s| &s.user),
+        )
     }
 
     fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
@@ -2477,6 +2485,7 @@ impl LoginApp {
             .detach();
         self.session = None;
         self.error_message = None;
+        self.login_notice = None;
         self.teams.clear();
         self.active_team_id = None;
         self.preferences.clear();
@@ -3168,12 +3177,76 @@ impl LoginApp {
         if self
             .user_settings_modal
             .as_ref()
-            .is_some_and(|modal| !modal.is_saving)
+            .is_some_and(|modal| modal.can_close())
         {
             self.user_settings_modal = None;
             self.clear_timezone_search(window, cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn open_deactivate_account_confirmation(&mut self, cx: &mut Context<Self>) {
+        let resolved = self.advanced_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.open_deactivate_confirmation(&resolved)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_deactivate_confirmation(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.dismiss_deactivate_confirmation()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_deactivate_account(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(modal) = self.user_settings_modal.as_mut() else {
+            return;
+        };
+        if !modal.start_deactivating() {
+            return;
+        }
+        cx.notify();
+
+        let user_id = session.user.id.clone();
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { mattermost::deactivate_account(&session, &user_id) })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    if let Some(app) = entity.upgrade() {
+                        app.update(cx, |this, cx| match result {
+                            Ok(()) => {
+                                this.sign_out(window, cx);
+                                this.login_notice =
+                                    Some("Your account has been deactivated.".into());
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                if let Some(modal) = this.user_settings_modal.as_mut() {
+                                    modal.finish_deactivate_err(err);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
     }
 
     pub(crate) fn switch_user_settings_tab(
@@ -3780,6 +3853,24 @@ impl LoginApp {
                             ),
                     ),
             )
+            .when_some(self.login_notice.as_ref(), |this, notice| {
+                this.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            Label::new(notice.clone())
+                                .text_sm()
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+            })
             .when_some(self.error_message.as_ref(), |this, err| {
                 this.child(
                     div()
@@ -3836,9 +3927,13 @@ impl Render for LoginApp {
                     return;
                 }
                 let ks = &event.keystroke;
-                if this.user_settings_modal.is_some() {
+                if let Some(modal) = this.user_settings_modal.as_ref() {
                     if ks.key == "escape" {
-                        this.close_user_settings(Some(window), cx);
+                        if modal.confirm_deactivate_account {
+                            this.dismiss_deactivate_confirmation(cx);
+                        } else {
+                            this.close_user_settings(Some(window), cx);
+                        }
                     }
                     return;
                 }
