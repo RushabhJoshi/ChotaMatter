@@ -4038,6 +4038,7 @@ dependencies = [
  "gpui-kit",
  "jiff 1.1.1",
  "keyring",
+ "regex",
  "serde",
  "serde_json",
  "ureq",

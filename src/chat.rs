@@ -2101,27 +2101,42 @@ pub(crate) enum PostBodyRenderMode {
 pub(crate) struct PostBodyProjection {
     pub mode: PostBodyRenderMode,
     pub text: String,
+    pub highlight_ranges: Vec<std::ops::Range<usize>>,
     pub is_long: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn project_post_body(
     message: &str,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
 ) -> PostBodyProjection {
+    project_post_body_with_keywords(message, enable_formatting, render_emoticons_as_emoji, &[])
+}
+
+pub(crate) fn project_post_body_with_keywords(
+    message: &str,
+    enable_formatting: bool,
+    render_emoticons_as_emoji: bool,
+    highlight_keys: &[crate::keywords::KeywordPattern],
+) -> PostBodyProjection {
     let is_long = is_long_message(message);
     if !enable_formatting {
+        let highlight_ranges = crate::keywords::find_highlight_ranges(message, highlight_keys);
         return PostBodyProjection {
             mode: PostBodyRenderMode::PlainText,
             text: message.to_string(),
+            highlight_ranges,
             is_long,
         };
     }
 
     let rendered = format_post_message_text(message, render_emoticons_as_emoji);
+    let highlighted = crate::keywords::highlight_markdown_prose(&rendered, highlight_keys);
     PostBodyProjection {
         mode: PostBodyRenderMode::Markdown,
-        text: rendered.into_owned(),
+        text: highlighted.into_owned(),
+        highlight_ranges: Vec::new(),
         is_long,
     }
 }
@@ -2132,26 +2147,47 @@ fn render_post_message_body(
     is_expanded: bool,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
+    highlight_keys: &[crate::keywords::KeywordPattern],
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
-    let projection = project_post_body(message, enable_formatting, render_emoticons_as_emoji);
+    let projection = project_post_body_with_keywords(
+        message,
+        enable_formatting,
+        render_emoticons_as_emoji,
+        highlight_keys,
+    );
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    projection.text.hash(&mut hasher);
+    projection.highlight_ranges.hash(&mut hasher);
+    let text_hash = hasher.finish();
+
     let body_element: AnyElement = match projection.mode {
         PostBodyRenderMode::Markdown => TextView::markdown(
-            SharedString::from(format!("post-md-{post_id}")),
+            SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
             projection.text,
         )
         .selectable(true)
         .into_any_element(),
         PostBodyRenderMode::PlainText => {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            projection.text.hash(&mut hasher);
-            let text_hash = hasher.finish();
-            SelectableText::new(
+            let mut plain = SelectableText::new(
                 SharedString::from(format!("post-plain-{post_id}-{text_hash:x}")),
                 projection.text,
-            )
-            .into_any_element()
+            );
+            if !projection.highlight_ranges.is_empty() {
+                let highlight_style = HighlightStyle {
+                    background_color: Some(cx.theme().warning.opacity(0.28)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                };
+                plain = plain.highlights(
+                    projection
+                        .highlight_ranges
+                        .into_iter()
+                        .map(move |range| (range, highlight_style)),
+                );
+            }
+            plain.into_any_element()
         }
     };
 
@@ -2571,6 +2607,7 @@ struct PostRowUiState {
     show_quick_reactions: bool,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
+    highlight_keys: Vec<crate::keywords::KeywordPattern>,
 }
 
 fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
@@ -2584,6 +2621,11 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let quick_emojis = app.quick_reaction_emojis.clone();
     let display = app.display_settings();
     let advanced = app.advanced_settings();
+    let highlight_keys = app
+        .session
+        .as_ref()
+        .map(|s| crate::keywords::build_all_highlightable_keys(&s.user))
+        .unwrap_or_default();
     PostRowUiState {
         hovered,
         overlay_kind,
@@ -2593,6 +2635,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
         show_quick_reactions: display.quick_reactions_active(),
         enable_formatting: advanced.formatting,
         render_emoticons_as_emoji: display.render_emoticons_as_emoji,
+        highlight_keys,
     }
 }
 
@@ -2663,6 +2706,7 @@ fn render_post_row_element(
                 show_quick_reactions: true,
                 enable_formatting: true,
                 render_emoticons_as_emoji: true,
+                highlight_keys: Vec::new(),
             })
     };
     let is_hovered = ui_state.hovered;
@@ -2673,6 +2717,7 @@ fn render_post_row_element(
     let show_quick_reactions = ui_state.show_quick_reactions;
     let enable_formatting = ui_state.enable_formatting;
     let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
+    let highlight_keys = ui_state.highlight_keys;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
     let is_dark = cx.theme().mode.is_dark();
     let author_name_color = if compact && colorize_username {
@@ -2909,6 +2954,7 @@ fn render_post_row_element(
                                 is_expanded,
                                 enable_formatting,
                                 render_emoticons_as_emoji,
+                                &highlight_keys,
                                 app_weak.as_ref(),
                                 cx,
                             ))
@@ -4588,7 +4634,8 @@ mod tests {
         build_timeline_rows_with_settings, build_timeline_rows_with_tz, channel_stream_max_width,
         emoji_display, format_channel_header_note, format_date_separator, format_file_size,
         format_post_message_text, format_post_time, is_long_message, merge_posts_into_cache,
-        project_post_body, resolve_image_preview_expanded, should_open_thread_on_post_click,
+        project_post_body, project_post_body_with_keywords, resolve_image_preview_expanded,
+        should_open_thread_on_post_click,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -5549,6 +5596,31 @@ mod tests {
         assert_eq!(long_plain.mode, PostBodyRenderMode::PlainText);
         assert_eq!(long_plain.text, long_raw);
         assert!(long_plain.is_long);
+    }
+
+    #[test]
+    fn project_post_body_with_keywords_highlights_markdown_and_plaintext_without_corrupting_code() {
+        let keys = vec![
+            crate::keywords::KeywordPattern::new("@alice", false),
+            crate::keywords::KeywordPattern::new("outage", false),
+        ];
+        let raw =
+            "Hey @alice, `outage` in inline code and\n```\n@alice outage\n```\nbut outage here!";
+
+        let md = project_post_body_with_keywords(raw, true, true, &keys);
+        assert_eq!(md.mode, PostBodyRenderMode::Markdown);
+        assert_eq!(
+            md.text,
+            "Hey <mark>@alice</mark>, `outage` in inline code and\n```\n@alice outage\n```\nbut <mark>outage</mark> here!"
+        );
+        assert!(md.highlight_ranges.is_empty());
+
+        let plain = project_post_body_with_keywords(raw, false, true, &keys);
+        assert_eq!(plain.mode, PostBodyRenderMode::PlainText);
+        assert_eq!(plain.text, raw);
+        assert_eq!(plain.highlight_ranges.len(), 2);
+        assert_eq!(&plain.text[plain.highlight_ranges[0].clone()], "@alice");
+        assert_eq!(&plain.text[plain.highlight_ranges[1].clone()], "outage");
     }
 
     #[test]
