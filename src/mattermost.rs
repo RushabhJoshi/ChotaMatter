@@ -503,6 +503,7 @@ pub struct WorkspaceLoadResult {
     pub server_client_config: ServerClientConfig,
     pub client_license: ClientLicense,
     pub sidebar: Option<TeamSidebarData>,
+    pub own_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1566,6 +1567,47 @@ pub fn mark_channels_read_optimistically(data: &mut TeamSidebarData, channel_ids
     }
 }
 
+/// Updates local channel and member message/mention counts when a WebSocket `posted` event arrives.
+pub fn apply_posted_to_sidebar(
+    data: &mut TeamSidebarData,
+    current_user_id: &str,
+    post: &Post,
+    mentions: &[String],
+    is_active_channel: bool,
+    is_active_thread: bool,
+) -> bool {
+    let Some(channel) = data.channels.iter_mut().find(|c| c.id == post.channel_id) else {
+        return false;
+    };
+
+    let is_root = post.root_id.is_empty();
+    channel.total_msg_count += 1;
+    channel.last_post_at = channel.last_post_at.max(post.create_at);
+    if is_root {
+        channel.total_msg_count_root += 1;
+        channel.last_root_post_at = channel.last_root_post_at.max(post.create_at);
+    }
+
+    let total = channel.total_msg_count;
+    let total_root = channel.total_msg_count_root;
+
+    if let Some(member) = data.members_by_channel.get_mut(&post.channel_id) {
+        let is_own_post = post.user_id == current_user_id;
+        let is_viewed_here = is_own_post || (is_active_channel && (is_root || is_active_thread));
+        if is_viewed_here {
+            member.msg_count = total;
+            if is_root {
+                member.msg_count_root = total_root;
+            }
+        } else if mentions.iter().any(|id| id == current_user_id) {
+            member.mention_count += 1;
+            member.mention_count_root += 1;
+        }
+    }
+
+    true
+}
+
 pub fn update_sidebar_category(
     session: &LoginSuccess,
     team_id: &str,
@@ -1793,6 +1835,20 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         None => None,
     };
 
+    let own_status = sidebar
+        .as_ref()
+        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned())
+        .or_else(|| {
+            fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
+                .ok()
+                .and_then(|statuses| {
+                    statuses
+                        .into_iter()
+                        .find(|st| st.user_id == session.user.id)
+                        .map(|st| st.status)
+                })
+        });
+
     Ok(WorkspaceLoadResult {
         teams,
         active_team_id,
@@ -1800,6 +1856,7 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         server_client_config,
         client_license,
         sidebar,
+        own_status,
     })
 }
 
@@ -4641,5 +4698,142 @@ mod tests {
         assert_eq!(encoded["notify_props"]["desktop"], "mention");
         assert_eq!(encoded["notify_props"]["calls_mobile_sound"], "true");
         assert_eq!(encoded["notify_props"]["unknown_custom_key"], "keep_me");
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_updates_unreads_respecting_muted_and_crt() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+
+        // Normal channel: ch_public (id = "ch1"), muted channel: ch_muted ("ch2")
+        let ch1 = Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        };
+        let mut ch2 = ch1.clone();
+        ch2.id = "ch2".into();
+        ch2.name = "muted-chan".into();
+
+        data.channels = vec![ch1, ch2];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+        data.members_by_channel.insert(
+            "ch2".into(),
+            ChannelMember {
+                channel_id: "ch2".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                notify_props: ChannelNotifyProps {
+                    mark_unread: "mention".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        // 1. Thread reply in ch1 when CRT is enabled -> not unread unless mentioned
+        let reply_post = Post {
+            id: "p1".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &reply_post,
+            &[],
+            false,
+            false,
+        ));
+        let (unread_crt, mentions_crt, _, _) = calculate_unread(
+            &data.channels[0],
+            data.members_by_channel.get("ch1"),
+            true,
+            false,
+        );
+        assert!(!unread_crt);
+        assert_eq!(mentions_crt, 0);
+
+        // With CRT disabled, that same post marks ch1 unread
+        let (unread_no_crt, _, _, _) = calculate_unread(
+            &data.channels[0],
+            data.members_by_channel.get("ch1"),
+            false,
+            false,
+        );
+        assert!(unread_no_crt);
+
+        // 2. Non-mention in muted ch2 -> stays read
+        let muted_post = Post {
+            id: "p2".into(),
+            channel_id: "ch2".into(),
+            user_id: "u-other".into(),
+            create_at: 3_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &muted_post,
+            &[],
+            false,
+            false,
+        ));
+        let (unread_muted, mentions_muted, _, is_muted) = calculate_unread(
+            &data.channels[1],
+            data.members_by_channel.get("ch2"),
+            true,
+            false,
+        );
+        assert!(is_muted);
+        assert!(!unread_muted);
+        assert_eq!(mentions_muted, 0);
+
+        // 3. Mention in muted ch2 -> increments mention count and marks unread
+        let mention_post = Post {
+            id: "p3".into(),
+            channel_id: "ch2".into(),
+            user_id: "u-other".into(),
+            create_at: 4_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &mention_post,
+            &["u-me".to_string()],
+            false,
+            false,
+        ));
+        let (unread_muted_mention, mentions_muted_after, _, _) = calculate_unread(
+            &data.channels[1],
+            data.members_by_channel.get("ch2"),
+            true,
+            false,
+        );
+        assert!(unread_muted_mention);
+        assert_eq!(mentions_muted_after, 1);
     }
 }

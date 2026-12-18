@@ -249,6 +249,47 @@ pub fn merge_posts_into_cache(
     cache.error = None;
 }
 
+pub fn append_realtime_post_to_cache(cache: &mut ChannelChatCache, post: Post) -> bool {
+    if cache.posts_by_id.contains_key(&post.id) {
+        return false;
+    }
+    if !post.root_id.is_empty()
+        && let Some(root) = cache.posts_by_id.get_mut(&post.root_id)
+    {
+        root.reply_count += 1;
+    }
+    let post_id = post.id.clone();
+    cache.posts_by_id.insert(post_id.clone(), post);
+    cache.chronological_ids.push(post_id);
+    cache.chronological_ids.sort_by(|a, b| {
+        let pa = &cache.posts_by_id[a];
+        let pb = &cache.posts_by_id[b];
+        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+    });
+    cache.oldest_post_id = cache.chronological_ids.first().cloned();
+    true
+}
+
+pub fn append_realtime_post_to_thread(thread: &mut ActiveThreadState, post: Post) -> bool {
+    if thread.channel_id != post.channel_id
+        || (post.root_id != thread.root_post_id && post.id != thread.root_post_id)
+    {
+        return false;
+    }
+    if thread.posts_by_id.contains_key(&post.id) {
+        return false;
+    }
+    let post_id = post.id.clone();
+    thread.posts_by_id.insert(post_id.clone(), post);
+    thread.chronological_ids.push(post_id);
+    thread.chronological_ids.sort_by(|a, b| {
+        let pa = &thread.posts_by_id[a];
+        let pb = &thread.posts_by_id[b];
+        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+    });
+    true
+}
+
 pub fn format_date_separator(date: jiff::civil::Date, today: jiff::civil::Date) -> String {
     if date == today {
         "Today".to_string()
@@ -4583,7 +4624,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, PostBodyRenderMode, TimelineRow, author_username_color,
+        ActiveThreadState, ChannelChatCache, PostBodyRenderMode, TimelineRow,
+        append_realtime_post_to_cache, append_realtime_post_to_thread, author_username_color,
         bounded_image_preview_size, build_timeline_rows_with_display,
         build_timeline_rows_with_settings, build_timeline_rows_with_tz, channel_stream_max_width,
         emoji_display, format_channel_header_note, format_date_separator, format_file_size,
@@ -5805,5 +5847,54 @@ mod tests {
             ),
             UnreadScrollTarget::Bottom
         );
+    }
+
+    #[test]
+    fn append_realtime_post_to_cache_deduplicates_and_updates_root_reply_count() {
+        let mut cache = ChannelChatCache {
+            has_loaded_once: true,
+            ..Default::default()
+        };
+        let mut root = sample_post("root-1", "u1", 1_000, "root");
+        root.channel_id = "ch-1".into();
+        assert!(append_realtime_post_to_cache(&mut cache, root.clone()));
+        assert!(!append_realtime_post_to_cache(&mut cache, root));
+        assert_eq!(cache.chronological_ids, vec!["root-1"]);
+
+        let mut reply = sample_post("reply-1", "u2", 2_000, "reply");
+        reply.channel_id = "ch-1".into();
+        reply.root_id = "root-1".into();
+        assert!(append_realtime_post_to_cache(&mut cache, reply.clone()));
+        assert!(!append_realtime_post_to_cache(&mut cache, reply));
+        assert_eq!(cache.chronological_ids, vec!["root-1", "reply-1"]);
+        assert_eq!(cache.posts_by_id["root-1"].reply_count, 1);
+    }
+
+    #[test]
+    fn append_realtime_post_to_thread_filters_and_deduplicates() {
+        let mut root = sample_post("root-1", "u1", 1_000, "root");
+        root.channel_id = "ch-1".into();
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("root-1".into(), root);
+        let mut thread = ActiveThreadState {
+            channel_id: "ch-1".into(),
+            root_post_id: "root-1".into(),
+            posts_by_id,
+            chronological_ids: vec!["root-1".into()],
+            is_loading: false,
+            error: None,
+        };
+
+        let mut unrelated = sample_post("other-1", "u2", 1_500, "unrelated");
+        unrelated.channel_id = "ch-1".into();
+        unrelated.root_id = "root-2".into();
+        assert!(!append_realtime_post_to_thread(&mut thread, unrelated));
+
+        let mut reply = sample_post("reply-1", "u2", 2_000, "reply");
+        reply.channel_id = "ch-1".into();
+        reply.root_id = "root-1".into();
+        assert!(append_realtime_post_to_thread(&mut thread, reply.clone()));
+        assert!(!append_realtime_post_to_thread(&mut thread, reply));
+        assert_eq!(thread.chronological_ids, vec!["root-1", "reply-1"]);
     }
 }
