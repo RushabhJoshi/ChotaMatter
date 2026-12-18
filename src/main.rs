@@ -1249,7 +1249,7 @@ impl LoginApp {
     }
 
     pub(crate) fn advanced_settings(&self) -> settings::AdvancedSettings {
-        settings::AdvancedSettings::resolve(&self.preferences)
+        settings::AdvancedSettings::resolve(&self.preferences, &self.server_client_config)
     }
 
     fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
@@ -1314,6 +1314,7 @@ impl LoginApp {
         };
 
         let display = self.display_settings();
+        let advanced = self.advanced_settings();
         let tz = &display.timezone;
         let today = jiff::Timestamp::now().to_zoned_datetime(tz.clone()).date();
         let empty_statuses = HashMap::new();
@@ -1322,12 +1323,13 @@ impl LoginApp {
             .as_ref()
             .map(|d| &d.statuses_by_user_id)
             .unwrap_or(&empty_statuses);
-        let new_rows = chat::build_timeline_rows_with_display(
+        let new_rows = chat::build_timeline_rows_with_settings(
             cache,
             &item,
             &self.users_by_id,
             &session.user,
             &display,
+            &advanced,
             statuses_by_user_id,
             tz,
             today,

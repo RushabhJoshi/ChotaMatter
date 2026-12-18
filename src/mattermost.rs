@@ -354,6 +354,12 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub experimental_group_unread_channels: String,
+    #[serde(
+        rename = "EnableJoinLeaveMessageByDefault",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_join_leave_message_by_default: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -3169,6 +3175,24 @@ mod tests {
 
         let missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.experimental_group_unread_channels, "");
+    }
+
+    #[test]
+    fn server_client_config_enable_join_leave_message_by_default_deserializes() {
+        let on: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": "true"}"#).unwrap();
+        assert_eq!(on.enable_join_leave_message_by_default, "true");
+
+        let off: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": "false"}"#).unwrap();
+        assert_eq!(off.enable_join_leave_message_by_default, "false");
+
+        let null_val: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": null}"#).unwrap();
+        assert_eq!(null_val.enable_join_leave_message_by_default, "");
+
+        let missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.enable_join_leave_message_by_default, "");
     }
 
     #[test]

@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -649,6 +651,7 @@ struct TimelineBuildOptions<'a> {
     compact: bool,
     colorize_username: bool,
     availability_status_on_posts: bool,
+    show_join_leave: bool,
     tz: &'a jiff::tz::TimeZone,
     today: jiff::civil::Date,
 }
@@ -676,6 +679,7 @@ pub fn build_timeline_rows_with_tz(
             compact: false,
             colorize_username: false,
             availability_status_on_posts: true,
+            show_join_leave: true,
             tz,
             today,
         },
@@ -683,6 +687,7 @@ pub fn build_timeline_rows_with_tz(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_timeline_rows_with_display(
     cache: &ChannelChatCache,
@@ -706,11 +711,90 @@ pub fn build_timeline_rows_with_display(
             compact: display.is_compact(),
             colorize_username: display.colorizes_usernames(),
             availability_status_on_posts: display.availability_status_on_posts,
+            show_join_leave: true,
             tz,
             today,
         },
         statuses_by_user_id,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_timeline_rows_with_settings(
+    cache: &ChannelChatCache,
+    item: &SidebarChannelItem,
+    users_by_id: &HashMap<String, MattermostUser>,
+    current_user: &MattermostUser,
+    display: &crate::settings::DisplaySettings,
+    advanced: &crate::settings::AdvancedSettings,
+    statuses_by_user_id: &HashMap<String, String>,
+    tz: &jiff::tz::TimeZone,
+    today: jiff::civil::Date,
+) -> Vec<TimelineRow> {
+    build_timeline_rows_core(
+        cache,
+        item,
+        users_by_id,
+        current_user,
+        TimelineBuildOptions {
+            crt_enabled: display.collapsed_reply_threads,
+            name_format: display.teammate_name_display.as_str(),
+            military_time: display.use_military_time,
+            compact: display.is_compact(),
+            colorize_username: display.colorizes_usernames(),
+            availability_status_on_posts: display.availability_status_on_posts,
+            show_join_leave: advanced.join_leave,
+            tz,
+            today,
+        },
+        statuses_by_user_id,
+    )
+}
+
+fn is_join_leave_post_type(post_type: &str) -> bool {
+    matches!(
+        post_type,
+        "system_join_leave"
+            | "system_join_channel"
+            | "system_leave_channel"
+            | "system_add_remove"
+            | "system_add_to_channel"
+            | "system_remove_from_channel"
+            | "system_join_team"
+            | "system_leave_team"
+            | "system_add_to_team"
+            | "system_remove_from_team"
+            | "system_combined_user_activity"
+    )
+}
+
+fn props_involve_username(props: &serde_json::Value, username: &str) -> bool {
+    if username.is_empty() {
+        return false;
+    }
+    let direct_match = ["username", "addedUsername", "removedUsername"]
+        .iter()
+        .any(|key| props.get(key).and_then(|v| v.as_str()) == Some(username));
+    if direct_match {
+        return true;
+    }
+    props
+        .get("user_activity_posts")
+        .and_then(|v| v.as_array())
+        .is_some_and(|nested| {
+            nested.iter().any(|entry| {
+                entry
+                    .get("props")
+                    .is_some_and(|nested_props| props_involve_username(nested_props, username))
+            })
+        })
+}
+
+fn should_filter_join_leave_post(post: &Post, show_join_leave: bool, current_username: &str) -> bool {
+    if show_join_leave || !is_join_leave_post_type(&post.post_type) {
+        return false;
+    }
+    !props_involve_username(&post.props, current_username)
 }
 
 fn build_timeline_rows_core(
@@ -728,6 +812,7 @@ fn build_timeline_rows_core(
         compact,
         colorize_username,
         availability_status_on_posts,
+        show_join_leave,
         tz,
         today,
     } = options;
@@ -757,6 +842,10 @@ fn build_timeline_rows_core(
 
         // In Collapsed Reply Threads mode, replies live in the thread RHS panel.
         if crt_enabled && !post.root_id.is_empty() {
+            continue;
+        }
+
+        if should_filter_join_leave_post(post, show_join_leave, &current_user.username) {
             continue;
         }
 
@@ -1958,28 +2047,77 @@ pub(crate) fn format_post_message_text<'a>(
     std::borrow::Cow::Owned(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostBodyRenderMode {
+    Markdown,
+    PlainText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostBodyProjection {
+    pub mode: PostBodyRenderMode,
+    pub text: String,
+    pub is_long: bool,
+}
+
+pub(crate) fn project_post_body(
+    message: &str,
+    enable_formatting: bool,
+    render_emoticons_as_emoji: bool,
+) -> PostBodyProjection {
+    let is_long = is_long_message(message);
+    if !enable_formatting {
+        return PostBodyProjection {
+            mode: PostBodyRenderMode::PlainText,
+            text: message.to_string(),
+            is_long,
+        };
+    }
+
+    let rendered = format_post_message_text(message, render_emoticons_as_emoji);
+    PostBodyProjection {
+        mode: PostBodyRenderMode::Markdown,
+        text: rendered.into_owned(),
+        is_long,
+    }
+}
+
 fn render_post_message_body(
     post_id: &str,
     message: &str,
     is_expanded: bool,
+    enable_formatting: bool,
     render_emoticons_as_emoji: bool,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
-    let rendered_message = format_post_message_text(message, render_emoticons_as_emoji);
-    let md_view = TextView::markdown(
-        SharedString::from(format!("post-md-{post_id}")),
-        rendered_message.into_owned(),
-    )
-    .selectable(true);
+    let projection = project_post_body(message, enable_formatting, render_emoticons_as_emoji);
+    let body_element: AnyElement = match projection.mode {
+        PostBodyRenderMode::Markdown => TextView::markdown(
+            SharedString::from(format!("post-md-{post_id}")),
+            projection.text,
+        )
+        .selectable(true)
+        .into_any_element(),
+        PostBodyRenderMode::PlainText => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            projection.text.hash(&mut hasher);
+            let text_hash = hasher.finish();
+            SelectableText::new(
+                SharedString::from(format!("post-plain-{post_id}-{text_hash:x}")),
+                projection.text,
+            )
+            .into_any_element()
+        }
+    };
 
-    if !is_long_message(message) {
+    if !projection.is_long {
         return div()
             .w_full()
             .min_w_0()
             .text_sm()
             .text_color(cx.theme().foreground)
-            .child(md_view)
+            .child(body_element)
             .into_any_element();
     }
 
@@ -1995,7 +2133,7 @@ fn render_post_message_body(
                     .min_w_0()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(md_view),
+                    .child(body_element),
             )
             .child(render_show_more_button(post_id, true, app_weak, cx))
             .into_any_element()
@@ -2013,7 +2151,7 @@ fn render_post_message_body(
                     .overflow_hidden()
                     .text_sm()
                     .text_color(cx.theme().foreground)
-                    .child(md_view)
+                    .child(body_element)
                     .child(
                         div()
                             .absolute()
@@ -2387,6 +2525,7 @@ struct PostRowUiState {
     quick_emojis: Vec<String>,
     click_to_reply: bool,
     show_quick_reactions: bool,
+    enable_formatting: bool,
     render_emoticons_as_emoji: bool,
 }
 
@@ -2400,6 +2539,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let saved = is_post_saved(&app.preferences, post_id);
     let quick_emojis = app.quick_reaction_emojis.clone();
     let display = app.display_settings();
+    let advanced = app.advanced_settings();
     PostRowUiState {
         hovered,
         overlay_kind,
@@ -2407,6 +2547,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
         quick_emojis,
         click_to_reply: display.click_to_reply,
         show_quick_reactions: display.quick_reactions_active(),
+        enable_formatting: advanced.formatting,
         render_emoticons_as_emoji: display.render_emoticons_as_emoji,
     }
 }
@@ -2476,6 +2617,7 @@ fn render_post_row_element(
                 quick_emojis: vec!["+1".into(), "birthday".into(), "tada".into()],
                 click_to_reply: true,
                 show_quick_reactions: true,
+                enable_formatting: true,
                 render_emoticons_as_emoji: true,
             })
     };
@@ -2485,6 +2627,7 @@ fn render_post_row_element(
     let quick_emojis = ui_state.quick_emojis;
     let click_to_reply = ui_state.click_to_reply;
     let show_quick_reactions = ui_state.show_quick_reactions;
+    let enable_formatting = ui_state.enable_formatting;
     let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
     let is_dark = cx.theme().mode.is_dark();
@@ -2720,6 +2863,7 @@ fn render_post_row_element(
                                 expand_key,
                                 message,
                                 is_expanded,
+                                enable_formatting,
                                 render_emoticons_as_emoji,
                                 app_weak.as_ref(),
                                 cx,
@@ -4395,11 +4539,12 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, TimelineRow, author_username_color, bounded_image_preview_size,
-        build_timeline_rows_with_display, build_timeline_rows_with_tz, channel_stream_max_width,
+        ChannelChatCache, PostBodyRenderMode, TimelineRow, author_username_color,
+        bounded_image_preview_size, build_timeline_rows_with_display,
+        build_timeline_rows_with_settings, build_timeline_rows_with_tz, channel_stream_max_width,
         emoji_display, format_channel_header_note, format_date_separator, format_file_size,
         format_post_message_text, format_post_time, is_long_message, merge_posts_into_cache,
-        resolve_image_preview_expanded, should_open_thread_on_post_click,
+        project_post_body, resolve_image_preview_expanded, should_open_thread_on_post_click,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -5337,5 +5482,180 @@ mod tests {
         for id in ["p1", "p2", "p3", "p4", "p5"] {
             assert_eq!(status_for(&rows_off, id), None);
         }
+    }
+
+    #[test]
+    fn project_post_body_bypasses_markdown_and_emoticons_when_formatting_disabled() {
+        let raw = "**bold** :)\nline 2";
+        let formatted = project_post_body(raw, true, true);
+        assert_eq!(formatted.mode, PostBodyRenderMode::Markdown);
+        assert_eq!(formatted.text, "**bold** 🙂\nline 2");
+        assert!(!formatted.is_long);
+
+        let plain = project_post_body(raw, false, true);
+        assert_eq!(plain.mode, PostBodyRenderMode::PlainText);
+        assert_eq!(plain.text, raw);
+        assert!(!plain.is_long);
+
+        let long_raw = (0..20)
+            .map(|i| format!("Line {i} :) *raw*"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_plain = project_post_body(&long_raw, false, true);
+        assert_eq!(long_plain.mode, PostBodyRenderMode::PlainText);
+        assert_eq!(long_plain.text, long_raw);
+        assert!(long_plain.is_long);
+    }
+
+    #[test]
+    fn build_timeline_rows_with_settings_filters_join_leave_posts_except_current_user() {
+        let me = sample_user("u1", "alice", "Alice", "Smith");
+        let bob = sample_user("u2", "bob", "Bob", "Jones");
+        let users = HashMap::from([("u1".to_string(), me.clone()), ("u2".to_string(), bob)]);
+
+        let join_leave_types = [
+            "system_join_leave",
+            "system_join_channel",
+            "system_leave_channel",
+            "system_add_remove",
+            "system_add_to_channel",
+            "system_remove_from_channel",
+            "system_join_team",
+            "system_leave_team",
+            "system_add_to_team",
+            "system_remove_from_team",
+            "system_combined_user_activity",
+        ];
+
+        let mut posts = Vec::new();
+        let mut ts = 1_700_000_000_000i64;
+        for (idx, post_type) in join_leave_types.iter().enumerate() {
+            let mut p = sample_post(&format!("jl-{idx}"), "u2", ts, &format!("msg {post_type}"));
+            p.post_type = (*post_type).to_string();
+            p.props = serde_json::json!({ "username": "bob" });
+            posts.push(p);
+            ts += 1_000;
+        }
+
+        // Non-join/leave system post should always remain visible.
+        let mut header_post = sample_post("sys-header", "u2", ts, "updated header");
+        header_post.post_type = "system_header_change".to_string();
+        posts.push(header_post);
+        ts += 1_000;
+
+        // Current-user exceptions: username, addedUsername, removedUsername, and nested user_activity_posts.
+        let mut self_join = sample_post("self-join", "u1", ts, "alice joined");
+        self_join.post_type = "system_join_channel".to_string();
+        self_join.props = serde_json::json!({ "username": "alice" });
+        posts.push(self_join);
+        ts += 1_000;
+
+        let mut self_added = sample_post("self-added", "u2", ts, "alice added");
+        self_added.post_type = "system_add_to_channel".to_string();
+        self_added.props = serde_json::json!({ "addedUsername": "alice", "username": "bob" });
+        posts.push(self_added);
+        ts += 1_000;
+
+        let mut self_removed = sample_post("self-removed", "u2", ts, "alice removed");
+        self_removed.post_type = "system_remove_from_channel".to_string();
+        self_removed.props = serde_json::json!({ "removedUsername": "alice", "username": "bob" });
+        posts.push(self_removed);
+        ts += 1_000;
+
+        let mut combined_with_me = sample_post("combined-me", "u2", ts, "combined activity");
+        combined_with_me.post_type = "system_combined_user_activity".to_string();
+        combined_with_me.props = serde_json::json!({
+            "user_activity_posts": [
+                { "type": "system_join_channel", "props": { "username": "bob" } },
+                { "type": "system_add_to_channel", "props": { "addedUsername": "alice" } }
+            ]
+        });
+        posts.push(combined_with_me);
+
+        let mut cache = ChannelChatCache::default();
+        let order: Vec<String> = posts.iter().map(|p| p.id.clone()).collect();
+        merge_posts_into_cache(
+            &mut cache,
+            ChannelPostsPayload {
+                post_list: PostList {
+                    order: order.into_iter().rev().collect(),
+                    posts: posts.into_iter().map(|p| (p.id.clone(), p)).collect(),
+                    next_post_id: String::new(),
+                    prev_post_id: String::new(),
+                    has_next: false,
+                    matches: HashMap::new(),
+                },
+                stats: None,
+                users: HashMap::new(),
+            },
+            false,
+        );
+
+        let display = crate::settings::DisplaySettings::resolve(
+            &[],
+            &crate::mattermost::UserTimezone::default(),
+            &crate::mattermost::ServerClientConfig::default(),
+            &crate::mattermost::ClientLicense::default(),
+        );
+        let tz = jiff::tz::TimeZone::UTC;
+        let today = jiff::civil::date(2023, 11, 14);
+
+        let adv_on = crate::settings::AdvancedSettings {
+            send_on_ctrl_enter: crate::settings::SendOnCtrlEnterMode::CodeBlocksOnly,
+            formatting: true,
+            join_leave: true,
+        };
+        let rows_on = build_timeline_rows_with_settings(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &display,
+            &adv_on,
+            &HashMap::new(),
+            &tz,
+            today,
+        );
+        let sys_ids_on: Vec<&str> = rows_on
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::SystemMessage { post_id, .. } => Some(post_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sys_ids_on.len(), 16);
+
+        let adv_off = crate::settings::AdvancedSettings {
+            join_leave: false,
+            ..adv_on
+        };
+        let rows_off = build_timeline_rows_with_settings(
+            &cache,
+            &sample_item(),
+            &users,
+            &me,
+            &display,
+            &adv_off,
+            &HashMap::new(),
+            &tz,
+            today,
+        );
+        let sys_ids_off: Vec<&str> = rows_off
+            .iter()
+            .filter_map(|r| match r {
+                TimelineRow::SystemMessage { post_id, .. } => Some(post_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sys_ids_off,
+            vec![
+                "sys-header",
+                "self-join",
+                "self-added",
+                "self-removed",
+                "combined-me"
+            ]
+        );
     }
 }
