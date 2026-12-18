@@ -451,6 +451,11 @@ impl LoginApp {
                 }
 
                 self.handle_posted_notification(&posted, cx);
+                search::apply_posted_to_rhs_list(
+                    self.search.mode,
+                    &mut self.search.results,
+                    &posted.post,
+                );
                 true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
@@ -465,8 +470,103 @@ impl LoginApp {
                 self.apply_updated_user(user);
                 true
             }
+            websocket::WebSocketEvent::PreferenceChanged(pref) => {
+                self.handle_preference_sync(vec![pref], false)
+            }
+            websocket::WebSocketEvent::PreferencesChanged(prefs) => {
+                self.handle_preference_sync(prefs, false)
+            }
+            websocket::WebSocketEvent::PreferencesDeleted(prefs) => {
+                self.handle_preference_sync(prefs, true)
+            }
+            websocket::WebSocketEvent::PostEdited(edited_post) => {
+                let mut updated_active_channel = false;
+                let mut changed = false;
+                let active_channel = self.selected_channel_id.clone();
+                for (ch_id, cache) in &mut self.chat_caches {
+                    if chat::apply_post_edited_to_cache(cache, &edited_post) {
+                        changed = true;
+                        if active_channel.as_deref() == Some(ch_id.as_str()) {
+                            updated_active_channel = true;
+                        }
+                    }
+                }
+                if let Some(thread) = self.active_thread.as_mut()
+                    && chat::apply_post_edited_to_thread(thread, &edited_post)
+                {
+                    changed = true;
+                }
+                if search::apply_post_edited_to_rhs_list(
+                    self.search.mode,
+                    &mut self.search.results,
+                    &edited_post,
+                ) {
+                    changed = true;
+                }
+                if updated_active_channel {
+                    self.rebuild_active_timeline(true, cx);
+                }
+                changed
+            }
+            websocket::WebSocketEvent::PostDeleted(deleted_post) => {
+                let mut updated_active_channel = false;
+                let mut changed = false;
+                let active_channel = self.selected_channel_id.clone();
+                for (ch_id, cache) in &mut self.chat_caches {
+                    if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
+                        changed = true;
+                        if active_channel.as_deref() == Some(ch_id.as_str()) {
+                            updated_active_channel = true;
+                        }
+                    }
+                }
+                if let Some(thread) = self.active_thread.as_mut()
+                    && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
+                {
+                    changed = true;
+                }
+                if search::apply_post_deleted_to_rhs_list(
+                    self.search.mode,
+                    &mut self.search.results,
+                    &deleted_post.id,
+                ) {
+                    changed = true;
+                }
+                if updated_active_channel {
+                    self.rebuild_active_timeline(true, cx);
+                }
+                changed
+            }
             websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
         }
+    }
+
+    fn handle_preference_sync(&mut self, prefs: Vec<Preference>, deleted: bool) -> bool {
+        let mut cached_posts = HashMap::new();
+        if !deleted && self.search.mode == search::RhsMode::SavedMessages {
+            for pref in &prefs {
+                if pref.category == "flagged_post"
+                    && pref.value == "true"
+                    && let Some(post) = self.find_post(&pref.name).cloned().or_else(|| {
+                        self.search
+                            .results
+                            .iter()
+                            .find(|item| item.post.id == pref.name)
+                            .map(|item| item.post.clone())
+                    })
+                {
+                    cached_posts.insert(pref.name.clone(), post);
+                }
+            }
+        }
+        apply_preference_sync_events(
+            &mut self.preferences,
+            prefs,
+            deleted,
+            self.search.mode,
+            &mut self.search.results,
+            |id| cached_posts.get(id).cloned(),
+        )
     }
 
     fn handle_posted_notification(
@@ -5157,6 +5257,75 @@ fn apply_status_change(
     changed
 }
 
+fn apply_preference_sync_events(
+    preferences: &mut Vec<Preference>,
+    prefs: Vec<Preference>,
+    deleted: bool,
+    rhs_mode: search::RhsMode,
+    rhs_results: &mut Vec<search::SearchResultItem>,
+    lookup_cached_post: impl Fn(&str) -> Option<mattermost::Post>,
+) -> bool {
+    let mut changed = false;
+    for pref in prefs {
+        if deleted {
+            let before_prefs = preferences.len();
+            preferences.retain(|p| !(p.category == pref.category && p.name == pref.name));
+            if preferences.len() != before_prefs {
+                changed = true;
+            }
+            if pref.category == "flagged_post"
+                && search::apply_saved_post_to_rhs_list(
+                    rhs_mode,
+                    rhs_results,
+                    None,
+                    &pref.name,
+                    false,
+                    None,
+                )
+                .is_some()
+            {
+                changed = true;
+            }
+        } else {
+            if let Some(existing) = preferences
+                .iter_mut()
+                .find(|p| p.category == pref.category && p.name == pref.name)
+            {
+                if existing.value != pref.value || existing.user_id != pref.user_id {
+                    existing.value = pref.value.clone();
+                    existing.user_id = pref.user_id.clone();
+                    changed = true;
+                }
+            } else {
+                preferences.push(pref.clone());
+                changed = true;
+            }
+
+            if pref.category == "flagged_post" {
+                let is_saved = pref.value == "true";
+                let cached_post = if is_saved {
+                    lookup_cached_post(&pref.name)
+                } else {
+                    None
+                };
+                let before_len = rhs_results.len();
+                search::apply_saved_post_to_rhs_list(
+                    rhs_mode,
+                    rhs_results,
+                    cached_post,
+                    &pref.name,
+                    is_saved,
+                    None,
+                );
+                if rhs_results.len() != before_len {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::detect_image_format;
@@ -5233,5 +5402,120 @@ mod tests {
             "u2".to_string(),
             "dnd".to_string(),
         ));
+    }
+
+    #[test]
+    fn apply_preference_sync_events_updates_preferences_and_cached_only_saved_messages() {
+        use crate::{Preference, mattermost, search};
+        use std::collections::HashMap;
+
+        let cached_post = mattermost::Post {
+            id: "p-cached".to_string(),
+            channel_id: "c1".to_string(),
+            message: "cached msg".to_string(),
+            ..Default::default()
+        };
+        let cache = HashMap::from([("p-cached".to_string(), cached_post)]);
+
+        let mut preferences = vec![Preference {
+            user_id: "u1".to_string(),
+            category: "flagged_post".to_string(),
+            name: "p-existing".to_string(),
+            value: "true".to_string(),
+        }];
+        let mut rhs_results = vec![search::SearchResultItem {
+            post: mattermost::Post {
+                id: "p-existing".to_string(),
+                channel_id: "c1".to_string(),
+                message: "existing".to_string(),
+                ..Default::default()
+            },
+            matches: Vec::new(),
+        }];
+
+        // Remote save of a locally cached post updates preferences AND prepends to Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-cached".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(mattermost::is_post_saved(&preferences, "p-cached"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached", "p-existing"]
+        );
+
+        // Remote save of an uncached post updates preferences but does NOT insert into Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-uncached".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(mattermost::is_post_saved(&preferences, "p-uncached"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached", "p-existing"]
+        );
+
+        // Remote preferences_deleted removes preference AND removes from Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-existing".to_string(),
+                value: "true".to_string(),
+            }],
+            true,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(!mattermost::is_post_saved(&preferences, "p-existing"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached"]
+        );
+
+        // Non-flagged preference upsert updates preferences without touching RHS results
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "display_settings".to_string(),
+                name: "use_military_time".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert_eq!(rhs_results.len(), 1);
     }
 }
