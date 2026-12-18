@@ -841,6 +841,80 @@ impl LoginApp {
         .detach();
     }
 
+    pub(crate) fn toggle_saved_messages(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.dropdown_open = false;
+        let transition =
+            self.apply_rhs_transition(search::RhsAction::ToggleSavedMessages, window, cx);
+        if transition.should_fetch {
+            self.fetch_saved_messages(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fetch_saved_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
+        self.search.is_loading = true;
+        self.search.error = None;
+        self.search.has_searched = true;
+        self.search.page = 0;
+        self.search.has_more = false;
+        self.search.results.clear();
+        cx.notify();
+
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_flagged_posts(&session, &known_user_ids) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.search.request_seq != req_seq
+                    || this.search.mode != search::RhsMode::SavedMessages
+                {
+                    return;
+                }
+                this.search.is_loading = false;
+                match result {
+                    Ok(mut payload) => {
+                        let users = std::mem::take(&mut payload.users);
+                        this.merge_users(users, cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                        let post_list = payload.post_list;
+                        let mut new_items = Vec::with_capacity(post_list.order.len());
+                        for post_id in &post_list.order {
+                            if let Some(post) = post_list.posts.get(post_id) {
+                                new_items.push(search::SearchResultItem {
+                                    post: post.clone(),
+                                    matches: Vec::new(),
+                                });
+                            }
+                        }
+                        this.search.results = new_items;
+                        this.search.has_more = false;
+                        this.search.error = None;
+                    }
+                    Err(err) => {
+                        this.search.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
         if self.search.dropdown_open {
             self.search.dropdown_open = false;
@@ -3239,9 +3313,17 @@ impl LoginApp {
             return;
         };
         let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
-        if was_saved {
+        let removed_from_rhs = if was_saved {
             self.preferences
                 .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+            search::apply_saved_post_to_rhs_list(
+                self.search.mode,
+                &mut self.search.results,
+                None,
+                &post_id,
+                false,
+                None,
+            )
         } else {
             self.preferences.push(Preference {
                 user_id: session.user.id.clone(),
@@ -3249,7 +3331,25 @@ impl LoginApp {
                 name: post_id.clone(),
                 value: "true".to_string(),
             });
-        }
+            let post_for_rhs = self
+                .find_post(&post_id)
+                .or_else(|| {
+                    self.search
+                        .results
+                        .iter()
+                        .find(|item| item.post.id == post_id)
+                        .map(|item| &item.post)
+                })
+                .cloned();
+            search::apply_saved_post_to_rhs_list(
+                self.search.mode,
+                &mut self.search.results,
+                post_for_rhs,
+                &post_id,
+                true,
+                None,
+            )
+        };
         cx.notify();
 
         let pid = post_id.clone();
@@ -3286,12 +3386,30 @@ impl LoginApp {
                                 .map(|s| s.user.id.clone())
                                 .unwrap_or_default(),
                             category: "flagged_post".to_string(),
-                            name: post_id,
+                            name: post_id.clone(),
                             value: "true".to_string(),
                         });
+                        if let Some((idx, item)) = removed_from_rhs {
+                            search::apply_saved_post_to_rhs_list(
+                                this.search.mode,
+                                &mut this.search.results,
+                                Some(item.post),
+                                &post_id,
+                                true,
+                                Some(idx),
+                            );
+                        }
                     } else {
                         this.preferences
                             .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                        search::apply_saved_post_to_rhs_list(
+                            this.search.mode,
+                            &mut this.search.results,
+                            None,
+                            &post_id,
+                            false,
+                            None,
+                        );
                     }
                     this.show_toast(err, true, cx);
                 }

@@ -1503,6 +1503,8 @@ pub fn fetch_post_thread(
     })
 }
 
+pub const FLAGGED_POSTS_PER_PAGE: usize = 60;
+
 pub fn search_posts_path(team_id: Option<&str>) -> String {
     match team_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(tid) => format!("/api/v4/teams/{tid}/posts/search"),
@@ -1510,19 +1512,15 @@ pub fn search_posts_path(team_id: Option<&str>) -> String {
     }
 }
 
-pub fn search_posts(
+pub fn flagged_posts_path(user_id: &str, page: usize, per_page: usize) -> String {
+    format!("/api/v4/users/{user_id}/posts/flagged?page={page}&per_page={per_page}")
+}
+
+fn hydrate_post_list_users(
     session: &LoginSuccess,
-    team_id: Option<&str>,
-    request: &PostSearchRequest,
+    post_list: &PostList,
     known_user_ids: &HashSet<String>,
-) -> Result<PostSearchPayload, String> {
-    if request.terms.trim().is_empty() {
-        return Err("Enter a search query or filter.".to_string());
-    }
-
-    let path = search_posts_path(team_id);
-
-    let post_list: PostList = auth_post_json(session, &path, request)?;
+) -> HashMap<String, MattermostUser> {
     let mut users = HashMap::new();
 
     for post in post_list.posts.values() {
@@ -1547,6 +1545,34 @@ pub fn search_posts(
         users.extend(fetch_users_by_ids(session, &missing_ids));
     }
 
+    users
+}
+
+pub fn search_posts(
+    session: &LoginSuccess,
+    team_id: Option<&str>,
+    request: &PostSearchRequest,
+    known_user_ids: &HashSet<String>,
+) -> Result<PostSearchPayload, String> {
+    if request.terms.trim().is_empty() {
+        return Err("Enter a search query or filter.".to_string());
+    }
+
+    let path = search_posts_path(team_id);
+
+    let post_list: PostList = auth_post_json(session, &path, request)?;
+    let users = hydrate_post_list_users(session, &post_list, known_user_ids);
+
+    Ok(PostSearchPayload { post_list, users })
+}
+
+pub fn fetch_flagged_posts(
+    session: &LoginSuccess,
+    known_user_ids: &HashSet<String>,
+) -> Result<PostSearchPayload, String> {
+    let path = flagged_posts_path(&session.user.id, 0, FLAGGED_POSTS_PER_PAGE);
+    let post_list: PostList = auth_get_json(session, &path)?;
+    let users = hydrate_post_list_users(session, &post_list, known_user_ids);
     Ok(PostSearchPayload { post_list, users })
 }
 
@@ -5020,5 +5046,39 @@ mod tests {
             post_list.matches.get("p1"),
             Some(&vec!["@alice".to_string(), "deploy".to_string()])
         );
+    }
+
+    #[test]
+    fn flagged_posts_request_path_and_newest_first_order_parsing() {
+        assert_eq!(FLAGGED_POSTS_PER_PAGE, 60);
+        assert_eq!(
+            flagged_posts_path("user-42", 0, FLAGGED_POSTS_PER_PAGE),
+            "/api/v4/users/user-42/posts/flagged?page=0&per_page=60"
+        );
+
+        let payload_json = r#"{
+            "order": ["p-newest", "p-older"],
+            "posts": {
+                "p-older": {
+                    "id": "p-older",
+                    "channel_id": "ch-team-a",
+                    "user_id": "u1",
+                    "message": "Older saved note",
+                    "create_at": 1700000001000
+                },
+                "p-newest": {
+                    "id": "p-newest",
+                    "channel_id": "ch-team-b",
+                    "user_id": "u2",
+                    "message": "Newest saved note",
+                    "create_at": 1700000009000
+                }
+            }
+        }"#;
+        let post_list: PostList = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(post_list.order, vec!["p-newest", "p-older"]);
+        assert_eq!(post_list.posts["p-newest"].message, "Newest saved note");
+        assert_eq!(post_list.posts["p-older"].message, "Older saved note");
+        assert!(post_list.matches.is_empty());
     }
 }
