@@ -44,6 +44,8 @@ pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
 pub const ADVANCED_SETTINGS_CATEGORY: &str = "advanced_settings";
 pub const PREF_SEND_ON_CTRL_ENTER: &str = "send_on_ctrl_enter";
 pub const PREF_CODE_BLOCK_CTRL_ENTER: &str = "code_block_ctrl_enter";
+pub const PREF_FORMATTING: &str = "formatting";
+pub const PREF_JOIN_LEAVE: &str = "join_leave";
 pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub enum SidebarSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvancedSection {
     SendOnCtrlEnter,
+    Formatting,
+    JoinLeave,
     UnreadScrollPosition,
     DeactivateAccount,
 }
@@ -621,14 +625,16 @@ impl UnreadScrollPosition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvancedSettings {
     pub send_on_ctrl_enter: SendOnCtrlEnterMode,
+    pub formatting: bool,
+    pub join_leave: bool,
     pub unread_scroll_position: UnreadScrollPosition,
     pub show_deactivate_account: bool,
 }
 
 impl AdvancedSettings {
     #[cfg(test)]
-    pub fn resolve(preferences: &[Preference]) -> Self {
-        Self::resolve_with_config(preferences, &ServerClientConfig::default(), None)
+    pub fn resolve(preferences: &[Preference], config: &ServerClientConfig) -> Self {
+        Self::resolve_with_config(preferences, config, None)
     }
 
     pub fn resolve_with_config(
@@ -655,6 +661,27 @@ impl AdvancedSettings {
         } else {
             SendOnCtrlEnterMode::Off
         };
+        let formatting = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_FORMATTING,
+            true,
+        );
+        let join_leave_default = if config
+            .enable_join_leave_message_by_default
+            .trim()
+            .is_empty()
+        {
+            true
+        } else {
+            config.enable_join_leave_message_by_default == "true"
+        };
+        let join_leave = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_JOIN_LEAVE,
+            join_leave_default,
+        );
         let unread_scroll_position = find_preference(
             preferences,
             ADVANCED_SETTINGS_CATEGORY,
@@ -669,6 +696,8 @@ impl AdvancedSettings {
                 .eq_ignore_ascii_case("true");
         Self {
             send_on_ctrl_enter,
+            formatting,
+            join_leave,
             unread_scroll_position,
             show_deactivate_account,
         }
@@ -676,6 +705,14 @@ impl AdvancedSettings {
 
     pub fn send_on_ctrl_enter_summary(&self) -> &'static str {
         self.send_on_ctrl_enter.summary_label()
+    }
+
+    pub fn formatting_summary(&self) -> &'static str {
+        if self.formatting { "On" } else { "Off" }
+    }
+
+    pub fn join_leave_summary(&self) -> &'static str {
+        if self.join_leave { "On" } else { "Off" }
     }
 
     pub fn unread_scroll_position_summary(&self) -> &'static str {
@@ -706,6 +743,8 @@ impl AdvancedSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvancedSectionDraft {
     SendOnCtrlEnter(SendOnCtrlEnterMode),
+    Formatting(bool),
+    JoinLeave(bool),
     UnreadScrollPosition(UnreadScrollPosition),
     DeactivateAccount,
 }
@@ -714,6 +753,8 @@ impl AdvancedSectionDraft {
     pub fn section(&self) -> AdvancedSection {
         match self {
             Self::SendOnCtrlEnter(_) => AdvancedSection::SendOnCtrlEnter,
+            Self::Formatting(_) => AdvancedSection::Formatting,
+            Self::JoinLeave(_) => AdvancedSection::JoinLeave,
             Self::UnreadScrollPosition(_) => AdvancedSection::UnreadScrollPosition,
             Self::DeactivateAccount => AdvancedSection::DeactivateAccount,
         }
@@ -738,6 +779,18 @@ impl AdvancedSectionDraft {
                     },
                 ]
             }
+            Self::Formatting(enabled) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                name: PREF_FORMATTING.to_string(),
+                value: enabled.to_string(),
+            }],
+            Self::JoinLeave(enabled) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                name: PREF_JOIN_LEAVE.to_string(),
+                value: enabled.to_string(),
+            }],
             Self::UnreadScrollPosition(position) => {
                 vec![Preference {
                     user_id: user_id.to_string(),
@@ -1164,6 +1217,8 @@ impl UserSettingsModalState {
             AdvancedSection::SendOnCtrlEnter => {
                 AdvancedSectionDraft::SendOnCtrlEnter(resolved.send_on_ctrl_enter)
             }
+            AdvancedSection::Formatting => AdvancedSectionDraft::Formatting(resolved.formatting),
+            AdvancedSection::JoinLeave => AdvancedSectionDraft::JoinLeave(resolved.join_leave),
             AdvancedSection::UnreadScrollPosition => {
                 AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position)
             }
@@ -1626,6 +1681,8 @@ fn render_advanced_setting_section(
     let is_expanded = modal.expanded_advanced_section == Some(section);
     let key = match section {
         AdvancedSection::SendOnCtrlEnter => "send-on-ctrl-enter",
+        AdvancedSection::Formatting => "formatting",
+        AdvancedSection::JoinLeave => "join-leave",
         AdvancedSection::UnreadScrollPosition => "unread-scroll-position",
         AdvancedSection::DeactivateAccount => "deactivate-account",
     };
@@ -2822,6 +2879,66 @@ pub fn render_user_settings_modal(
                                                     )
                                                 })
                                                 .collect();
+
+                                                let selected_formatting = match modal.advanced_draft
+                                                {
+                                                    Some(AdvancedSectionDraft::Formatting(val)) => {
+                                                        val
+                                                    }
+                                                    _ => advanced.formatting,
+                                                };
+                                                let formatting_options = [
+                                                    ("settings-formatting-on", "On", true),
+                                                    ("settings-formatting-off", "Off", false),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, label, val)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        label,
+                                                        selected_formatting == val,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::Formatting(
+                                                                    val,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
+
+                                                let selected_join_leave = match modal.advanced_draft
+                                                {
+                                                    Some(AdvancedSectionDraft::JoinLeave(val)) => {
+                                                        val
+                                                    }
+                                                    _ => advanced.join_leave,
+                                                };
+                                                let join_leave_options = [
+                                                    ("settings-join-leave-on", "On", true),
+                                                    ("settings-join-leave-off", "Off", false),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, label, val)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        label,
+                                                        selected_join_leave == val,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::JoinLeave(
+                                                                    val,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
                                                 let selected_unread_scroll = match modal
                                                     .advanced_draft
                                                 {
@@ -2869,6 +2986,24 @@ pub fn render_user_settings_modal(
                                                         AdvancedSettings::send_on_ctrl_enter_help(),
                                                         modal,
                                                         ctrl_send_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::Formatting,
+                                                        "Enable Post Formatting",
+                                                        advanced.formatting_summary(),
+                                                        "If enabled, posts will be formatted to create links, show emoji, style the text, and add line breaks. By default, this setting is enabled.",
+                                                        modal,
+                                                        formatting_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::JoinLeave,
+                                                        "Enable Join/Leave Messages",
+                                                        advanced.join_leave_summary(),
+                                                        "When \"On\", System Messages saying a user has joined or left a channel will be visible. When \"Off\", System Messages about joining or leaving a channel will be hidden. A message will still show up when you are added to a channel, so you can receive a notification.",
+                                                        modal,
+                                                        join_leave_options,
                                                         cx,
                                                     ),
                                                     render_advanced_setting_section(
@@ -4177,7 +4312,8 @@ mod tests {
 
     #[test]
     fn advanced_settings_resolve_send_on_ctrl_enter_defaults_and_modes() {
-        let default_resolved = AdvancedSettings::resolve(&[]);
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
         assert_eq!(
             default_resolved.send_on_ctrl_enter,
             SendOnCtrlEnterMode::CodeBlocksOnly
@@ -4196,11 +4332,11 @@ mod tests {
             ),
         ];
         assert_eq!(
-            AdvancedSettings::resolve(&on_prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&on_prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::On
         );
         assert_eq!(
-            AdvancedSettings::resolve(&on_prefs).send_on_ctrl_enter_summary(),
+            AdvancedSettings::resolve(&on_prefs, &config).send_on_ctrl_enter_summary(),
             "On for all messages"
         );
 
@@ -4213,7 +4349,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            AdvancedSettings::resolve(&code_only_prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&code_only_prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::CodeBlocksOnly
         );
 
@@ -4226,11 +4362,11 @@ mod tests {
             ),
         ];
         assert_eq!(
-            AdvancedSettings::resolve(&off_prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&off_prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::Off
         );
         assert_eq!(
-            AdvancedSettings::resolve(&off_prefs).send_on_ctrl_enter_summary(),
+            AdvancedSettings::resolve(&off_prefs, &config).send_on_ctrl_enter_summary(),
             "Off"
         );
 
@@ -4247,20 +4383,21 @@ mod tests {
             ),
         ];
         assert_eq!(
-            AdvancedSettings::resolve(&invalid_prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&invalid_prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::CodeBlocksOnly
         );
     }
 
     #[test]
     fn advanced_settings_send_on_ctrl_enter_edit_save_rollback_and_3_tab_lifecycle() {
+        let config = ServerClientConfig::default();
         let mut prefs = vec![pref(
             DISPLAY_SETTINGS_CATEGORY,
             PREF_USE_MILITARY_TIME,
             "true",
         )];
         let mut user_tz = UserTimezone::default();
-        let resolved_adv = AdvancedSettings::resolve(&prefs);
+        let resolved_adv = AdvancedSettings::resolve(&prefs, &config);
         assert_eq!(
             resolved_adv.send_on_ctrl_enter,
             SendOnCtrlEnterMode::CodeBlocksOnly
@@ -4311,7 +4448,7 @@ mod tests {
 
         // Optimistic apply is immediately visible while unrelated prefs remain untouched.
         assert_eq!(
-            AdvancedSettings::resolve(&prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::On
         );
         assert_eq!(
@@ -4329,12 +4466,12 @@ mod tests {
         assert!(!modal.is_saving);
         assert_eq!(modal.error.as_deref(), Some("Server rejected"));
         assert_eq!(
-            AdvancedSettings::resolve(&prefs).send_on_ctrl_enter,
+            AdvancedSettings::resolve(&prefs, &config).send_on_ctrl_enter,
             SendOnCtrlEnterMode::CodeBlocksOnly
         );
 
         // Switching across tabs discards active advanced draft and clears error.
-        let rolled_back = AdvancedSettings::resolve(&prefs);
+        let rolled_back = AdvancedSettings::resolve(&prefs, &config);
         assert!(modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &rolled_back));
         modal.error = Some("Stale".to_string());
         assert!(modal.switch_tab(UserSettingsTab::Sidebar));
@@ -4345,8 +4482,152 @@ mod tests {
     }
 
     #[test]
+    fn advanced_settings_formatting_resolution_and_surgical_save_rollback() {
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
+        assert!(default_resolved.formatting);
+        assert_eq!(default_resolved.formatting_summary(), "On");
+
+        let off_prefs = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING, "false")];
+        let off_resolved = AdvancedSettings::resolve(&off_prefs, &config);
+        assert!(!off_resolved.formatting);
+        assert_eq!(off_resolved.formatting_summary(), "Off");
+
+        let invalid_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_FORMATTING,
+            "not-a-bool",
+        )];
+        assert!(AdvancedSettings::resolve(&invalid_prefs, &config).formatting);
+
+        let mut prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved = AdvancedSettings::resolve(&prefs, &config);
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::Formatting, &resolved));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::Formatting)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::Formatting(true))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::Formatting(false));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("formatting save should produce payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_FORMATTING);
+        assert_eq!(pref_pending.payload[0].value, "false");
+        assert!(!AdvancedSettings::resolve(&prefs, &config).formatting);
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(AdvancedSettings::resolve(&prefs, &config).formatting);
+        assert_eq!(modal.error.as_deref(), Some("Network error"));
+    }
+
+    #[test]
+    fn advanced_settings_join_leave_fallback_and_surgical_save_rollback() {
+        let config_default = ServerClientConfig::default();
+        assert!(AdvancedSettings::resolve(&[], &config_default).join_leave);
+        assert_eq!(
+            AdvancedSettings::resolve(&[], &config_default).join_leave_summary(),
+            "On"
+        );
+
+        let config_off = ServerClientConfig {
+            enable_join_leave_message_by_default: "false".to_string(),
+            ..ServerClientConfig::default()
+        };
+        assert!(!AdvancedSettings::resolve(&[], &config_off).join_leave);
+        assert_eq!(
+            AdvancedSettings::resolve(&[], &config_off).join_leave_summary(),
+            "Off"
+        );
+
+        let config_on = ServerClientConfig {
+            enable_join_leave_message_by_default: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        assert!(AdvancedSettings::resolve(&[], &config_on).join_leave);
+
+        // Explicit user preference overrides ServerClientConfig fallback.
+        let explicit_on = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_JOIN_LEAVE, "true")];
+        assert!(AdvancedSettings::resolve(&explicit_on, &config_off).join_leave);
+
+        let explicit_off = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_JOIN_LEAVE, "false")];
+        assert!(!AdvancedSettings::resolve(&explicit_off, &config_on).join_leave);
+
+        // Surgical save + rollback.
+        let mut prefs = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING, "true")];
+        let mut user_tz = UserTimezone::default();
+        let resolved = AdvancedSettings::resolve(&prefs, &config_off);
+        assert!(!resolved.join_leave);
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::JoinLeave, &resolved));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::JoinLeave)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::JoinLeave(false))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::JoinLeave(true));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("join_leave save should produce payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_JOIN_LEAVE);
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert!(AdvancedSettings::resolve(&prefs, &config_off).join_leave);
+
+        modal.finish_save_err(
+            "Save failed".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!AdvancedSettings::resolve(&prefs, &config_off).join_leave);
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING),
+            Some("true")
+        );
+    }
+
+    #[test]
     fn advanced_settings_resolve_unread_scroll_position_defaults_and_modes() {
-        let default_resolved = AdvancedSettings::resolve(&[]);
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
         assert_eq!(
             default_resolved.unread_scroll_position,
             UnreadScrollPosition::StartFromLeftOff
@@ -4361,7 +4642,7 @@ mod tests {
             PREF_UNREAD_SCROLL_POSITION,
             "start_from_newest",
         )];
-        let newest_resolved = AdvancedSettings::resolve(&newest_prefs);
+        let newest_resolved = AdvancedSettings::resolve(&newest_prefs, &config);
         assert_eq!(
             newest_resolved.unread_scroll_position,
             UnreadScrollPosition::StartFromNewest
@@ -4377,7 +4658,7 @@ mod tests {
             "start_from_left_off",
         )];
         assert_eq!(
-            AdvancedSettings::resolve(&left_off_prefs).unread_scroll_position,
+            AdvancedSettings::resolve(&left_off_prefs, &config).unread_scroll_position,
             UnreadScrollPosition::StartFromLeftOff
         );
 
@@ -4387,19 +4668,20 @@ mod tests {
             "invalid",
         )];
         assert_eq!(
-            AdvancedSettings::resolve(&invalid_prefs).unread_scroll_position,
+            AdvancedSettings::resolve(&invalid_prefs, &config).unread_scroll_position,
             UnreadScrollPosition::StartFromLeftOff
         );
     }
 
     #[test]
     fn advanced_settings_unread_scroll_position_edit_save_and_rollback() {
+        let config = ServerClientConfig::default();
         let mut prefs = vec![pref(
             ADVANCED_SETTINGS_CATEGORY,
             PREF_SEND_ON_CTRL_ENTER,
             "true",
         )];
-        let resolved_adv = AdvancedSettings::resolve(&prefs);
+        let resolved_adv = AdvancedSettings::resolve(&prefs, &config);
         assert_eq!(
             resolved_adv.unread_scroll_position,
             UnreadScrollPosition::StartFromLeftOff
@@ -4435,7 +4717,7 @@ mod tests {
 
         // Optimistic apply updated prefs immediately while preserving unrelated prefs.
         assert_eq!(
-            AdvancedSettings::resolve(&prefs).unread_scroll_position,
+            AdvancedSettings::resolve(&prefs, &config).unread_scroll_position,
             UnreadScrollPosition::StartFromNewest
         );
         assert_eq!(
@@ -4449,7 +4731,7 @@ mod tests {
         assert_eq!(modal.error.as_deref(), Some("network failure"));
         assert_eq!(modal.expanded_advanced_section, None);
         assert_eq!(
-            AdvancedSettings::resolve(&prefs).unread_scroll_position,
+            AdvancedSettings::resolve(&prefs, &config).unread_scroll_position,
             UnreadScrollPosition::StartFromLeftOff
         );
     }
@@ -4639,7 +4921,7 @@ mod tests {
         };
         let visible =
             AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&email_user));
-        let hidden = AdvancedSettings::resolve(&[]);
+        let hidden = AdvancedSettings::resolve(&[], &ServerClientConfig::default());
 
         let mut modal = UserSettingsModalState::open();
         modal.finish_refresh(None);
