@@ -129,6 +129,72 @@ pub fn transition_rhs(current: RhsMode, action: RhsAction) -> RhsTransition {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RhsJumpPlan {
+    pub switch_to_team_id: Option<String>,
+    pub select_channel_id: Option<String>,
+    pub open_thread_root_id: Option<String>,
+    pub next_rhs_mode: RhsMode,
+}
+
+pub fn plan_rhs_jump(
+    post: &Post,
+    channel_team_id: Option<&str>,
+    active_team_id: Option<&str>,
+    selected_channel_id: Option<&str>,
+    current_rhs_mode: RhsMode,
+) -> RhsJumpPlan {
+    let switch_to_team_id = channel_team_id
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty() && active_team_id != Some(*tid))
+        .map(str::to_string);
+
+    let select_channel_id =
+        if switch_to_team_id.is_some() || selected_channel_id != Some(post.channel_id.as_str()) {
+            Some(post.channel_id.clone())
+        } else {
+            None
+        };
+
+    let (open_thread_root_id, next_rhs_mode) = if !post.root_id.is_empty() {
+        (
+            Some(post.root_id.clone()),
+            transition_rhs(current_rhs_mode, RhsAction::OpenThread).next_mode,
+        )
+    } else {
+        (None, current_rhs_mode)
+    };
+
+    RhsJumpPlan {
+        switch_to_team_id,
+        select_channel_id,
+        open_thread_root_id,
+        next_rhs_mode,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RhsReplyPlan {
+    pub thread_channel_id: String,
+    pub thread_root_post_id: String,
+    pub switch_center_channel: bool,
+    pub next_rhs_mode: RhsMode,
+}
+
+pub fn plan_rhs_reply(post: &Post, current_rhs_mode: RhsMode) -> RhsReplyPlan {
+    let thread_root_post_id = if post.root_id.is_empty() {
+        post.id.clone()
+    } else {
+        post.root_id.clone()
+    };
+    RhsReplyPlan {
+        thread_channel_id: post.channel_id.clone(),
+        thread_root_post_id,
+        switch_center_channel: false,
+        next_rhs_mode: transition_rhs(current_rhs_mode, RhsAction::OpenThread).next_mode,
+    }
+}
+
 fn is_channel_wide_mention(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
@@ -803,51 +869,74 @@ pub fn matches_parsed_query(
     }
 }
 
-fn channel_label_for_post(
-    app: &LoginApp,
-    session: &LoginSuccess,
-    channel_id: &str,
-) -> (String, bool) {
-    let Some(data) = app.sidebar_data.as_ref() else {
-        return ("Channel".to_string(), false);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCardLabel {
+    pub channel_name: String,
+    pub team_name: Option<String>,
+    pub is_private: bool,
+}
+
+pub fn resolve_channel_card_label(
+    channel: Option<&Channel>,
+    teams: &[crate::mattermost::Team],
+    current_user_id: &str,
+    users_by_id: &HashMap<String, MattermostUser>,
+) -> ChannelCardLabel {
+    let Some(ch) = channel else {
+        return ChannelCardLabel {
+            channel_name: "Channel".to_string(),
+            team_name: None,
+            is_private: false,
+        };
     };
-    let Some(ch) = data.channels.iter().find(|c| c.id == channel_id) else {
-        return ("Channel".to_string(), false);
-    };
+
     match ch.channel_type.as_str() {
         "D" => {
-            if let Some(teammate_id) = get_user_id_from_channel_name(&session.user.id, &ch.name)
-                && let Some(user) = app.users_by_id.get(&teammate_id)
-            {
-                return (format!("@{}", user.username), false);
+            let channel_name = get_user_id_from_channel_name(current_user_id, &ch.name)
+                .and_then(|teammate_id| users_by_id.get(&teammate_id))
+                .map(|user| format!("@{}", user.username))
+                .unwrap_or_else(|| "Direct Message".to_string());
+            ChannelCardLabel {
+                channel_name,
+                team_name: None,
+                is_private: false,
             }
-            ("Direct Message".to_string(), false)
         }
-        "G" => (
-            if ch.display_name.is_empty() {
+        "G" => ChannelCardLabel {
+            channel_name: if ch.display_name.is_empty() {
                 "Group Message".to_string()
             } else {
                 ch.display_name.clone()
             },
-            false,
-        ),
-        "P" => (
-            if ch.display_name.is_empty() {
-                ch.name.clone()
-            } else {
-                ch.display_name.clone()
-            },
-            true,
-        ),
-        _ => (
-            if ch.display_name.is_empty() {
-                ch.name.clone()
-            } else {
-                ch.display_name.clone()
-            },
-            false,
-        ),
+            team_name: None,
+            is_private: false,
+        },
+        channel_type => {
+            let team_name = teams
+                .iter()
+                .find(|t| t.id == ch.team_id)
+                .map(|t| t.label().to_string())
+                .filter(|s| !s.is_empty());
+            ChannelCardLabel {
+                channel_name: if ch.display_name.is_empty() {
+                    ch.name.clone()
+                } else {
+                    ch.display_name.clone()
+                },
+                team_name,
+                is_private: channel_type == "P",
+            }
+        }
     }
+}
+
+pub(crate) fn channel_label_for_post(
+    app: &LoginApp,
+    session: &LoginSuccess,
+    channel_id: &str,
+) -> ChannelCardLabel {
+    let ch = app.resolve_channel(channel_id);
+    resolve_channel_card_label(ch, &app.teams, &session.user.id, &app.users_by_id)
 }
 
 fn channel_autocomplete_candidates(
@@ -1262,7 +1351,11 @@ fn render_search_result_card(
         .users_by_id
         .get(&post.user_id)
         .map(|u| format!("@{}", u.username));
-    let (channel_name, is_private) = channel_label_for_post(app, session, &post.channel_id);
+    let ChannelCardLabel {
+        channel_name,
+        team_name,
+        is_private,
+    } = channel_label_for_post(app, session, &post.channel_id);
     let formatted_timestamp =
         format_search_result_timestamp(post.create_at, tz, today, military_time);
     let file_count = post
@@ -1273,6 +1366,7 @@ fn render_search_result_card(
     let is_reply = !post.root_id.is_empty();
     let jump_post = post.clone();
     let jump_post_btn = post.clone();
+    let reply_post_btn = post.clone();
 
     let message_preview = if post.message.trim().is_empty() && file_count > 0 {
         format!("[{file_count} attached file(s)]")
@@ -1317,27 +1411,41 @@ fn render_search_result_card(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap_1()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.))
-                        .bg(cx.theme().secondary)
-                        .child(icon(
-                            if is_private {
-                                AssetIconName::Lock
-                            } else {
-                                AssetIconName::Globe
-                            },
-                            11.,
-                            cx.theme().muted_foreground,
-                            cx,
-                        ))
+                        .gap_1p5()
+                        .min_w_0()
                         .child(
-                            Label::new(channel_name)
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground),
-                        ),
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(cx.theme().secondary)
+                                .child(icon(
+                                    if is_private {
+                                        AssetIconName::Lock
+                                    } else {
+                                        AssetIconName::Globe
+                                    },
+                                    11.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .child(
+                                    Label::new(channel_name)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().foreground),
+                                ),
+                        )
+                        .when_some(team_name, |this, team| {
+                            this.child(
+                                Label::new(team)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
                 )
                 .child(
                     Label::new(formatted_timestamp)
@@ -1391,13 +1499,38 @@ fn render_search_result_card(
                         }),
                 )
                 .child(
-                    Button::new(("search-jump-btn", idx))
-                        .xsmall()
-                        .label("Jump")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.jump_to_search_result(jump_post_btn.clone(), Some(window), cx);
-                        })),
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new(("search-reply-btn", idx))
+                                .xsmall()
+                                .label("Reply")
+                                .tooltip("Reply")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.reply_to_search_result(
+                                        reply_post_btn.clone(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("search-jump-btn", idx))
+                                .xsmall()
+                                .label("Jump")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.jump_to_search_result(
+                                        jump_post_btn.clone(),
+                                        Some(window),
+                                        cx,
+                                    );
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -2622,6 +2755,242 @@ mod tests {
         assert_eq!(
             &"Hey @alice check this"[fallback_ranges[0].clone()],
             "@alice"
+        );
+    }
+
+    #[test]
+    fn resolve_channel_card_label_displays_channel_and_team_for_non_dm_gm() {
+        use super::{ChannelCardLabel, resolve_channel_card_label};
+        use crate::mattermost::{Channel, Team};
+
+        let teams = vec![Team {
+            id: "t-eng".to_string(),
+            name: "engineering".to_string(),
+            display_name: "Engineering".to_string(),
+            ..Default::default()
+        }];
+        let mut users = HashMap::new();
+        users.insert("u2".to_string(), sample_user("u2", "bob", "Bob", "Jones"));
+
+        let public_ch = Channel {
+            id: "ch-pub".to_string(),
+            team_id: "t-eng".to_string(),
+            channel_type: "O".to_string(),
+            display_name: "Town Square".to_string(),
+            name: "town-square".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_channel_card_label(Some(&public_ch), &teams, "u1", &users),
+            ChannelCardLabel {
+                channel_name: "Town Square".to_string(),
+                team_name: Some("Engineering".to_string()),
+                is_private: false,
+            }
+        );
+
+        let private_ch = Channel {
+            id: "ch-priv".to_string(),
+            team_id: "t-eng".to_string(),
+            channel_type: "P".to_string(),
+            display_name: "Release Ops".to_string(),
+            name: "release-ops".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_channel_card_label(Some(&private_ch), &teams, "u1", &users),
+            ChannelCardLabel {
+                channel_name: "Release Ops".to_string(),
+                team_name: Some("Engineering".to_string()),
+                is_private: true,
+            }
+        );
+
+        let dm_ch = Channel {
+            id: "ch-dm".to_string(),
+            team_id: "".to_string(),
+            channel_type: "D".to_string(),
+            display_name: "".to_string(),
+            name: "u1__u2".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_channel_card_label(Some(&dm_ch), &teams, "u1", &users),
+            ChannelCardLabel {
+                channel_name: "@bob".to_string(),
+                team_name: None,
+                is_private: false,
+            }
+        );
+
+        let gm_ch = Channel {
+            id: "ch-gm".to_string(),
+            team_id: "".to_string(),
+            channel_type: "G".to_string(),
+            display_name: "Bob, Carol".to_string(),
+            name: "gm-hash".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_channel_card_label(Some(&gm_ch), &teams, "u1", &users),
+            ChannelCardLabel {
+                channel_name: "Bob, Carol".to_string(),
+                team_name: None,
+                is_private: false,
+            }
+        );
+
+        assert_eq!(
+            resolve_channel_card_label(None, &teams, "u1", &users),
+            ChannelCardLabel {
+                channel_name: "Channel".to_string(),
+                team_name: None,
+                is_private: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cross_team_and_same_team_jump_routing() {
+        use super::{RhsJumpPlan, RhsMode, plan_rhs_jump};
+
+        let mut root_post = sample_post("p1", "u2", "ch-other", 1700000000000, "Root message");
+        root_post.root_id.clear();
+
+        // Cross-team root post: switch team first, select channel, keep RecentMentions open
+        assert_eq!(
+            plan_rhs_jump(
+                &root_post,
+                Some("team-2"),
+                Some("team-1"),
+                Some("ch-current"),
+                RhsMode::RecentMentions,
+            ),
+            RhsJumpPlan {
+                switch_to_team_id: Some("team-2".to_string()),
+                select_channel_id: Some("ch-other".to_string()),
+                open_thread_root_id: None,
+                next_rhs_mode: RhsMode::RecentMentions,
+            }
+        );
+
+        // Same-team root post in another channel: no team switch, select channel, keep SavedMessages open
+        assert_eq!(
+            plan_rhs_jump(
+                &root_post,
+                Some("team-1"),
+                Some("team-1"),
+                Some("ch-current"),
+                RhsMode::SavedMessages,
+            ),
+            RhsJumpPlan {
+                switch_to_team_id: None,
+                select_channel_id: Some("ch-other".to_string()),
+                open_thread_root_id: None,
+                next_rhs_mode: RhsMode::SavedMessages,
+            }
+        );
+
+        // Cross-team reply post: switch team, select channel, open thread -> RhsMode::Thread
+        let mut reply_post = sample_post("p2", "u2", "ch-other", 1700000000000, "Reply message");
+        reply_post.root_id = "p-root".to_string();
+        assert_eq!(
+            plan_rhs_jump(
+                &reply_post,
+                Some("team-2"),
+                Some("team-1"),
+                Some("ch-current"),
+                RhsMode::RecentMentions,
+            ),
+            RhsJumpPlan {
+                switch_to_team_id: Some("team-2".to_string()),
+                select_channel_id: Some("ch-other".to_string()),
+                open_thread_root_id: Some("p-root".to_string()),
+                next_rhs_mode: RhsMode::Thread,
+            }
+        );
+
+        // Same-team, same-channel reply post: no team/channel switch, open thread
+        let mut same_ch_reply = sample_post("p3", "u2", "ch-current", 1700000000000, "Reply here");
+        same_ch_reply.root_id = "p-root-here".to_string();
+        assert_eq!(
+            plan_rhs_jump(
+                &same_ch_reply,
+                Some("team-1"),
+                Some("team-1"),
+                Some("ch-current"),
+                RhsMode::SavedMessages,
+            ),
+            RhsJumpPlan {
+                switch_to_team_id: None,
+                select_channel_id: None,
+                open_thread_root_id: Some("p-root-here".to_string()),
+                next_rhs_mode: RhsMode::Thread,
+            }
+        );
+
+        // DM channel (empty team_id): never switches team, selects DM channel
+        let dm_post = sample_post("p4", "u2", "ch-dm", 1700000000000, "DM root");
+        assert_eq!(
+            plan_rhs_jump(
+                &dm_post,
+                Some(""),
+                Some("team-1"),
+                Some("ch-current"),
+                RhsMode::RecentMentions,
+            ),
+            RhsJumpPlan {
+                switch_to_team_id: None,
+                select_channel_id: Some("ch-dm".to_string()),
+                open_thread_root_id: None,
+                next_rhs_mode: RhsMode::RecentMentions,
+            }
+        );
+    }
+
+    #[test]
+    fn reply_routing_opens_post_channel_thread_without_switching_channel_and_closes_to_closed() {
+        use super::{
+            RhsAction, RhsMode, RhsReplyPlan, RhsTransition, plan_rhs_reply, transition_rhs,
+        };
+
+        let mut root_post = sample_post("p1", "u2", "ch-other-team", 1700000000000, "Hello");
+        root_post.root_id.clear();
+
+        let root_plan = plan_rhs_reply(&root_post, RhsMode::RecentMentions);
+        assert_eq!(
+            root_plan,
+            RhsReplyPlan {
+                thread_channel_id: "ch-other-team".to_string(),
+                thread_root_post_id: "p1".to_string(),
+                switch_center_channel: false,
+                next_rhs_mode: RhsMode::Thread,
+            }
+        );
+
+        let mut reply_post = sample_post("p2", "u2", "ch-other-team", 1700000001000, "Reply");
+        reply_post.root_id = "p-root".to_string();
+
+        let reply_plan = plan_rhs_reply(&reply_post, RhsMode::SavedMessages);
+        assert_eq!(
+            reply_plan,
+            RhsReplyPlan {
+                thread_channel_id: "ch-other-team".to_string(),
+                thread_root_post_id: "p-root".to_string(),
+                switch_center_channel: false,
+                next_rhs_mode: RhsMode::Thread,
+            }
+        );
+
+        // Closing the opened thread transitions directly to Closed (no back button).
+        assert_eq!(
+            transition_rhs(reply_plan.next_rhs_mode, RhsAction::Close),
+            RhsTransition {
+                next_mode: RhsMode::Closed,
+                clear_thread: true,
+                clear_search_query: false,
+                should_fetch: false,
+            }
         );
     }
 }
