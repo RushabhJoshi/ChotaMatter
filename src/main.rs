@@ -106,6 +106,7 @@ pub(crate) struct LoginApp {
     pub(crate) forward_comment_input: Entity<InputState>,
     pub(crate) timezone_search_input: Entity<InputState>,
     pub(crate) timezone_search_query: String,
+    pub(crate) auto_responder_message_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
@@ -142,6 +143,8 @@ impl LoginApp {
         let timezone_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search timezones (e.g. New_York, Tokyo)...")
         });
+        let auto_responder_message_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -193,6 +196,11 @@ impl LoginApp {
                 &timezone_search_input,
                 window,
                 Self::on_timezone_search_event,
+            ),
+            cx.subscribe_in(
+                &auto_responder_message_input,
+                window,
+                Self::on_auto_responder_message_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
@@ -261,6 +269,7 @@ impl LoginApp {
             forward_comment_input,
             timezone_search_input,
             timezone_search_query: String::new(),
+            auto_responder_message_input,
             user_settings_modal: None,
             search,
             toast_message: None,
@@ -1260,6 +1269,22 @@ impl LoginApp {
         )
     }
 
+    pub(crate) fn notification_settings(&self) -> settings::NotificationSettings {
+        let empty_props = HashMap::new();
+        let notify_props = self
+            .session
+            .as_ref()
+            .map(|s| &s.user.notify_props)
+            .unwrap_or(&empty_props);
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        settings::NotificationSettings::resolve(
+            notify_props,
+            &self.preferences,
+            &self.server_client_config,
+            crt_enabled,
+        )
+    }
+
     fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
@@ -1938,6 +1963,23 @@ impl LoginApp {
         }
     }
 
+    fn on_auto_responder_message_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.user_settings_modal.as_mut()
+            && let Some(settings::NotificationSectionDraft::AutomaticReplies { message, .. }) =
+                modal.notification_draft.as_mut()
+        {
+            *message = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -2520,6 +2562,8 @@ impl LoginApp {
         self.forward_channel_filter.clear();
         self.timezone_search_query.clear();
         self.timezone_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.auto_responder_message_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.toast_message = None;
         self.channel_composer.clear_after_send(window, cx);
@@ -3360,6 +3404,28 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn edit_notifications_settings_section(
+        &mut self,
+        section: settings::NotificationSection,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.notification_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit_notifications(section, &resolved)
+        {
+            if section == settings::NotificationSection::AutomaticReplies
+                && let Some(win) = window.as_deref_mut()
+            {
+                let value = resolved.auto_responder_message.clone();
+                self.auto_responder_message_input
+                    .update(cx, |state, cx| state.set_value(value, win, cx));
+            }
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn update_display_settings_draft(
         &mut self,
         draft: settings::DisplaySectionDraft,
@@ -3389,6 +3455,17 @@ impl LoginApp {
     ) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
             modal.set_advanced_draft(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_notifications_settings_draft(
+        &mut self,
+        draft: settings::NotificationSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_notification_draft(draft);
             cx.notify();
         }
     }
@@ -3470,6 +3547,31 @@ impl LoginApp {
         self.finalize_settings_save(session, pending, window, cx);
     }
 
+    pub(crate) fn save_notifications_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let resolved = self.notification_settings();
+        let mut user_notify_props = session.user.notify_props.clone();
+        let Some(pending) = self.user_settings_modal.as_mut().and_then(|modal| {
+            modal.prepare_notifications_save(
+                &session.user.id,
+                &resolved,
+                &mut self.preferences,
+                &mut user_notify_props,
+            )
+        }) else {
+            return;
+        };
+
+        self.apply_user_notify_props(&session.user.id, user_notify_props);
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
     fn finalize_settings_save(
         &mut self,
         session: mattermost::LoginSuccess,
@@ -3501,7 +3603,7 @@ impl LoginApp {
             enum SaveOutcome {
                 Preferences,
                 Timezone(mattermost::MattermostUser),
-                NotifyProps(mattermost::MattermostUser),
+                NotifyProps(mattermost::MattermostUser, Option<mattermost::UserStatus>),
             }
 
             let result: Result<SaveOutcome, String> = cx
@@ -3524,7 +3626,32 @@ impl LoginApp {
                                 &session,
                                 &np_pending.updates,
                             )?;
-                            Ok(SaveOutcome::NotifyProps(updated))
+                            let refreshed_status = if np_pending.refresh_own_status {
+                                mattermost::fetch_user_statuses(
+                                    &session,
+                                    std::slice::from_ref(&session.user.id),
+                                )
+                                .ok()
+                                .and_then(|mut statuses| statuses.pop())
+                            } else {
+                                None
+                            };
+                            Ok(SaveOutcome::NotifyProps(updated, refreshed_status))
+                        }
+                        settings::PendingSettingsSave::EmailNotifications(email_pending) => {
+                            let pref_payload = email_pending
+                                .preference_save
+                                .as_ref()
+                                .map(|p| p.payload.as_slice());
+                            let updated = settings::execute_email_notifications_save(
+                                pref_payload,
+                                &email_pending.notify_props_save.updates,
+                                |prefs| mattermost::save_preferences(&session, prefs),
+                                |updates| {
+                                    mattermost::patch_current_user_notify_props(&session, updates)
+                                },
+                            )?;
+                            Ok(SaveOutcome::NotifyProps(updated, None))
                         }
                     }
                 })
@@ -3546,9 +3673,23 @@ impl LoginApp {
                         }
                         cx.notify();
                     }
-                    Ok(SaveOutcome::Timezone(updated_user))
-                    | Ok(SaveOutcome::NotifyProps(updated_user)) => {
+                    Ok(SaveOutcome::Timezone(updated_user)) => {
                         this.apply_updated_user(updated_user);
+                        if let Some(modal) = this.user_settings_modal.as_mut() {
+                            modal.finish_save_ok();
+                        }
+                        this.rebuild_active_timeline(true, cx);
+                        cx.notify();
+                    }
+                    Ok(SaveOutcome::NotifyProps(updated_user, refreshed_status)) => {
+                        this.apply_updated_user(updated_user);
+                        if let Some(status) = refreshed_status
+                            && let Some(sidebar) = this.sidebar_data.as_mut()
+                        {
+                            sidebar
+                                .statuses_by_user_id
+                                .insert(status.user_id, status.status);
+                        }
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
                         }
@@ -3585,7 +3726,8 @@ impl LoginApp {
                             settings::PendingSettingsSave::Timezone(_) => {
                                 this.apply_user_timezone(&expected_user_id, rolled_back_tz);
                             }
-                            settings::PendingSettingsSave::NotifyProps(_) => {
+                            settings::PendingSettingsSave::NotifyProps(_)
+                            | settings::PendingSettingsSave::EmailNotifications(_) => {
                                 this.apply_user_notify_props(
                                     &expected_user_id,
                                     rolled_back_notify_props,
