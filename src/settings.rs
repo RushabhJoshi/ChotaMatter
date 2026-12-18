@@ -746,7 +746,6 @@ pub enum AdvancedSectionDraft {
     Formatting(bool),
     JoinLeave(bool),
     UnreadScrollPosition(UnreadScrollPosition),
-    DeactivateAccount,
 }
 
 impl AdvancedSectionDraft {
@@ -756,7 +755,6 @@ impl AdvancedSectionDraft {
             Self::Formatting(_) => AdvancedSection::Formatting,
             Self::JoinLeave(_) => AdvancedSection::JoinLeave,
             Self::UnreadScrollPosition(_) => AdvancedSection::UnreadScrollPosition,
-            Self::DeactivateAccount => AdvancedSection::DeactivateAccount,
         }
     }
 
@@ -799,7 +797,6 @@ impl AdvancedSectionDraft {
                     value: position.to_pref_value().to_string(),
                 }]
             }
-            Self::DeactivateAccount => Vec::new(),
         }
     }
 }
@@ -1214,17 +1211,26 @@ impl UserSettingsModalState {
             return false;
         }
         let draft = match section {
-            AdvancedSection::SendOnCtrlEnter => {
-                AdvancedSectionDraft::SendOnCtrlEnter(resolved.send_on_ctrl_enter)
+            AdvancedSection::SendOnCtrlEnter => Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                resolved.send_on_ctrl_enter,
+            )),
+            AdvancedSection::Formatting => {
+                Some(AdvancedSectionDraft::Formatting(resolved.formatting))
             }
-            AdvancedSection::Formatting => AdvancedSectionDraft::Formatting(resolved.formatting),
-            AdvancedSection::JoinLeave => AdvancedSectionDraft::JoinLeave(resolved.join_leave),
-            AdvancedSection::UnreadScrollPosition => {
-                AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position)
+            AdvancedSection::JoinLeave => {
+                Some(AdvancedSectionDraft::JoinLeave(resolved.join_leave))
             }
-            AdvancedSection::DeactivateAccount => AdvancedSectionDraft::DeactivateAccount,
+            AdvancedSection::UnreadScrollPosition => Some(
+                AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position),
+            ),
+            AdvancedSection::DeactivateAccount => None,
         };
-        self.set_advanced_draft(draft);
+        if let Some(draft) = draft {
+            self.set_advanced_draft(draft);
+        } else {
+            self.cancel_edit();
+            self.expanded_advanced_section = Some(section);
+        }
         true
     }
 
@@ -1347,12 +1353,6 @@ impl UserSettingsModalState {
         if self.is_busy() {
             return None;
         }
-        if matches!(
-            self.advanced_draft,
-            Some(AdvancedSectionDraft::DeactivateAccount)
-        ) {
-            return None;
-        }
         let draft = self.advanced_draft.take()?;
         let payload = draft.to_preferences(user_id);
         let pending =
@@ -1384,6 +1384,28 @@ impl UserSettingsModalState {
         self.error = Some(err);
         pending.rollback(preferences, user_timezone);
     }
+}
+
+fn render_advanced_bool_radio_options(
+    id_prefix: &'static str,
+    selected: bool,
+    make_draft: fn(bool) -> AdvancedSectionDraft,
+    cx: &mut Context<LoginApp>,
+) -> Vec<AnyElement> {
+    [("on", "On", true), ("off", "Off", false)]
+        .into_iter()
+        .map(|(suffix, label, val)| {
+            render_radio_option(
+                format!("{id_prefix}-{suffix}"),
+                label,
+                selected == val,
+                move |this, cx| {
+                    this.update_advanced_settings_draft(make_draft(val), cx);
+                },
+                cx,
+            )
+        })
+        .collect()
 }
 
 fn render_radio_option(
@@ -2887,28 +2909,13 @@ pub fn render_user_settings_modal(
                                                     }
                                                     _ => advanced.formatting,
                                                 };
-                                                let formatting_options = [
-                                                    ("settings-formatting-on", "On", true),
-                                                    ("settings-formatting-off", "Off", false),
-                                                ]
-                                                .into_iter()
-                                                .map(|(id, label, val)| {
-                                                    render_radio_option(
-                                                        id,
-                                                        label,
-                                                        selected_formatting == val,
-                                                        move |this, cx| {
-                                                            this.update_advanced_settings_draft(
-                                                                AdvancedSectionDraft::Formatting(
-                                                                    val,
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        },
+                                                let formatting_options =
+                                                    render_advanced_bool_radio_options(
+                                                        "settings-formatting",
+                                                        selected_formatting,
+                                                        AdvancedSectionDraft::Formatting,
                                                         cx,
-                                                    )
-                                                })
-                                                .collect();
+                                                    );
 
                                                 let selected_join_leave = match modal.advanced_draft
                                                 {
@@ -2917,28 +2924,13 @@ pub fn render_user_settings_modal(
                                                     }
                                                     _ => advanced.join_leave,
                                                 };
-                                                let join_leave_options = [
-                                                    ("settings-join-leave-on", "On", true),
-                                                    ("settings-join-leave-off", "Off", false),
-                                                ]
-                                                .into_iter()
-                                                .map(|(id, label, val)| {
-                                                    render_radio_option(
-                                                        id,
-                                                        label,
-                                                        selected_join_leave == val,
-                                                        move |this, cx| {
-                                                            this.update_advanced_settings_draft(
-                                                                AdvancedSectionDraft::JoinLeave(
-                                                                    val,
-                                                                ),
-                                                                cx,
-                                                            );
-                                                        },
+                                                let join_leave_options =
+                                                    render_advanced_bool_radio_options(
+                                                        "settings-join-leave",
+                                                        selected_join_leave,
+                                                        AdvancedSectionDraft::JoinLeave,
                                                         cx,
-                                                    )
-                                                })
-                                                .collect();
+                                                    );
                                                 let selected_unread_scroll = match modal
                                                     .advanced_draft
                                                 {
