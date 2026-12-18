@@ -284,6 +284,16 @@ struct RawPostEventData {
     post: String,
 }
 
+fn parse_preferences_batch_data(
+    event_name: &str,
+    data: serde_json::Value,
+) -> Result<Vec<Preference>, String> {
+    let raw: RawPreferencesBatchData = serde_json::from_value(data)
+        .map_err(|err| format!("Invalid {event_name} payload: {err}"))?;
+    serde_json::from_str(&raw.preferences)
+        .map_err(|err| format!("Invalid {event_name}.preferences JSON: {err}"))
+}
+
 fn parse_post_event_data(event_name: &str, data: serde_json::Value) -> Result<Post, String> {
     let raw: RawPostEventData = serde_json::from_value(data)
         .map_err(|err| format!("Invalid {event_name} payload: {err}"))?;
@@ -360,20 +370,14 @@ pub fn parse_websocket_message(raw: &str) -> Result<Option<ParsedWebSocketMessag
             }
             WebSocketEvent::PreferenceChanged(pref)
         }
-        "preferences_changed" => {
-            let raw: RawPreferencesBatchData = serde_json::from_value(envelope.data)
-                .map_err(|err| format!("Invalid preferences_changed payload: {err}"))?;
-            let prefs: Vec<Preference> = serde_json::from_str(&raw.preferences)
-                .map_err(|err| format!("Invalid preferences_changed.preferences JSON: {err}"))?;
-            WebSocketEvent::PreferencesChanged(prefs)
-        }
-        "preferences_deleted" => {
-            let raw: RawPreferencesBatchData = serde_json::from_value(envelope.data)
-                .map_err(|err| format!("Invalid preferences_deleted payload: {err}"))?;
-            let prefs: Vec<Preference> = serde_json::from_str(&raw.preferences)
-                .map_err(|err| format!("Invalid preferences_deleted.preferences JSON: {err}"))?;
-            WebSocketEvent::PreferencesDeleted(prefs)
-        }
+        "preferences_changed" => WebSocketEvent::PreferencesChanged(parse_preferences_batch_data(
+            "preferences_changed",
+            envelope.data,
+        )?),
+        "preferences_deleted" => WebSocketEvent::PreferencesDeleted(parse_preferences_batch_data(
+            "preferences_deleted",
+            envelope.data,
+        )?),
         "post_edited" => {
             WebSocketEvent::PostEdited(parse_post_event_data("post_edited", envelope.data)?)
         }

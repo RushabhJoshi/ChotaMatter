@@ -36,7 +36,6 @@ pub enum RhsMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RhsAction {
     ToggleRecentMentions,
-    #[allow(dead_code)] // Wired in Saved Messages (#28).
     ToggleSavedMessages,
     OpenSearchResults,
     OpenThread,
@@ -54,43 +53,29 @@ pub struct RhsTransition {
     pub should_fetch: bool,
 }
 
+fn toggle_rhs_mode(current: RhsMode, target: RhsMode) -> RhsTransition {
+    if current == target {
+        RhsTransition {
+            next_mode: RhsMode::Closed,
+            clear_thread: true,
+            clear_search_query: false,
+            should_fetch: false,
+        }
+    } else {
+        RhsTransition {
+            next_mode: target,
+            clear_thread: true,
+            clear_search_query: true,
+            should_fetch: true,
+        }
+    }
+}
+
 /// Computes the next Right-Hand Sidebar state from `current` and `action`.
 pub fn transition_rhs(current: RhsMode, action: RhsAction) -> RhsTransition {
     match action {
-        RhsAction::ToggleRecentMentions => {
-            if current == RhsMode::RecentMentions {
-                RhsTransition {
-                    next_mode: RhsMode::Closed,
-                    clear_thread: true,
-                    clear_search_query: false,
-                    should_fetch: false,
-                }
-            } else {
-                RhsTransition {
-                    next_mode: RhsMode::RecentMentions,
-                    clear_thread: true,
-                    clear_search_query: true,
-                    should_fetch: true,
-                }
-            }
-        }
-        RhsAction::ToggleSavedMessages => {
-            if current == RhsMode::SavedMessages {
-                RhsTransition {
-                    next_mode: RhsMode::Closed,
-                    clear_thread: true,
-                    clear_search_query: false,
-                    should_fetch: false,
-                }
-            } else {
-                RhsTransition {
-                    next_mode: RhsMode::SavedMessages,
-                    clear_thread: true,
-                    clear_search_query: true,
-                    should_fetch: true,
-                }
-            }
-        }
+        RhsAction::ToggleRecentMentions => toggle_rhs_mode(current, RhsMode::RecentMentions),
+        RhsAction::ToggleSavedMessages => toggle_rhs_mode(current, RhsMode::SavedMessages),
         RhsAction::OpenSearchResults => RhsTransition {
             next_mode: RhsMode::SearchResults,
             clear_thread: true,
@@ -251,11 +236,7 @@ pub fn apply_post_edited_to_rhs_list(
     let mut updated = false;
     for item in results.iter_mut() {
         if item.post.id == edited_post.id {
-            let preserved_metadata = item.post.metadata.take();
-            item.post = edited_post.clone();
-            if item.post.metadata.is_none() {
-                item.post.metadata = preserved_metadata;
-            }
+            crate::mattermost::merge_edited_post(&mut item.post, edited_post);
             updated = true;
         }
     }
@@ -1746,6 +1727,40 @@ fn render_search_result_card(
         .into_any_element()
 }
 
+fn render_top_nav_rhs_toggle_button(
+    id: &'static str,
+    icon_name: AssetIconName,
+    tooltip_text: &'static str,
+    active: bool,
+    on_click: impl Fn(&mut LoginApp, &gpui::ClickEvent, &mut Window, &mut Context<LoginApp>) + 'static,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(active, |s| s.bg(cx.theme().accent))
+        .hover(|s| s.bg(cx.theme().secondary_hover))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip_text).build(window, cx)
+        })
+        .child(icon(
+            icon_name,
+            15.,
+            if active {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground
+            },
+            cx,
+        ))
+        .on_click(cx.listener(on_click))
+}
+
 pub fn render_top_nav_bar(
     app: &LoginApp,
     session: &LoginSuccess,
@@ -1915,64 +1930,27 @@ pub fn render_top_nav_bar(
                     } else {
                         "Recent mentions (Ctrl+Shift+M)"
                     };
-                    div()
-                        .id("topnav-recent-mentions-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(mentions_active, |s| s.bg(cx.theme().accent))
-                        .hover(|s| s.bg(cx.theme().secondary_hover))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tooltip_text)
-                                .build(window, cx)
-                        })
-                        .child(icon(
-                            AssetIconName::AtSign,
-                            15.,
-                            if mentions_active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            },
-                            cx,
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    render_top_nav_rhs_toggle_button(
+                        "topnav-recent-mentions-btn",
+                        AssetIconName::AtSign,
+                        tooltip_text,
+                        mentions_active,
+                        |this, _, window, cx| {
                             this.toggle_recent_mentions(Some(window), cx);
-                        }))
+                        },
+                        cx,
+                    )
                 })
-                .child({
-                    let saved_active = app.search.mode == RhsMode::SavedMessages;
-                    div()
-                        .id("topnav-saved-messages-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(26.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(saved_active, |s| s.bg(cx.theme().accent))
-                        .hover(|s| s.bg(cx.theme().secondary_hover))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Saved messages")
-                                .build(window, cx)
-                        })
-                        .child(icon(
-                            AssetIconName::Bookmark,
-                            15.,
-                            if saved_active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            },
-                            cx,
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_saved_messages(Some(window), cx);
-                        }))
-                })
+                .child(render_top_nav_rhs_toggle_button(
+                    "topnav-saved-messages-btn",
+                    AssetIconName::Bookmark,
+                    "Saved messages",
+                    app.search.mode == RhsMode::SavedMessages,
+                    |this, _, window, cx| {
+                        this.toggle_saved_messages(Some(window), cx);
+                    },
+                    cx,
+                ))
                 .child(
                     div()
                         .id("topnav-user-settings-btn")
@@ -2385,7 +2363,7 @@ pub fn render_search_panel(
                             (
                                 AssetIconName::AtSign,
                                 "No mentions yet",
-                                "Messages where someone mentions you or includes your trigger words are saved here.",
+                                "Messages where someone mentions you or includes your mention keywords are saved here.",
                             )
                         } else if is_saved_messages {
                             (

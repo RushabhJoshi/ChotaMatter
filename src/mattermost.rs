@@ -336,6 +336,9 @@ pub struct OrderedSidebarCategories {
     pub categories: Vec<SidebarCategory>,
 }
 
+pub const CATEGORY_FLAGGED_POST: &str = "flagged_post";
+pub const PREFERENCE_VALUE_TRUE: &str = "true";
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct Preference {
     #[serde(default)]
@@ -346,6 +349,25 @@ pub struct Preference {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl Preference {
+    pub fn flagged_post(user_id: impl Into<String>, post_id: impl Into<String>) -> Self {
+        Self {
+            user_id: user_id.into(),
+            category: CATEGORY_FLAGGED_POST.to_string(),
+            name: post_id.into(),
+            value: PREFERENCE_VALUE_TRUE.to_string(),
+        }
+    }
+
+    pub fn is_flagged_post(&self) -> bool {
+        self.category == CATEGORY_FLAGGED_POST
+    }
+
+    pub fn is_flagged_post_saved(&self) -> bool {
+        self.is_flagged_post() && self.value == PREFERENCE_VALUE_TRUE
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -752,6 +774,16 @@ impl Post {
             .cloned()
             .and_then(|v| serde_json::from_value::<Vec<MessageAttachment>>(v).ok())
             .unwrap_or_default()
+    }
+}
+
+/// Merges an edited post payload into `target`, preserving existing `metadata`
+/// when `edited.metadata` is `None`.
+pub fn merge_edited_post(target: &mut Post, edited: &Post) {
+    let preserved_metadata = target.metadata.take();
+    *target = edited.clone();
+    if target.metadata.is_none() {
+        target.metadata = preserved_metadata;
     }
 }
 
@@ -1752,27 +1784,17 @@ pub fn remove_reaction(
 pub fn is_post_saved(preferences: &[Preference], post_id: &str) -> bool {
     preferences
         .iter()
-        .any(|p| p.category == "flagged_post" && p.name == post_id && p.value == "true")
+        .any(|p| p.is_flagged_post_saved() && p.name == post_id)
 }
 
 pub fn save_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
-    let body = vec![Preference {
-        user_id: session.user.id.clone(),
-        category: "flagged_post".to_string(),
-        name: post_id.to_string(),
-        value: "true".to_string(),
-    }];
+    let body = vec![Preference::flagged_post(&session.user.id, post_id)];
     let _: serde_json::Value = auth_put_json(session, "/api/v4/users/me/preferences", &body)?;
     Ok(())
 }
 
 pub fn unsave_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
-    let body = vec![Preference {
-        user_id: session.user.id.clone(),
-        category: "flagged_post".to_string(),
-        name: post_id.to_string(),
-        value: "true".to_string(),
-    }];
+    let body = vec![Preference::flagged_post(&session.user.id, post_id)];
     let _: serde_json::Value =
         auth_post_json(session, "/api/v4/users/me/preferences/delete", &body)?;
     Ok(())
