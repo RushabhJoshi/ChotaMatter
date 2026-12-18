@@ -3074,12 +3074,13 @@ impl LoginApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (prefs_res, user_res) = cx
+            let (prefs_res, user_res, config_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let prefs = mattermost::fetch_preferences(&session);
                     let user = mattermost::fetch_current_user(&session);
-                    (prefs, user)
+                    let config = mattermost::fetch_server_client_config(&session);
+                    (prefs, user, config)
                 })
                 .await;
 
@@ -3092,16 +3093,18 @@ impl LoginApp {
                     return;
                 }
 
+                let is_saving = this
+                    .user_settings_modal
+                    .as_ref()
+                    .is_some_and(|m| m.is_saving);
                 let mut refresh_err: Option<String> = None;
-                match prefs_res {
-                    Ok(prefs) => {
-                        let is_saving = this
-                            .user_settings_modal
-                            .as_ref()
-                            .is_some_and(|m| m.is_saving);
+                let mut needs_sync = false;
+
+                match config_res {
+                    Ok(config) => {
                         if !is_saving {
-                            this.preferences = prefs;
-                            this.sync_preferences_to_workspace(cx);
+                            this.server_client_config = config;
+                            needs_sync = true;
                         }
                     }
                     Err(err) => {
@@ -3109,12 +3112,25 @@ impl LoginApp {
                     }
                 }
 
+                match prefs_res {
+                    Ok(prefs) => {
+                        if !is_saving {
+                            this.preferences = prefs;
+                            needs_sync = true;
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+
+                if needs_sync {
+                    this.sync_preferences_to_workspace(cx);
+                }
+
                 match user_res {
                     Ok(user) => {
-                        let is_saving = this
-                            .user_settings_modal
-                            .as_ref()
-                            .is_some_and(|m| m.is_saving);
                         if !is_saving {
                             this.apply_updated_user(user);
                             this.rebuild_active_timeline(true, cx);
@@ -3971,9 +3987,7 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.user_settings_modal.is_some() {
-                        this.close_user_settings(Some(window), cx);
-                    } else if this.forward_modal.is_some() {
+                    if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
                     } else if this.post_overlay.is_some() {
                         this.close_post_overlay(cx);
