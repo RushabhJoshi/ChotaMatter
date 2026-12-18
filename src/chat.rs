@@ -249,23 +249,35 @@ pub fn merge_posts_into_cache(
     cache.error = None;
 }
 
-pub fn append_realtime_post_to_cache(cache: &mut ChannelChatCache, post: Post) -> bool {
-    if cache.posts_by_id.contains_key(&post.id) {
+fn upsert_sorted_post(
+    posts_by_id: &mut HashMap<String, Post>,
+    chronological_ids: &mut Vec<String>,
+    post: Post,
+) -> bool {
+    if posts_by_id.contains_key(&post.id) {
         return false;
     }
-    if !post.root_id.is_empty()
-        && let Some(root) = cache.posts_by_id.get_mut(&post.root_id)
+    let post_id = post.id.clone();
+    posts_by_id.insert(post_id.clone(), post);
+    chronological_ids.push(post_id);
+    chronological_ids.sort_by(|a, b| {
+        let pa = &posts_by_id[a];
+        let pb = &posts_by_id[b];
+        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+    });
+    true
+}
+
+pub fn append_realtime_post_to_cache(cache: &mut ChannelChatCache, post: Post) -> bool {
+    let root_id = post.root_id.clone();
+    if !upsert_sorted_post(&mut cache.posts_by_id, &mut cache.chronological_ids, post) {
+        return false;
+    }
+    if !root_id.is_empty()
+        && let Some(root) = cache.posts_by_id.get_mut(&root_id)
     {
         root.reply_count += 1;
     }
-    let post_id = post.id.clone();
-    cache.posts_by_id.insert(post_id.clone(), post);
-    cache.chronological_ids.push(post_id);
-    cache.chronological_ids.sort_by(|a, b| {
-        let pa = &cache.posts_by_id[a];
-        let pb = &cache.posts_by_id[b];
-        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
-    });
     cache.oldest_post_id = cache.chronological_ids.first().cloned();
     true
 }
@@ -276,18 +288,7 @@ pub fn append_realtime_post_to_thread(thread: &mut ActiveThreadState, post: Post
     {
         return false;
     }
-    if thread.posts_by_id.contains_key(&post.id) {
-        return false;
-    }
-    let post_id = post.id.clone();
-    thread.posts_by_id.insert(post_id.clone(), post);
-    thread.chronological_ids.push(post_id);
-    thread.chronological_ids.sort_by(|a, b| {
-        let pa = &thread.posts_by_id[a];
-        let pb = &thread.posts_by_id[b];
-        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
-    });
-    true
+    upsert_sorted_post(&mut thread.posts_by_id, &mut thread.chronological_ids, post)
 }
 
 pub fn format_date_separator(date: jiff::civil::Date, today: jiff::civil::Date) -> String {

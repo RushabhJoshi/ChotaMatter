@@ -1575,6 +1575,7 @@ pub fn apply_posted_to_sidebar(
     mentions: &[String],
     is_active_channel: bool,
     is_active_thread: bool,
+    crt_enabled: bool,
 ) -> bool {
     let Some(channel) = data.channels.iter_mut().find(|c| c.id == post.channel_id) else {
         return false;
@@ -1593,7 +1594,8 @@ pub fn apply_posted_to_sidebar(
 
     if let Some(member) = data.members_by_channel.get_mut(&post.channel_id) {
         let is_own_post = post.user_id == current_user_id;
-        let is_viewed_here = is_own_post || (is_active_channel && (is_root || is_active_thread));
+        let is_viewed_here =
+            is_own_post || (is_active_channel && (!crt_enabled || is_root || is_active_thread));
         if is_viewed_here {
             member.msg_count = total;
             if is_root {
@@ -1601,7 +1603,9 @@ pub fn apply_posted_to_sidebar(
             }
         } else if mentions.iter().any(|id| id == current_user_id) {
             member.mention_count += 1;
-            member.mention_count_root += 1;
+            if is_root {
+                member.mention_count_root += 1;
+            }
         }
     }
 
@@ -4766,6 +4770,7 @@ mod tests {
             &[],
             false,
             false,
+            true,
         ));
         let (unread_crt, mentions_crt, _, _) = calculate_unread(
             &data.channels[0],
@@ -4800,6 +4805,7 @@ mod tests {
             &[],
             false,
             false,
+            true,
         ));
         let (unread_muted, mentions_muted, _, is_muted) = calculate_unread(
             &data.channels[1],
@@ -4826,6 +4832,7 @@ mod tests {
             &["u-me".to_string()],
             false,
             false,
+            true,
         ));
         let (unread_muted_mention, mentions_muted_after, _, _) = calculate_unread(
             &data.channels[1],
@@ -4835,5 +4842,117 @@ mod tests {
         );
         assert!(unread_muted_mention);
         assert_eq!(mentions_muted_after, 1);
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_crt_thread_reply_mention_does_not_increment_root_mentions() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+        data.channels = vec![Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        }];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+
+        let thread_reply_mention = Post {
+            id: "p-reply".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &thread_reply_mention,
+            &["u-me".to_string()],
+            true,
+            false,
+            true,
+        ));
+
+        let member = data.members_by_channel.get("ch1").unwrap();
+        assert_eq!(member.mention_count, 1);
+        assert_eq!(member.mention_count_root, 0);
+
+        let (unread_crt, mentions_crt, _, _) =
+            calculate_unread(&data.channels[0], Some(member), true, false);
+        assert!(!unread_crt);
+        assert_eq!(mentions_crt, 0);
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_non_crt_open_channel_reply_marks_viewed() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+        data.channels = vec![Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        }];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+
+        let reply_in_open_channel = Post {
+            id: "p-reply".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &reply_in_open_channel,
+            &[],
+            true,
+            false,
+            false,
+        ));
+
+        let member = data.members_by_channel.get("ch1").unwrap();
+        assert_eq!(member.msg_count, 11);
+        let (unread_no_crt, mentions_no_crt, _, _) =
+            calculate_unread(&data.channels[0], Some(member), false, false);
+        assert!(!unread_no_crt);
+        assert_eq!(mentions_no_crt, 0);
     }
 }

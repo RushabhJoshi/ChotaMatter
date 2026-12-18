@@ -377,7 +377,7 @@ pub fn find_highlight_ranges(text: &str, keys: &[KeywordPattern]) -> Vec<Range<u
 }
 
 /// Returns `true` if `text` matches `key` outside of fenced code blocks and inline code spans.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn matches_keyword(text: &str, key: &KeywordPattern) -> bool {
     let Some(compiled) = compile_keyword(key) else {
         return false;
@@ -401,7 +401,6 @@ pub fn matches_keyword(text: &str, key: &KeywordPattern) -> bool {
 }
 
 /// Returns `true` if `text` matches any keyword in `keys` outside of code blocks/spans.
-#[allow(dead_code)]
 pub fn matches_any_keyword(text: &str, keys: &[KeywordPattern]) -> bool {
     !find_highlight_ranges(text, keys).is_empty()
 }
@@ -409,7 +408,6 @@ pub fn matches_any_keyword(text: &str, keys: &[KeywordPattern]) -> bool {
 /// Reusable helper for runtime notification checks (Ticket #25):
 /// returns `true` if `text` contains any of `user`'s Mention Keywords,
 /// respecting `ignore_channel_mentions`.
-#[allow(dead_code)]
 pub fn matches_user_mentions(
     text: &str,
     user: &MattermostUser,

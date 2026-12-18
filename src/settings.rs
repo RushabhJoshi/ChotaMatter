@@ -70,13 +70,6 @@ pub enum UserSettingsTab {
 }
 
 impl UserSettingsTab {
-    pub const ALL: [Self; 4] = [
-        Self::Notifications,
-        Self::Display,
-        Self::Sidebar,
-        Self::Advanced,
-    ];
-
     pub fn header_title(self) -> &'static str {
         match self {
             Self::Notifications => "Notification Settings",
@@ -128,6 +121,21 @@ pub enum NotificationSection {
     HighlightKeywords,
     ReplyNotifications,
     AutomaticReplies,
+}
+
+impl NotificationSection {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::DesktopAndMobile => "desktop-and-mobile-notifications",
+            Self::DesktopSounds => "desktop-notification-sounds",
+            Self::Email => "notif-email",
+            Self::AutoFollowChannelMentions => "notif-autofollow",
+            Self::MentionKeywords => "notification-mention-keywords",
+            Self::HighlightKeywords => "notification-highlight-keywords",
+            Self::ReplyNotifications => "notif-replies",
+            Self::AutomaticReplies => "notif-ooo",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1871,18 +1879,6 @@ impl PendingSettingsSave {
         }
     }
 
-    pub fn rollback(&self, preferences: &mut Vec<Preference>, user_timezone: &mut UserTimezone) {
-        match self {
-            Self::Preferences(pref_pending) => {
-                rollback_preferences(preferences, pref_pending);
-            }
-            Self::Timezone(tz_pending) => {
-                rollback_timezone(user_timezone, tz_pending);
-            }
-            Self::NotifyProps(_) | Self::EmailNotifications(_) => {}
-        }
-    }
-
     pub fn rollback_with_notify_props(
         &self,
         preferences: &mut Vec<Preference>,
@@ -1890,6 +1886,12 @@ impl PendingSettingsSave {
         user_notify_props: &mut std::collections::HashMap<String, String>,
     ) {
         match self {
+            Self::Preferences(pref_pending) => {
+                rollback_preferences(preferences, pref_pending);
+            }
+            Self::Timezone(tz_pending) => {
+                rollback_timezone(user_timezone, tz_pending);
+            }
             Self::NotifyProps(np_pending) => {
                 *user_notify_props = np_pending.previous_notify_props.clone();
             }
@@ -1902,7 +1904,6 @@ impl PendingSettingsSave {
                     .previous_notify_props
                     .clone();
             }
-            other => other.rollback(preferences, user_timezone),
         }
     }
 }
@@ -2205,8 +2206,6 @@ impl UserSettingsModalState {
         self.sidebar_draft = None;
         self.expanded_advanced_section = None;
         self.advanced_draft = None;
-        self.expanded_notification_section = None;
-        self.notification_draft = None;
         self.confirm_deactivate_account = false;
     }
 
@@ -2317,16 +2316,6 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
-    pub fn prepare_notify_props_save(
-        &mut self,
-        user_notify_props: &mut std::collections::HashMap<String, String>,
-        updates: Vec<(String, String)>,
-    ) -> PendingSettingsSave {
-        let np_pending = Self::apply_notify_props_updates(user_notify_props, updates, false);
-        self.start_saving();
-        PendingSettingsSave::NotifyProps(np_pending)
-    }
-
     fn apply_notify_props_updates(
         user_notify_props: &mut std::collections::HashMap<String, String>,
         updates: Vec<(String, String)>,
@@ -2345,39 +2334,25 @@ impl UserSettingsModalState {
 
     pub fn prepare_notification_save(
         &mut self,
-        user_id: &str,
+        user: &MattermostUser,
         resolved: &NotificationSettings,
         preferences: &mut Vec<Preference>,
         user_notify_props: &mut std::collections::HashMap<String, String>,
-    ) -> Option<PendingSettingsSave> {
+    ) -> Result<Option<PendingSettingsSave>, String> {
         if self.is_busy() {
-            return None;
+            return Ok(None);
         }
-        let draft = self.notification_draft.take()?;
+        let Some(draft) = self.notification_draft.take() else {
+            return Ok(None);
+        };
         let pending = match draft {
-            NotificationSectionDraft::DesktopAndMobile(d) => {
-                let updates = d.to_notify_props_updates();
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
-            NotificationSectionDraft::DesktopSounds(d) => {
-                let updates = d.to_notify_props_updates();
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
             NotificationSectionDraft::Email {
                 interval,
                 email_threads,
             } => {
                 if !resolved.send_email_notifications {
                     self.expanded_notification_section = None;
-                    return None;
+                    return Ok(None);
                 }
                 let next_enabled = interval != EMAIL_INTERVAL_NEVER;
                 let preference_save = if interval != resolved.email_interval
@@ -2386,7 +2361,7 @@ impl UserSettingsModalState {
                     Some(apply_optimistic_preferences(
                         preferences,
                         vec![Preference {
-                            user_id: user_id.to_string(),
+                            user_id: user.id.clone(),
                             category: NOTIFICATIONS_CATEGORY.to_string(),
                             name: PREF_EMAIL_INTERVAL.to_string(),
                             value: interval.to_string(),
@@ -2412,91 +2387,40 @@ impl UserSettingsModalState {
                     notify_props_save,
                 })
             }
-            NotificationSectionDraft::AutoFollowChannelMentions(enabled) => {
-                let updates = vec![(
-                    "channel_mention_auto_follow_threads".to_string(),
-                    if enabled { "true" } else { "false" }.to_string(),
-                )];
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
-            NotificationSectionDraft::MentionKeywords(d) => {
-                let updates = d
-                    .to_notify_props_updates(&MattermostUser::default())
-                    .unwrap_or_default();
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
-            NotificationSectionDraft::HighlightKeywords(d) => {
-                let updates = d.to_notify_props_updates();
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
-            NotificationSectionDraft::ReplyNotifications(level) => {
-                if !resolved.show_reply_notifications() {
-                    self.expanded_notification_section = None;
-                    return None;
+            ref other => {
+                match other {
+                    NotificationSectionDraft::ReplyNotifications(_)
+                        if !resolved.show_reply_notifications() =>
+                    {
+                        self.expanded_notification_section = None;
+                        return Ok(None);
+                    }
+                    NotificationSectionDraft::AutomaticReplies { .. }
+                        if !resolved.show_automatic_replies =>
+                    {
+                        self.expanded_notification_section = None;
+                        return Ok(None);
+                    }
+                    _ => {}
                 }
-                let updates = vec![("comments".to_string(), level.as_prop().to_string())];
-                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
-                    user_notify_props,
-                    updates,
-                    false,
-                ))
-            }
-            NotificationSectionDraft::AutomaticReplies { active, message } => {
-                if !resolved.show_automatic_replies {
-                    self.expanded_notification_section = None;
-                    return None;
-                }
-                let final_message = if message.trim().is_empty() {
-                    DEFAULT_AUTO_RESPONDER_MESSAGE.to_string()
-                } else {
-                    message
+                let updates = match other.to_notify_props_updates(user) {
+                    Ok(updates) => updates,
+                    Err(err) => {
+                        self.notification_draft = Some(draft);
+                        return Err(err);
+                    }
                 };
-                let updates = vec![
-                    (
-                        "auto_responder_active".to_string(),
-                        if active { "true" } else { "false" }.to_string(),
-                    ),
-                    ("auto_responder_message".to_string(), final_message),
-                ];
+                let refresh_own_status =
+                    matches!(other, NotificationSectionDraft::AutomaticReplies { .. });
                 PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
                     user_notify_props,
                     updates,
-                    true,
+                    refresh_own_status,
                 ))
             }
         };
         self.start_saving();
-        Some(pending)
-    }
-
-    pub fn prepare_notification_save_for_user(
-        &mut self,
-        user: &MattermostUser,
-        user_notify_props: &mut std::collections::HashMap<String, String>,
-    ) -> Result<Option<PendingSettingsSave>, String> {
-        if self.is_busy() {
-            return Ok(None);
-        }
-        let Some(draft) = self.notification_draft.as_ref() else {
-            return Ok(None);
-        };
-        let updates = draft.to_notify_props_updates(user)?;
-        self.notification_draft = None;
-        Ok(Some(
-            self.prepare_notify_props_save(user_notify_props, updates),
-        ))
+        Ok(Some(pending))
     }
 
     fn start_saving(&mut self) {
@@ -2504,25 +2428,12 @@ impl UserSettingsModalState {
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
         self.expanded_advanced_section = None;
-        self.expanded_notification_section = None;
         self.is_saving = true;
         self.error = None;
     }
 
     pub fn finish_save_ok(&mut self) {
         self.is_saving = false;
-    }
-
-    pub fn finish_save_err(
-        &mut self,
-        err: String,
-        preferences: &mut Vec<Preference>,
-        user_timezone: &mut UserTimezone,
-        pending: &PendingSettingsSave,
-    ) {
-        self.is_saving = false;
-        self.error = Some(err);
-        pending.rollback(preferences, user_timezone);
     }
 
     pub fn finish_save_err_with_notify_props(
@@ -3061,16 +2972,7 @@ fn render_notification_setting_section_with_notice(
     cx: &mut Context<LoginApp>,
 ) -> AnyElement {
     let is_expanded = modal.expanded_notification_section == Some(section);
-    let key = match section {
-        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
-        NotificationSection::DesktopSounds => "desktop-notification-sounds",
-        NotificationSection::Email => "notif-email",
-        NotificationSection::AutoFollowChannelMentions => "notif-autofollow",
-        NotificationSection::MentionKeywords => "notification-mention-keywords",
-        NotificationSection::HighlightKeywords => "notification-highlight-keywords",
-        NotificationSection::ReplyNotifications => "notif-replies",
-        NotificationSection::AutomaticReplies => "notif-ooo",
-    };
+    let key = section.key();
 
     render_setting_section_frame(
         SettingSectionFrame {
@@ -3433,16 +3335,7 @@ fn render_notification_setting_section(
     cx: &mut Context<LoginApp>,
 ) -> AnyElement {
     let is_expanded = modal.expanded_notification_section == Some(section);
-    let key = match section {
-        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
-        NotificationSection::DesktopSounds => "desktop-notification-sounds",
-        NotificationSection::Email => "notif-email",
-        NotificationSection::AutoFollowChannelMentions => "notif-autofollow",
-        NotificationSection::MentionKeywords => "notification-mention-keywords",
-        NotificationSection::HighlightKeywords => "notification-highlight-keywords",
-        NotificationSection::ReplyNotifications => "notif-replies",
-        NotificationSection::AutomaticReplies => "notif-ooo",
-    };
+    let key = section.key();
 
     if is_expanded && !can_save {
         return div()
@@ -5428,10 +5321,11 @@ mod tests {
         );
 
         // API error rolls back to previous value and records error.
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Server rejected".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -5468,10 +5362,11 @@ mod tests {
             )]
         );
         assert_eq!(prefs.len(), 4);
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network error".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending_crt,
         );
         assert_eq!(prefs.len(), 3);
@@ -5622,10 +5517,11 @@ mod tests {
         assert!(modal.is_saving);
 
         // API error rolls back user_timezone.
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Patch rejected".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -5761,10 +5657,11 @@ mod tests {
             Some("true")
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network error".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert_eq!(
@@ -5824,7 +5721,13 @@ mod tests {
             Some("centered")
         );
 
-        modal.finish_save_err("Server 500".to_string(), &mut prefs, &mut user_tz, &pending);
+        modal.finish_save_err_with_notify_props(
+            "Server 500".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &mut Default::default(),
+            &pending,
+        );
         assert_eq!(
             find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_CHANNEL_DISPLAY_MODE),
             None
@@ -5919,10 +5822,11 @@ mod tests {
             Some("true")
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network failure".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -6065,10 +5969,11 @@ mod tests {
                 Some("false")
             );
 
-            modal.finish_save_err(
+            modal.finish_save_err_with_notify_props(
                 "Save failed".to_string(),
                 &mut stored_prefs,
                 &mut user_tz,
+                &mut Default::default(),
                 &pending,
             );
             assert_eq!(
@@ -6143,10 +6048,11 @@ mod tests {
             Some("true")
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network timeout".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert_eq!(
@@ -6212,10 +6118,11 @@ mod tests {
             "On"
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network error".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         let resolved_rolled_back = DisplaySettings::resolve(
@@ -6393,10 +6300,11 @@ mod tests {
             Some("true")
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Server rejected".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -6559,10 +6467,11 @@ mod tests {
         );
 
         // Server error rolls back both paired preferences and surfaces inline error.
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Server rejected".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -6639,10 +6548,11 @@ mod tests {
             Some("true")
         );
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network error".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(AdvancedSettings::resolve(&prefs, &config).formatting);
@@ -6713,10 +6623,11 @@ mod tests {
         assert_eq!(pref_pending.payload[0].value, "true");
         assert!(AdvancedSettings::resolve(&prefs, &config_off).join_leave);
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Save failed".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!AdvancedSettings::resolve(&prefs, &config_off).join_leave);
@@ -6829,7 +6740,13 @@ mod tests {
 
         // Simulated save error rolls back prefs and surfaces inline error.
         let mut tz = UserTimezone::default();
-        modal.finish_save_err("network failure".to_string(), &mut prefs, &mut tz, &pending);
+        modal.finish_save_err_with_notify_props(
+            "network failure".to_string(),
+            &mut prefs,
+            &mut tz,
+            &mut Default::default(),
+            &pending,
+        );
         assert_eq!(modal.error.as_deref(), Some("network failure"));
         assert_eq!(modal.expanded_advanced_section, None);
         assert_eq!(
@@ -6950,10 +6867,11 @@ mod tests {
         // Unrelated sidebar preference is preserved.
         assert_eq!(optimistic.limit_visible_dms_gms, 20);
 
-        modal.finish_save_err(
+        modal.finish_save_err_with_notify_props(
             "Network error".to_string(),
             &mut prefs,
             &mut user_tz,
+            &mut Default::default(),
             &pending,
         );
         assert!(!modal.is_saving);
@@ -7091,15 +7009,6 @@ mod tests {
         let mut modal = UserSettingsModalState::open();
         assert_eq!(modal.active_tab, UserSettingsTab::Notifications);
         assert_eq!(modal.active_tab.header_title(), "Notification Settings");
-        assert_eq!(
-            UserSettingsTab::ALL,
-            [
-                UserSettingsTab::Notifications,
-                UserSettingsTab::Display,
-                UserSettingsTab::Sidebar,
-                UserSettingsTab::Advanced,
-            ]
-        );
 
         assert!(modal.switch_tab(UserSettingsTab::Display));
         assert_eq!(modal.active_tab, UserSettingsTab::Display);
@@ -7123,10 +7032,13 @@ mod tests {
         notify_props.insert("calls_mobile_sound".to_string(), "true".to_string());
 
         let mut modal = UserSettingsModalState::open();
-        let pending = modal.prepare_notify_props_save(
-            &mut notify_props,
-            vec![("desktop".to_string(), "mention".to_string())],
-        );
+        let pending =
+            PendingSettingsSave::NotifyProps(UserSettingsModalState::apply_notify_props_updates(
+                &mut notify_props,
+                vec![("desktop".to_string(), "mention".to_string())],
+                false,
+            ));
+        modal.start_saving();
         assert!(modal.is_saving);
         assert_eq!(
             notify_props.get("desktop").map(String::as_str),
@@ -7346,8 +7258,13 @@ mod tests {
         ));
 
         let mut prefs = Vec::new();
+        let user = MattermostUser {
+            id: "u1".to_string(),
+            ..Default::default()
+        };
         let pending = modal
-            .prepare_notification_save("u1", &resolved, &mut prefs, &mut notify_props)
+            .prepare_notification_save(&user, &resolved, &mut prefs, &mut notify_props)
+            .unwrap()
             .expect("pending notification save");
         assert!(matches!(pending, PendingSettingsSave::NotifyProps(_)));
         assert_eq!(notify_props.get("desktop").map(String::as_str), Some("all"));
@@ -7530,8 +7447,13 @@ mod tests {
             email_threads: false,
         });
 
+        let user = MattermostUser {
+            id: "u1".to_string(),
+            ..Default::default()
+        };
         let pending = modal
-            .prepare_notification_save("u1", &resolved, &mut prefs, &mut notify_props)
+            .prepare_notification_save(&user, &resolved, &mut prefs, &mut notify_props)
+            .unwrap()
             .expect("email save should prepare pending save");
 
         assert_eq!(
@@ -7637,8 +7559,13 @@ mod tests {
             &resolved_crt
         ));
         modal.set_notification_draft(NotificationSectionDraft::AutoFollowChannelMentions(false));
+        let user = MattermostUser {
+            id: "u1".to_string(),
+            ..Default::default()
+        };
         let pending4 = modal
-            .prepare_notification_save("u1", &resolved_crt, &mut prefs, &mut notify_props)
+            .prepare_notification_save(&user, &resolved_crt, &mut prefs, &mut notify_props)
+            .unwrap()
             .expect("section 4 should prepare save");
         assert_eq!(
             notify_props
@@ -7663,7 +7590,8 @@ mod tests {
             ReplyNotificationLevel::Any,
         ));
         let pending7 = modal
-            .prepare_notification_save("u1", &resolved_no_crt, &mut prefs, &mut notify_props)
+            .prepare_notification_save(&user, &resolved_no_crt, &mut prefs, &mut notify_props)
+            .unwrap()
             .expect("section 7 should prepare save");
         assert_eq!(
             notify_props.get("comments").map(String::as_str),
@@ -7689,7 +7617,8 @@ mod tests {
             message: "   ".to_string(),
         });
         let pending8 = modal
-            .prepare_notification_save("u1", &resolved_ooo, &mut prefs, &mut notify_props)
+            .prepare_notification_save(&user, &resolved_ooo, &mut prefs, &mut notify_props)
+            .unwrap()
             .expect("section 8 should prepare save");
         assert_eq!(
             notify_props
