@@ -50,9 +50,28 @@ pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
+    Notifications,
     Display,
     Sidebar,
     Advanced,
+}
+
+impl UserSettingsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Notifications,
+        Self::Display,
+        Self::Sidebar,
+        Self::Advanced,
+    ];
+
+    pub fn header_title(self) -> &'static str {
+        match self {
+            Self::Notifications => "Notification Settings",
+            Self::Display => "Display Settings",
+            Self::Sidebar => "Sidebar Settings",
+            Self::Advanced => "Advanced Settings",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,9 +1038,16 @@ pub struct PendingTimezoneSave {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNotifyPropsSave {
+    pub updates: Vec<(String, String)>,
+    pub previous_notify_props: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingSettingsSave {
     Preferences(PendingPreferenceSave),
     Timezone(PendingTimezoneSave),
+    NotifyProps(PendingNotifyPropsSave),
 }
 
 impl PendingSettingsSave {
@@ -1030,7 +1056,7 @@ impl PendingSettingsSave {
             Self::Preferences(pref_pending) => pref_pending.payload.iter().any(|p| {
                 p.category == DISPLAY_SETTINGS_CATEGORY && p.name == PREF_COLLAPSE_PREVIEWS
             }),
-            Self::Timezone(_) => false,
+            Self::Timezone(_) | Self::NotifyProps(_) => false,
         }
     }
 
@@ -1042,6 +1068,21 @@ impl PendingSettingsSave {
             Self::Timezone(tz_pending) => {
                 rollback_timezone(user_timezone, tz_pending);
             }
+            Self::NotifyProps(_) => {}
+        }
+    }
+
+    pub fn rollback_with_notify_props(
+        &self,
+        preferences: &mut Vec<Preference>,
+        user_timezone: &mut UserTimezone,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+    ) {
+        match self {
+            Self::NotifyProps(np_pending) => {
+                *user_notify_props = np_pending.previous_notify_props.clone();
+            }
+            other => other.rollback(preferences, user_timezone),
         }
     }
 }
@@ -1069,7 +1110,7 @@ pub struct UserSettingsModalState {
 impl UserSettingsModalState {
     pub fn open() -> Self {
         Self {
-            active_tab: UserSettingsTab::Display,
+            active_tab: UserSettingsTab::Notifications,
             expanded_section: None,
             draft: None,
             expanded_sidebar_section: None,
@@ -1361,6 +1402,22 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_notify_props_save(
+        &mut self,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+        updates: Vec<(String, String)>,
+    ) -> PendingSettingsSave {
+        let previous_notify_props = user_notify_props.clone();
+        for (key, value) in &updates {
+            user_notify_props.insert(key.clone(), value.clone());
+        }
+        self.start_saving();
+        PendingSettingsSave::NotifyProps(PendingNotifyPropsSave {
+            updates,
+            previous_notify_props,
+        })
+    }
+
     fn start_saving(&mut self) {
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
@@ -1383,6 +1440,19 @@ impl UserSettingsModalState {
         self.is_saving = false;
         self.error = Some(err);
         pending.rollback(preferences, user_timezone);
+    }
+
+    pub fn finish_save_err_with_notify_props(
+        &mut self,
+        err: String,
+        preferences: &mut Vec<Preference>,
+        user_timezone: &mut UserTimezone,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+        pending: &PendingSettingsSave,
+    ) {
+        self.is_saving = false;
+        self.error = Some(err);
+        pending.rollback_with_notify_props(preferences, user_timezone, user_notify_props);
     }
 }
 
@@ -2688,6 +2758,14 @@ pub fn render_user_settings_modal(
                                 .border_r_1()
                                 .border_color(cx.theme().border)
                                 .child(render_settings_tab_button(
+                                    "user-settings-tab-notifications",
+                                    UserSettingsTab::Notifications,
+                                    AssetIconName::Bell,
+                                    "Notifications",
+                                    modal,
+                                    cx,
+                                ))
+                                .child(render_settings_tab_button(
                                     "user-settings-tab-display",
                                     UserSettingsTab::Display,
                                     AssetIconName::Monitor,
@@ -2725,11 +2803,7 @@ pub fn render_user_settings_modal(
                                         .border_b_1()
                                         .border_color(cx.theme().border)
                                         .child(
-                                            Label::new(match modal.active_tab {
-                                                UserSettingsTab::Display => "Display Settings",
-                                                UserSettingsTab::Sidebar => "Sidebar Settings",
-                                                UserSettingsTab::Advanced => "Advanced Settings",
-                                            })
+                                            Label::new(modal.active_tab.header_title())
                                             .text_sm()
                                             .font_semibold()
                                             .text_color(cx.theme().foreground),
@@ -2770,6 +2844,9 @@ pub fn render_user_settings_modal(
                                         .w_full()
                                         .overflow_y_scrollbar()
                                         .id(match modal.active_tab {
+                                            UserSettingsTab::Notifications => {
+                                                "user-settings-notifications-scroll"
+                                            }
                                             UserSettingsTab::Display => {
                                                 "user-settings-display-scroll"
                                             }
@@ -2781,6 +2858,17 @@ pub fn render_user_settings_modal(
                                             }
                                         })
                                         .children(match modal.active_tab {
+                                            UserSettingsTab::Notifications => vec![
+                                                div()
+                                                    .px_4()
+                                                    .py_3()
+                                                    .child(
+                                                        Label::new("Configure how and when Mattermost notifies you.")
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground),
+                                                    )
+                                                    .into_any_element(),
+                                            ],
                                             UserSettingsTab::Display => sections,
                                             UserSettingsTab::Sidebar => {
                                                 let sidebar = app.sidebar_settings();
@@ -3186,6 +3274,7 @@ mod tests {
         let locked_license = ClientLicense {
             is_licensed: "true".to_string(),
             lock_teammate_name_display: "true".to_string(),
+            ..Default::default()
         };
         let resolved_locked = resolve_test_settings(&user_pref, &config, &locked_license);
         assert!(resolved_locked.teammate_name_display_locked);
@@ -3203,6 +3292,8 @@ mod tests {
             &ClientLicense::default(),
         );
         let mut modal = UserSettingsModalState::open();
+        assert_eq!(modal.active_tab, UserSettingsTab::Notifications);
+        assert!(modal.switch_tab(UserSettingsTab::Display));
         assert_eq!(modal.active_tab, UserSettingsTab::Display);
         assert_eq!(modal.expanded_section, None);
         assert_eq!(modal.draft, None);
@@ -3249,6 +3340,7 @@ mod tests {
         let locked_license = ClientLicense {
             is_licensed: "true".to_string(),
             lock_teammate_name_display: "true".to_string(),
+            ..Default::default()
         };
         let resolved = resolve_test_settings(&[], &hidden_crt, &locked_license);
 
@@ -4209,6 +4301,8 @@ mod tests {
             &ClientLicense::default(),
         );
         let mut modal = UserSettingsModalState::open();
+        assert_eq!(modal.active_tab, UserSettingsTab::Notifications);
+        assert!(modal.switch_tab(UserSettingsTab::Display));
         assert_eq!(modal.active_tab, UserSettingsTab::Display);
         modal.finish_refresh(Some("Refresh failed".to_string()));
         assert!(modal.begin_edit(DisplaySection::ClockDisplay, &resolved));
@@ -4974,5 +5068,72 @@ mod tests {
         assert_eq!(modal.error.as_deref(), Some("Failed to deactivate account"));
         assert!(modal.can_close());
         assert!(modal.switch_tab(UserSettingsTab::Display));
+    }
+
+    #[test]
+    fn user_settings_modal_defaults_to_notifications_tab_and_preserves_tab_guards() {
+        let mut modal = UserSettingsModalState::open();
+        assert_eq!(modal.active_tab, UserSettingsTab::Notifications);
+        assert_eq!(modal.active_tab.header_title(), "Notification Settings");
+        assert_eq!(
+            UserSettingsTab::ALL,
+            [
+                UserSettingsTab::Notifications,
+                UserSettingsTab::Display,
+                UserSettingsTab::Sidebar,
+                UserSettingsTab::Advanced,
+            ]
+        );
+
+        assert!(modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Display);
+        assert_eq!(modal.active_tab.header_title(), "Display Settings");
+
+        modal.is_saving = true;
+        assert!(!modal.switch_tab(UserSettingsTab::Notifications));
+        assert_eq!(modal.active_tab, UserSettingsTab::Display);
+
+        modal.finish_save_ok();
+        assert!(modal.switch_tab(UserSettingsTab::Notifications));
+        assert_eq!(modal.active_tab, UserSettingsTab::Notifications);
+    }
+
+    #[test]
+    fn notify_props_optimistic_apply_and_rollback_on_error_preserves_unknown_keys() {
+        let mut prefs = Vec::new();
+        let mut tz = UserTimezone::default();
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("desktop".to_string(), "all".to_string());
+        notify_props.insert("calls_mobile_sound".to_string(), "true".to_string());
+
+        let mut modal = UserSettingsModalState::open();
+        let pending = modal.prepare_notify_props_save(
+            &mut notify_props,
+            vec![("desktop".to_string(), "mention".to_string())],
+        );
+        assert!(modal.is_saving);
+        assert_eq!(
+            notify_props.get("desktop").map(String::as_str),
+            Some("mention")
+        );
+        assert_eq!(
+            notify_props.get("calls_mobile_sound").map(String::as_str),
+            Some("true")
+        );
+
+        modal.finish_save_err_with_notify_props(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut tz,
+            &mut notify_props,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Network error"));
+        assert_eq!(notify_props.get("desktop").map(String::as_str), Some("all"));
+        assert_eq!(
+            notify_props.get("calls_mobile_sound").map(String::as_str),
+            Some("true")
+        );
     }
 }

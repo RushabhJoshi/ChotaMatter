@@ -3074,13 +3074,14 @@ impl LoginApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (prefs_res, user_res, config_res) = cx
+            let (prefs_res, user_res, config_res, license_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let prefs = mattermost::fetch_preferences(&session);
                     let user = mattermost::fetch_current_user(&session);
                     let config = mattermost::fetch_server_client_config(&session);
-                    (prefs, user, config)
+                    let license = mattermost::fetch_client_license(&session);
+                    (prefs, user, config, license)
                 })
                 .await;
 
@@ -3110,6 +3111,19 @@ impl LoginApp {
                     Err(err) => {
                         refresh_err = Some(err);
                     }
+                }
+
+                match license_res {
+                    Ok(license) => {
+                        if !is_saving {
+                            this.client_license = license;
+                            needs_sync = true;
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
                 }
 
                 match prefs_res {
@@ -3172,6 +3186,26 @@ impl LoginApp {
             && let Some(u) = sidebar.users_by_id.get_mut(user_id)
         {
             u.timezone = timezone;
+        }
+    }
+
+    fn apply_user_notify_props(
+        &mut self,
+        user_id: &str,
+        notify_props: std::collections::HashMap<String, String>,
+    ) {
+        if let Some(sess) = self.session.as_mut()
+            && sess.user.id == user_id
+        {
+            sess.user.notify_props = notify_props.clone();
+        }
+        if let Some(u) = self.users_by_id.get_mut(user_id) {
+            u.notify_props = notify_props.clone();
+        }
+        if let Some(sidebar) = self.sidebar_data.as_mut()
+            && let Some(u) = sidebar.users_by_id.get_mut(user_id)
+        {
+            u.notify_props = notify_props;
         }
     }
 
@@ -3467,6 +3501,7 @@ impl LoginApp {
             enum SaveOutcome {
                 Preferences,
                 Timezone(mattermost::MattermostUser),
+                NotifyProps(mattermost::MattermostUser),
             }
 
             let result: Result<SaveOutcome, String> = cx
@@ -3483,6 +3518,13 @@ impl LoginApp {
                                 &tz_pending.payload,
                             )?;
                             Ok(SaveOutcome::Timezone(updated))
+                        }
+                        settings::PendingSettingsSave::NotifyProps(np_pending) => {
+                            let updated = mattermost::patch_current_user_notify_props(
+                                &session,
+                                &np_pending.updates,
+                            )?;
+                            Ok(SaveOutcome::NotifyProps(updated))
                         }
                     }
                 })
@@ -3504,7 +3546,8 @@ impl LoginApp {
                         }
                         cx.notify();
                     }
-                    Ok(SaveOutcome::Timezone(updated_user)) => {
+                    Ok(SaveOutcome::Timezone(updated_user))
+                    | Ok(SaveOutcome::NotifyProps(updated_user)) => {
                         this.apply_updated_user(updated_user);
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
@@ -3518,18 +3561,37 @@ impl LoginApp {
                             .as_ref()
                             .map(|s| s.user.timezone.clone())
                             .unwrap_or_default();
+                        let mut rolled_back_notify_props = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.notify_props.clone())
+                            .unwrap_or_default();
                         if let Some(modal) = this.user_settings_modal.as_mut() {
-                            modal.finish_save_err(
+                            modal.finish_save_err_with_notify_props(
                                 err.clone(),
                                 &mut this.preferences,
                                 &mut rolled_back_tz,
+                                &mut rolled_back_notify_props,
                                 &pending,
                             );
                         } else {
-                            pending.rollback(&mut this.preferences, &mut rolled_back_tz);
+                            pending.rollback_with_notify_props(
+                                &mut this.preferences,
+                                &mut rolled_back_tz,
+                                &mut rolled_back_notify_props,
+                            );
                         }
-                        if let settings::PendingSettingsSave::Timezone(_) = &pending {
-                            this.apply_user_timezone(&expected_user_id, rolled_back_tz);
+                        match &pending {
+                            settings::PendingSettingsSave::Timezone(_) => {
+                                this.apply_user_timezone(&expected_user_id, rolled_back_tz);
+                            }
+                            settings::PendingSettingsSave::NotifyProps(_) => {
+                                this.apply_user_notify_props(
+                                    &expected_user_id,
+                                    rolled_back_notify_props,
+                                );
+                            }
+                            settings::PendingSettingsSave::Preferences(_) => {}
                         }
                         this.sync_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
