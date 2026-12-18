@@ -49,6 +49,8 @@ pub const PREF_CODE_BLOCK_CTRL_ENTER: &str = "code_block_ctrl_enter";
 pub const PREF_FORMATTING: &str = "formatting";
 pub const PREF_JOIN_LEAVE: &str = "join_leave";
 pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
+pub const MAX_MENTION_KEYS: usize = 500;
+pub const MAX_MENTION_KEYS_BYTES: usize = 50_000;
 
 pub const NOTIFICATIONS_CATEGORY: &str = "notifications";
 pub const PREF_EMAIL_INTERVAL: &str = "email_interval";
@@ -122,8 +124,258 @@ pub enum NotificationSection {
     DesktopSounds,
     Email,
     AutoFollowChannelMentions,
+    MentionKeywords,
+    HighlightKeywords,
     ReplyNotifications,
     AutomaticReplies,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightKeywordsVisibility {
+    Hidden,
+    Editable,
+    UpsellAtBottom,
+}
+
+pub fn resolve_highlight_keywords_visibility(
+    config: &ServerClientConfig,
+    license: &ClientLicense,
+) -> HighlightKeywordsVisibility {
+    if config.build_enterprise_ready != "true" {
+        HighlightKeywordsVisibility::Hidden
+    } else if license.is_enterprise_or_sku_starter_free() {
+        HighlightKeywordsVisibility::UpsellAtBottom
+    } else {
+        HighlightKeywordsVisibility::Editable
+    }
+}
+
+/// Parses a comma/tab/newline-separated keyword string, trimming whitespace,
+/// dropping empty entries, and deduplicating case-insensitively while preserving order.
+pub fn parse_keyword_list(raw: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for part in raw.split([',', '\t', '\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+            keys.push(trimmed.to_string());
+        }
+    }
+    keys
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionKeywordsSettings {
+    pub has_first_name: bool,
+    pub first_name: String,
+    pub username: String,
+    pub first_name_enabled: bool,
+    pub username_enabled: bool,
+    pub channel_enabled: bool,
+    pub custom_keys_enabled: bool,
+    pub custom_keys: Vec<String>,
+}
+
+impl MentionKeywordsSettings {
+    pub fn resolve(user: &MattermostUser) -> Self {
+        let first_name = user.first_name.trim().to_string();
+        let has_first_name = !first_name.is_empty();
+        let username = user.username.trim().to_string();
+        let at_username = format!("@{username}");
+
+        let first_name_enabled = user
+            .notify_props
+            .get("first_name")
+            .is_some_and(|v| v == "true");
+        let channel_enabled = user
+            .notify_props
+            .get("channel")
+            .is_some_and(|v| v == "true");
+
+        let parsed_keys = user
+            .notify_props
+            .get("mention_keys")
+            .map(|raw| parse_keyword_list(raw))
+            .unwrap_or_default();
+
+        let username_enabled = !username.is_empty()
+            && parsed_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&username) || k.eq_ignore_ascii_case(&at_username));
+
+        let custom_keys: Vec<String> = parsed_keys
+            .into_iter()
+            .filter(|k| {
+                username.is_empty()
+                    || (!k.eq_ignore_ascii_case(&username) && !k.eq_ignore_ascii_case(&at_username))
+            })
+            .collect();
+
+        let custom_keys_enabled = !custom_keys.is_empty();
+
+        Self {
+            has_first_name,
+            first_name,
+            username,
+            first_name_enabled,
+            username_enabled,
+            channel_enabled,
+            custom_keys_enabled,
+            custom_keys,
+        }
+    }
+
+    pub fn collapsed_summary(&self) -> String {
+        let mut quoted = Vec::new();
+        if !self.username.is_empty() {
+            quoted.push(format!("\"@{}\"", self.username));
+        }
+        if self.has_first_name && self.first_name_enabled {
+            quoted.push(format!("\"{}\"", self.first_name));
+        }
+        if self.channel_enabled {
+            quoted.push("\"@channel\"".to_string());
+            quoted.push("\"@all\"".to_string());
+            quoted.push("\"@here\"".to_string());
+        }
+        if self.custom_keys_enabled {
+            for key in &self.custom_keys {
+                quoted.push(format!("\"{key}\""));
+            }
+        }
+        if quoted.is_empty() {
+            "None".to_string()
+        } else {
+            quoted.join(", ")
+        }
+    }
+
+    pub fn to_draft(&self) -> MentionKeywordsDraft {
+        MentionKeywordsDraft {
+            first_name_enabled: self.first_name_enabled,
+            username_enabled: self.username_enabled,
+            channel_enabled: self.channel_enabled,
+            custom_keys_enabled: self.custom_keys_enabled,
+            custom_keys_input: self.custom_keys.join(", "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionKeywordsDraft {
+    pub first_name_enabled: bool,
+    pub username_enabled: bool,
+    pub channel_enabled: bool,
+    pub custom_keys_enabled: bool,
+    pub custom_keys_input: String,
+}
+
+impl MentionKeywordsDraft {
+    pub fn to_notify_props_updates(
+        &self,
+        user: &MattermostUser,
+    ) -> Result<Vec<(String, String)>, String> {
+        let username = user.username.trim();
+        let at_username = format!("@{username}");
+
+        let mut mention_keys: Vec<String> = Vec::new();
+        if self.username_enabled && !username.is_empty() {
+            mention_keys.push(username.to_string());
+        }
+        if self.custom_keys_enabled {
+            for key in parse_keyword_list(&self.custom_keys_input) {
+                if !username.is_empty()
+                    && (key.eq_ignore_ascii_case(username)
+                        || key.eq_ignore_ascii_case(&at_username))
+                {
+                    continue;
+                }
+                if !mention_keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                    mention_keys.push(key);
+                }
+            }
+        }
+
+        if mention_keys.len() > MAX_MENTION_KEYS {
+            return Err(format!(
+                "Mention keywords cannot exceed {MAX_MENTION_KEYS} keys."
+            ));
+        }
+
+        let joined = mention_keys.join(",");
+        if joined.len() > MAX_MENTION_KEYS_BYTES {
+            return Err(format!(
+                "Mention keywords cannot exceed {MAX_MENTION_KEYS_BYTES} bytes."
+            ));
+        }
+
+        let first_name_val = if !user.first_name.trim().is_empty() && self.first_name_enabled {
+            "true"
+        } else {
+            "false"
+        };
+        let channel_val = if self.channel_enabled {
+            "true"
+        } else {
+            "false"
+        };
+
+        Ok(vec![
+            ("first_name".to_string(), first_name_val.to_string()),
+            ("channel".to_string(), channel_val.to_string()),
+            ("mention_keys".to_string(), joined),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightKeywordsSettings {
+    pub visibility: HighlightKeywordsVisibility,
+    pub keys: Vec<String>,
+}
+
+impl HighlightKeywordsSettings {
+    pub fn resolve(
+        user: &MattermostUser,
+        config: &ServerClientConfig,
+        license: &ClientLicense,
+    ) -> Self {
+        let visibility = resolve_highlight_keywords_visibility(config, license);
+        let keys = user
+            .notify_props
+            .get("highlight_keys")
+            .map(|raw| parse_keyword_list(raw))
+            .unwrap_or_default();
+        Self { visibility, keys }
+    }
+
+    pub fn collapsed_summary(&self) -> String {
+        if self.keys.is_empty() {
+            "None".to_string()
+        } else {
+            self.keys.join(", ")
+        }
+    }
+
+    pub fn to_draft(&self) -> HighlightKeywordsDraft {
+        HighlightKeywordsDraft {
+            keys_input: self.keys.join(", "),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightKeywordsDraft {
+    pub keys_input: String,
+}
+
+impl HighlightKeywordsDraft {
+    pub fn to_notify_props_updates(&self) -> Vec<(String, String)> {
+        let joined = parse_keyword_list(&self.keys_input).join(",");
+        vec![("highlight_keys".to_string(), joined)]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +738,8 @@ impl NotificationSettings {
             NotificationSection::DesktopSounds => true,
             NotificationSection::Email => true,
             NotificationSection::AutoFollowChannelMentions => true,
+            NotificationSection::MentionKeywords => true,
+            NotificationSection::HighlightKeywords => true,
             NotificationSection::ReplyNotifications => self.show_reply_notifications(),
             NotificationSection::AutomaticReplies => self.show_automatic_replies,
         }
@@ -581,6 +835,8 @@ pub enum NotificationSectionDraft {
     DesktopSounds(DesktopSoundsDraft),
     Email { interval: u64, email_threads: bool },
     AutoFollowChannelMentions(bool),
+    MentionKeywords(MentionKeywordsDraft),
+    HighlightKeywords(HighlightKeywordsDraft),
     ReplyNotifications(ReplyNotificationLevel),
     AutomaticReplies { active: bool, message: String },
 }
@@ -592,8 +848,44 @@ impl NotificationSectionDraft {
             Self::DesktopSounds(_) => NotificationSection::DesktopSounds,
             Self::Email { .. } => NotificationSection::Email,
             Self::AutoFollowChannelMentions(_) => NotificationSection::AutoFollowChannelMentions,
+            Self::MentionKeywords(_) => NotificationSection::MentionKeywords,
+            Self::HighlightKeywords(_) => NotificationSection::HighlightKeywords,
             Self::ReplyNotifications(_) => NotificationSection::ReplyNotifications,
             Self::AutomaticReplies { .. } => NotificationSection::AutomaticReplies,
+        }
+    }
+
+    pub fn to_notify_props_updates(
+        &self,
+        user: &MattermostUser,
+    ) -> Result<Vec<(String, String)>, String> {
+        match self {
+            Self::DesktopAndMobile(d) => Ok(d.to_notify_props_updates()),
+            Self::DesktopSounds(d) => Ok(d.to_notify_props_updates()),
+            Self::MentionKeywords(d) => d.to_notify_props_updates(user),
+            Self::HighlightKeywords(d) => Ok(d.to_notify_props_updates()),
+            Self::Email { .. } => Ok(Vec::new()),
+            Self::AutoFollowChannelMentions(enabled) => Ok(vec![(
+                "channel_mention_auto_follow_threads".to_string(),
+                if *enabled { "true" } else { "false" }.to_string(),
+            )]),
+            Self::ReplyNotifications(level) => {
+                Ok(vec![("comments".to_string(), level.as_prop().to_string())])
+            }
+            Self::AutomaticReplies { active, message } => {
+                let final_message = if message.trim().is_empty() {
+                    DEFAULT_AUTO_RESPONDER_MESSAGE.to_string()
+                } else {
+                    message.clone()
+                };
+                Ok(vec![
+                    (
+                        "auto_responder_active".to_string(),
+                        if *active { "true" } else { "false" }.to_string(),
+                    ),
+                    ("auto_responder_message".to_string(), final_message),
+                ])
+            }
         }
     }
 }
@@ -1843,10 +2135,45 @@ impl UserSettingsModalState {
                 active: resolved.auto_responder_active,
                 message: resolved.auto_responder_message.clone(),
             },
+            NotificationSection::MentionKeywords | NotificationSection::HighlightKeywords => {
+                return false;
+            }
         };
-        self.cancel_edit();
-        self.expanded_notification_section = Some(section);
-        self.notification_draft = Some(draft);
+        self.set_notification_draft(draft);
+        true
+    }
+
+    pub fn begin_edit_notification_keywords(
+        &mut self,
+        section: NotificationSection,
+        user: &MattermostUser,
+        config: &ServerClientConfig,
+        license: &ClientLicense,
+    ) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let draft = match section {
+            NotificationSection::MentionKeywords => NotificationSectionDraft::MentionKeywords(
+                MentionKeywordsSettings::resolve(user).to_draft(),
+            ),
+            NotificationSection::HighlightKeywords => {
+                let resolved = HighlightKeywordsSettings::resolve(user, config, license);
+                if resolved.visibility != HighlightKeywordsVisibility::Editable {
+                    return false;
+                }
+                NotificationSectionDraft::HighlightKeywords(resolved.to_draft())
+            }
+            NotificationSection::DesktopAndMobile
+            | NotificationSection::DesktopSounds
+            | NotificationSection::Email
+            | NotificationSection::AutoFollowChannelMentions
+            | NotificationSection::ReplyNotifications
+            | NotificationSection::AutomaticReplies => {
+                return false;
+            }
+        };
+        self.set_notification_draft(draft);
         true
     }
 
@@ -1854,8 +2181,7 @@ impl UserSettingsModalState {
         if self.is_busy() {
             return;
         }
-        self.error = None;
-        self.confirm_deactivate_account = false;
+        self.cancel_edit();
         self.expanded_notification_section = Some(draft.section());
         self.notification_draft = Some(draft);
     }
@@ -1879,6 +2205,8 @@ impl UserSettingsModalState {
         self.sidebar_draft = None;
         self.expanded_advanced_section = None;
         self.advanced_draft = None;
+        self.expanded_notification_section = None;
+        self.notification_draft = None;
         self.confirm_deactivate_account = false;
     }
 
@@ -2095,6 +2423,24 @@ impl UserSettingsModalState {
                     false,
                 ))
             }
+            NotificationSectionDraft::MentionKeywords(d) => {
+                let updates = d
+                    .to_notify_props_updates(&MattermostUser::default())
+                    .unwrap_or_default();
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
+            NotificationSectionDraft::HighlightKeywords(d) => {
+                let updates = d.to_notify_props_updates();
+                PendingSettingsSave::NotifyProps(Self::apply_notify_props_updates(
+                    user_notify_props,
+                    updates,
+                    false,
+                ))
+            }
             NotificationSectionDraft::ReplyNotifications(level) => {
                 if !resolved.show_reply_notifications() {
                     self.expanded_notification_section = None;
@@ -2135,11 +2481,30 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_notification_save_for_user(
+        &mut self,
+        user: &MattermostUser,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+    ) -> Result<Option<PendingSettingsSave>, String> {
+        if self.is_busy() {
+            return Ok(None);
+        }
+        let Some(draft) = self.notification_draft.as_ref() else {
+            return Ok(None);
+        };
+        let updates = draft.to_notify_props_updates(user)?;
+        self.notification_draft = None;
+        Ok(Some(
+            self.prepare_notify_props_save(user_notify_props, updates),
+        ))
+    }
+
     fn start_saving(&mut self) {
         self.expanded_notification_section = None;
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
         self.expanded_advanced_section = None;
+        self.expanded_notification_section = None;
         self.is_saving = true;
         self.error = None;
     }
@@ -2331,6 +2696,170 @@ fn render_radio_option(
         .into_any_element()
 }
 
+fn render_notification_keyword_sections(
+    app: &LoginApp,
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> Option<(AnyElement, Option<AnyElement>, bool)> {
+    let user = app.session.as_ref().map(|s| &s.user)?;
+
+    let mention_settings = MentionKeywordsSettings::resolve(user);
+    let mention_draft = match &modal.notification_draft {
+        Some(NotificationSectionDraft::MentionKeywords(d)) => d.clone(),
+        _ => mention_settings.to_draft(),
+    };
+
+    let mut mention_options: Vec<AnyElement> = Vec::new();
+    if mention_settings.has_first_name {
+        let next_draft = MentionKeywordsDraft {
+            first_name_enabled: !mention_draft.first_name_enabled,
+            ..mention_draft.clone()
+        };
+        mention_options.push(render_checkbox_option(
+            "settings-notif-first-name",
+            &format!(
+                "Your case-sensitive first name \"{}\"",
+                mention_settings.first_name
+            ),
+            mention_draft.first_name_enabled,
+            false,
+            move |this, cx| {
+                this.update_notification_settings_draft(
+                    NotificationSectionDraft::MentionKeywords(next_draft.clone()),
+                    cx,
+                );
+            },
+            cx,
+        ));
+    }
+
+    let next_username_draft = MentionKeywordsDraft {
+        username_enabled: !mention_draft.username_enabled,
+        ..mention_draft.clone()
+    };
+    mention_options.push(render_checkbox_option(
+        "settings-notif-username",
+        &format!(
+            "Your non case-sensitive username \"{}\"",
+            mention_settings.username
+        ),
+        mention_draft.username_enabled,
+        false,
+        move |this, cx| {
+            this.update_notification_settings_draft(
+                NotificationSectionDraft::MentionKeywords(next_username_draft.clone()),
+                cx,
+            );
+        },
+        cx,
+    ));
+
+    let next_channel_draft = MentionKeywordsDraft {
+        channel_enabled: !mention_draft.channel_enabled,
+        ..mention_draft.clone()
+    };
+    mention_options.push(render_checkbox_option(
+        "settings-notif-channel-mentions",
+        "Channel-wide mentions \"@channel\", \"@all\", \"@here\"",
+        mention_draft.channel_enabled,
+        false,
+        move |this, cx| {
+            this.update_notification_settings_draft(
+                NotificationSectionDraft::MentionKeywords(next_channel_draft.clone()),
+                cx,
+            );
+        },
+        cx,
+    ));
+
+    let next_custom_draft = MentionKeywordsDraft {
+        custom_keys_enabled: !mention_draft.custom_keys_enabled,
+        ..mention_draft.clone()
+    };
+    mention_options.push(render_checkbox_option(
+        "settings-notif-custom-keys",
+        "Other non case-sensitive words, press Tab or use commas to separate keywords:",
+        mention_draft.custom_keys_enabled,
+        false,
+        move |this, cx| {
+            this.update_notification_settings_draft(
+                NotificationSectionDraft::MentionKeywords(next_custom_draft.clone()),
+                cx,
+            );
+        },
+        cx,
+    ));
+
+    if mention_draft.custom_keys_enabled {
+        mention_options.push(
+            div()
+                .w_full()
+                .pl_6()
+                .child(Input::new(&app.mention_keywords_input).small())
+                .into_any_element(),
+        );
+    }
+
+    let mention_description = format!(
+        "Notifications are triggered when someone sends a message that includes your username (\"@{}\") or any of the options selected above.",
+        mention_settings.username
+    );
+    let mention_section = render_notification_setting_section_with_notice(
+        NotificationSection::MentionKeywords,
+        "Keywords that trigger notifications",
+        &mention_settings.collapsed_summary(),
+        &mention_description,
+        None,
+        modal,
+        mention_options,
+        cx,
+    );
+
+    let highlight_settings =
+        HighlightKeywordsSettings::resolve(user, &app.server_client_config, &app.client_license);
+
+    match highlight_settings.visibility {
+        HighlightKeywordsVisibility::Hidden => Some((mention_section, None, false)),
+        HighlightKeywordsVisibility::Editable => {
+            let highlight_options = vec![
+                Label::new(
+                    "Enter non case-sensitive keywords, press Tab or use commas to separate them:",
+                )
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+                Input::new(&app.highlight_keywords_input)
+                    .small()
+                    .into_any_element(),
+            ];
+            let highlight_section = render_notification_setting_section_with_notice(
+                NotificationSection::HighlightKeywords,
+                "Keywords that get highlighted (without notifications)",
+                &highlight_settings.collapsed_summary(),
+                "These keywords will be shown to you with a highlight when anyone sends a message that includes them.",
+                None,
+                modal,
+                highlight_options,
+                cx,
+            );
+            Some((mention_section, Some(highlight_section), false))
+        }
+        HighlightKeywordsVisibility::UpsellAtBottom => {
+            let upsell_section = render_notification_setting_section_with_notice(
+                NotificationSection::HighlightKeywords,
+                "Keywords that get highlighted (without notifications)",
+                "Highlight keywords without notifications with Mattermost Professional",
+                "",
+                Some("Professional feature"),
+                modal,
+                Vec::new(),
+                cx,
+            );
+            Some((mention_section, Some(upsell_section), true))
+        }
+    }
+}
+
 struct SettingSectionFrame<'a> {
     key: &'a str,
     is_expanded: bool,
@@ -2516,6 +3045,49 @@ fn render_setting_section(
         },
         |this, window, cx| {
             this.save_display_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_notification_setting_section_with_notice(
+    section: NotificationSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    locked_notice: Option<&str>,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_notification_section == Some(section);
+    let key = match section {
+        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
+        NotificationSection::DesktopSounds => "desktop-notification-sounds",
+        NotificationSection::Email => "notif-email",
+        NotificationSection::AutoFollowChannelMentions => "notif-autofollow",
+        NotificationSection::MentionKeywords => "notification-mention-keywords",
+        NotificationSection::HighlightKeywords => "notification-highlight-keywords",
+        NotificationSection::ReplyNotifications => "notif-replies",
+        NotificationSection::AutomaticReplies => "notif-ooo",
+    };
+
+    render_setting_section_frame(
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice,
+            is_saving: modal.is_saving,
+        },
+        options,
+        move |this, window, cx| {
+            this.edit_notification_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_notification_settings_section(Some(window), cx);
         },
         cx,
     )
@@ -2788,7 +3360,7 @@ fn render_desktop_notification_sections(
         );
     }
 
-    vec![
+    let sections = vec![
         render_notification_setting_section(
             NotificationSection::DesktopAndMobile,
             "Desktop and mobile notifications",
@@ -2809,7 +3381,9 @@ fn render_desktop_notification_sections(
             sound_options,
             cx,
         ),
-    ]
+    ];
+
+    sections
 }
 
 fn render_sidebar_setting_section(
@@ -2864,6 +3438,8 @@ fn render_notification_setting_section(
         NotificationSection::DesktopSounds => "desktop-notification-sounds",
         NotificationSection::Email => "notif-email",
         NotificationSection::AutoFollowChannelMentions => "notif-autofollow",
+        NotificationSection::MentionKeywords => "notification-mention-keywords",
+        NotificationSection::HighlightKeywords => "notification-highlight-keywords",
         NotificationSection::ReplyNotifications => "notif-replies",
         NotificationSection::AutomaticReplies => "notif-ooo",
     };
@@ -3090,6 +3666,20 @@ fn render_notification_sections(
         cx,
     ));
 
+    // Sections 5 & 6: Mention keywords and Highlight keywords
+    let keyword_sections = render_notification_keyword_sections(app, modal, cx);
+    let mut highlight_upsell_at_bottom: Option<AnyElement> = None;
+    if let Some((mention_section, highlight_section, highlight_at_bottom)) = keyword_sections {
+        items.push(mention_section);
+        if let Some(hs) = highlight_section {
+            if highlight_at_bottom {
+                highlight_upsell_at_bottom = Some(hs);
+            } else {
+                items.push(hs);
+            }
+        }
+    }
+
     // Section 7: Reply notifications (CRT off only)
     if notifications.show_reply_notifications() {
         let selected_comments = match modal.notification_draft {
@@ -3180,6 +3770,10 @@ fn render_notification_sections(
             ooo_options,
             cx,
         ));
+    }
+
+    if let Some(upsell_section) = highlight_upsell_at_bottom {
+        items.push(upsell_section);
     }
 
     items
@@ -6556,6 +7150,143 @@ mod tests {
         assert_eq!(
             notify_props.get("calls_mobile_sound").map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn notification_section5_mention_keywords_parse_summary_save_and_limits() {
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("first_name".to_string(), "true".to_string());
+        notify_props.insert("channel".to_string(), "true".to_string());
+        notify_props.insert(
+            "mention_keys".to_string(),
+            "@alice, urgent, alice, deploy , , ".to_string(),
+        );
+        let user = MattermostUser {
+            id: "u1".to_string(),
+            username: "alice".to_string(),
+            first_name: "Alice".to_string(),
+            notify_props,
+            ..Default::default()
+        };
+
+        let resolved = MentionKeywordsSettings::resolve(&user);
+        assert!(resolved.has_first_name);
+        assert!(resolved.first_name_enabled);
+        assert!(resolved.username_enabled);
+        assert!(resolved.channel_enabled);
+        assert!(resolved.custom_keys_enabled);
+        assert_eq!(resolved.custom_keys, vec!["urgent", "deploy"]);
+        assert_eq!(
+            resolved.collapsed_summary(),
+            "\"@alice\", \"Alice\", \"@channel\", \"@all\", \"@here\", \"urgent\", \"deploy\""
+        );
+
+        let mut draft = resolved.to_draft();
+        draft.first_name_enabled = false;
+        draft.custom_keys_input = "ops, @alice, ops, SRE".to_string();
+        let updates = draft.to_notify_props_updates(&user).unwrap();
+        assert_eq!(
+            updates,
+            vec![
+                ("first_name".to_string(), "false".to_string()),
+                ("channel".to_string(), "true".to_string()),
+                ("mention_keys".to_string(), "alice,ops,SRE".to_string()),
+            ]
+        );
+
+        // Enforce 500-key limit
+        let too_many = (0..=MAX_MENTION_KEYS)
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let over_count_draft = MentionKeywordsDraft {
+            first_name_enabled: false,
+            username_enabled: false,
+            channel_enabled: false,
+            custom_keys_enabled: true,
+            custom_keys_input: too_many,
+        };
+        assert!(over_count_draft.to_notify_props_updates(&user).is_err());
+
+        // Enforce 50,000-byte limit
+        let long_key = "x".repeat(MAX_MENTION_KEYS_BYTES + 1);
+        let over_bytes_draft = MentionKeywordsDraft {
+            first_name_enabled: false,
+            username_enabled: false,
+            channel_enabled: false,
+            custom_keys_enabled: true,
+            custom_keys_input: long_key,
+        };
+        assert!(over_bytes_draft.to_notify_props_updates(&user).is_err());
+    }
+
+    #[test]
+    fn notification_section6_highlight_keywords_license_gating_and_summary() {
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("highlight_keys".to_string(), "outage, sev1".to_string());
+        let user = MattermostUser {
+            id: "u1".to_string(),
+            username: "alice".to_string(),
+            notify_props,
+            ..Default::default()
+        };
+
+        // 1. Non-enterprise-ready: Hidden
+        let non_ent = ServerClientConfig {
+            build_enterprise_ready: "false".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let pro_license = ClientLicense {
+            is_licensed: "true".to_string(),
+            sku_short_name: "professional".to_string(),
+            ..ClientLicense::default()
+        };
+        assert_eq!(
+            resolve_highlight_keywords_visibility(&non_ent, &pro_license),
+            HighlightKeywordsVisibility::Hidden
+        );
+
+        // 2. Enterprise-ready + starter/unlicensed: UpsellAtBottom, cannot edit
+        let ent_ready = ServerClientConfig {
+            build_enterprise_ready: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let free_license = ClientLicense {
+            is_licensed: "true".to_string(),
+            sku_short_name: "starter".to_string(),
+            ..ClientLicense::default()
+        };
+        assert_eq!(
+            resolve_highlight_keywords_visibility(&ent_ready, &free_license),
+            HighlightKeywordsVisibility::UpsellAtBottom
+        );
+        let mut modal = UserSettingsModalState::open();
+        assert!(!modal.begin_edit_notification_keywords(
+            NotificationSection::HighlightKeywords,
+            &user,
+            &ent_ready,
+            &free_license,
+        ));
+
+        // 3. Enterprise-ready + licensed (non-starter): Editable, summary, save
+        assert_eq!(
+            resolve_highlight_keywords_visibility(&ent_ready, &pro_license),
+            HighlightKeywordsVisibility::Editable
+        );
+        let resolved = HighlightKeywordsSettings::resolve(&user, &ent_ready, &pro_license);
+        assert_eq!(resolved.collapsed_summary(), "outage, sev1");
+        assert!(modal.begin_edit_notification_keywords(
+            NotificationSection::HighlightKeywords,
+            &user,
+            &ent_ready,
+            &pro_license,
+        ));
+        let empty_user = MattermostUser::default();
+        assert_eq!(
+            HighlightKeywordsSettings::resolve(&empty_user, &ent_ready, &pro_license)
+                .collapsed_summary(),
+            "None"
         );
     }
 

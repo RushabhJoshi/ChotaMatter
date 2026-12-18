@@ -1,6 +1,7 @@
 mod chat;
 mod composer;
 mod icons;
+mod keywords;
 mod mattermost;
 mod search;
 mod session_store;
@@ -109,6 +110,8 @@ pub(crate) struct LoginApp {
     pub(crate) timezone_search_input: Entity<InputState>,
     pub(crate) timezone_search_query: String,
     pub(crate) auto_responder_message_input: Entity<InputState>,
+    pub(crate) mention_keywords_input: Entity<InputState>,
+    pub(crate) highlight_keywords_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
@@ -150,6 +153,12 @@ impl LoginApp {
         });
         let auto_responder_message_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let mention_keywords_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
+        });
+        let highlight_keywords_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
+        });
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -275,6 +284,8 @@ impl LoginApp {
             timezone_search_input,
             timezone_search_query: String::new(),
             auto_responder_message_input,
+            mention_keywords_input,
+            highlight_keywords_input,
             user_settings_modal: None,
             search,
             toast_message: None,
@@ -3553,21 +3564,55 @@ impl LoginApp {
     pub(crate) fn edit_notification_settings_section(
         &mut self,
         section: settings::NotificationSection,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let resolved = self.notification_settings();
-        if let Some(modal) = self.user_settings_modal.as_mut()
-            && modal.begin_edit_notification(section, &resolved)
-        {
-            if section == settings::NotificationSection::AutomaticReplies
-                && let Some(win) = window.as_deref_mut()
-            {
-                let value = resolved.auto_responder_message.clone();
-                self.auto_responder_message_input
-                    .update(cx, |state, cx| state.set_value(value, win, cx));
+        let user = self.session.as_ref().map(|s| s.user.clone());
+        let Some(modal) = self.user_settings_modal.as_mut() else {
+            return;
+        };
+        let started = match section {
+            settings::NotificationSection::MentionKeywords
+            | settings::NotificationSection::HighlightKeywords => {
+                let Some(user) = user.as_ref() else {
+                    return;
+                };
+                modal.begin_edit_notification_keywords(
+                    section,
+                    user,
+                    &self.server_client_config,
+                    &self.client_license,
+                )
             }
-            self.clear_timezone_search(window, cx);
+            _ => modal.begin_edit_notification(section, &resolved),
+        };
+        if started {
+            if let Some(win) = window {
+                match &modal.notification_draft {
+                    Some(settings::NotificationSectionDraft::MentionKeywords(d)) => {
+                        let val = d.custom_keys_input.clone();
+                        self.mention_keywords_input.update(cx, |input, cx| {
+                            input.set_value(val, win, cx);
+                        });
+                    }
+                    Some(settings::NotificationSectionDraft::HighlightKeywords(d)) => {
+                        let val = d.keys_input.clone();
+                        self.highlight_keywords_input.update(cx, |input, cx| {
+                            input.set_value(val, win, cx);
+                        });
+                    }
+                    Some(settings::NotificationSectionDraft::AutomaticReplies { .. }) => {
+                        let value = resolved.auto_responder_message.clone();
+                        self.auto_responder_message_input
+                            .update(cx, |state, cx| state.set_value(value, win, cx));
+                    }
+                    _ => {}
+                }
+                self.clear_timezone_search(Some(win), cx);
+            } else {
+                self.clear_timezone_search(None, cx);
+            }
             cx.notify();
         }
     }
@@ -3578,7 +3623,18 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
-            modal.set_notification_draft(draft);
+            let synced = match draft {
+                settings::NotificationSectionDraft::MentionKeywords(mut d) => {
+                    d.custom_keys_input = self.mention_keywords_input.read(cx).value().to_string();
+                    settings::NotificationSectionDraft::MentionKeywords(d)
+                }
+                settings::NotificationSectionDraft::HighlightKeywords(mut d) => {
+                    d.keys_input = self.highlight_keywords_input.read(cx).value().to_string();
+                    settings::NotificationSectionDraft::HighlightKeywords(d)
+                }
+                other => other,
+            };
+            modal.set_notification_draft(synced);
             cx.notify();
         }
     }
@@ -3629,6 +3685,64 @@ impl LoginApp {
             modal.set_advanced_draft(draft);
             cx.notify();
         }
+    }
+
+    pub(crate) fn save_notification_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let resolved = self.notification_settings();
+        let mention_input_val = self.mention_keywords_input.read(cx).value().to_string();
+        let highlight_input_val = self.highlight_keywords_input.read(cx).value().to_string();
+
+        let mut notify_props = session.user.notify_props.clone();
+        let Some(modal) = self.user_settings_modal.as_mut() else {
+            return;
+        };
+        let is_keywords_draft = if let Some(draft) = modal.notification_draft.as_mut() {
+            match draft {
+                settings::NotificationSectionDraft::MentionKeywords(d) => {
+                    d.custom_keys_input = mention_input_val;
+                    true
+                }
+                settings::NotificationSectionDraft::HighlightKeywords(d) => {
+                    d.keys_input = highlight_input_val;
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        let pending = if is_keywords_draft {
+            match modal.prepare_notification_save_for_user(&session.user, &mut notify_props) {
+                Ok(Some(p)) => p,
+                Ok(None) => return,
+                Err(validation_err) => {
+                    modal.error = Some(validation_err);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            let Some(p) = modal.prepare_notification_save(
+                &session.user.id,
+                &resolved,
+                &mut self.preferences,
+                &mut notify_props,
+            ) else {
+                return;
+            };
+            p
+        };
+
+        self.apply_user_notify_props(&session.user.id, notify_props);
+        self.finalize_settings_save(session, pending, window, cx);
     }
 
     pub(crate) fn cancel_settings_edit(
@@ -3686,31 +3800,6 @@ impl LoginApp {
             return;
         };
 
-        self.finalize_settings_save(session, pending, window, cx);
-    }
-
-    pub(crate) fn save_notification_settings_section(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let resolved = self.notification_settings();
-        let mut notify_props = session.user.notify_props.clone();
-        let Some(pending) = self.user_settings_modal.as_mut().and_then(|modal| {
-            modal.prepare_notification_save(
-                &session.user.id,
-                &resolved,
-                &mut self.preferences,
-                &mut notify_props,
-            )
-        }) else {
-            return;
-        };
-
-        self.apply_user_notify_props(&session.user.id, notify_props);
         self.finalize_settings_save(session, pending, window, cx);
     }
 
