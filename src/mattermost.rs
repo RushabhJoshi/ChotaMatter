@@ -1662,11 +1662,11 @@ pub fn use_military_time(preferences: &[Preference]) -> bool {
         .unwrap_or(false)
 }
 
-fn visible_dm_limit(preferences: &[Preference]) -> usize {
+pub fn visible_dm_limit(preferences: &[Preference]) -> usize {
     find_preference(preferences, "sidebar_settings", "limit_visible_dms_gms")
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(20)
+        .unwrap_or(40)
 }
 
 fn calculate_unread(
@@ -3171,5 +3171,205 @@ mod tests {
             &in_flight,
         );
         assert_eq!(missing, vec!["u3".to_string(), "u4".to_string()]);
+    }
+
+    #[test]
+    fn dm_limit_defaults_to_40_and_leaves_favorites_and_custom_categories_unaffected() {
+        let current_user = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&current_user);
+        data.channels.clear();
+        data.members_by_channel.clear();
+        data.categories.categories.clear();
+        data.categories.order.clear();
+
+        let mut dm_ids = Vec::new();
+        for idx in 0..45 {
+            let other_id = format!("u_dm_{idx:02}");
+            data.users_by_id.insert(
+                other_id.clone(),
+                sample_user(
+                    &other_id,
+                    &format!("user{idx:02}"),
+                    "User",
+                    &format!("{idx:02}"),
+                ),
+            );
+            let ch_id = format!("dm_{idx:02}");
+            let mut ch = sample_channel(&ch_id, "D", &format!("u_me__{other_id}"), "");
+            ch.last_post_at = 1_000 + idx as i64;
+            data.channels.push(ch);
+            data.members_by_channel.insert(
+                ch_id.clone(),
+                ChannelMember {
+                    channel_id: ch_id.clone(),
+                    user_id: "u_me".to_string(),
+                    msg_count: 10,
+                    msg_count_root: 5,
+                    mention_count: 0,
+                    mention_count_root: 0,
+                    urgent_mention_count: 0,
+                    last_viewed_at: 1_000 + idx as i64,
+                    notify_props: ChannelNotifyProps::default(),
+                },
+            );
+            data.preferences.push(Preference {
+                user_id: "u_me".to_string(),
+                category: "direct_channel_show".to_string(),
+                name: other_id,
+                value: "true".to_string(),
+            });
+            dm_ids.push(ch_id);
+        }
+
+        // Put 2 additional DMs in Favorites and 2 in a custom category.
+        let mut fav_ids = Vec::new();
+        let mut custom_ids = Vec::new();
+        for idx in 45..=48 {
+            let other_id = format!("u_dm_{idx:02}");
+            data.users_by_id.insert(
+                other_id.clone(),
+                sample_user(
+                    &other_id,
+                    &format!("user{idx:02}"),
+                    "User",
+                    &format!("{idx:02}"),
+                ),
+            );
+            let ch_id = format!("dm_{idx:02}");
+            data.channels.push(sample_channel(
+                &ch_id,
+                "D",
+                &format!("u_me__{other_id}"),
+                "",
+            ));
+            data.members_by_channel.insert(
+                ch_id.clone(),
+                ChannelMember {
+                    channel_id: ch_id.clone(),
+                    user_id: "u_me".to_string(),
+                    msg_count: 10,
+                    msg_count_root: 5,
+                    mention_count: 0,
+                    mention_count_root: 0,
+                    urgent_mention_count: 0,
+                    last_viewed_at: 500,
+                    notify_props: ChannelNotifyProps::default(),
+                },
+            );
+            data.preferences.push(Preference {
+                user_id: "u_me".to_string(),
+                category: "direct_channel_show".to_string(),
+                name: other_id,
+                value: "true".to_string(),
+            });
+            if idx <= 46 {
+                fav_ids.push(ch_id);
+            } else {
+                custom_ids.push(ch_id);
+            }
+        }
+
+        data.categories.categories = vec![
+            SidebarCategory {
+                id: "cat_fav".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "favorites".to_string(),
+                display_name: "Favorites".to_string(),
+                sorting: "manual".to_string(),
+                sort_order: 0,
+                channel_ids: fav_ids.clone(),
+                muted: false,
+                collapsed: false,
+            },
+            SidebarCategory {
+                id: "cat_custom".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "custom".to_string(),
+                display_name: "VIP DMs".to_string(),
+                sorting: "manual".to_string(),
+                sort_order: 10,
+                channel_ids: custom_ids.clone(),
+                muted: false,
+                collapsed: false,
+            },
+            SidebarCategory {
+                id: "cat_dm".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "direct_messages".to_string(),
+                display_name: "Direct Messages".to_string(),
+                sorting: "recent".to_string(),
+                sort_order: 20,
+                channel_ids: dm_ids,
+                muted: false,
+                collapsed: false,
+            },
+        ];
+        data.categories.order = vec![
+            "cat_fav".to_string(),
+            "cat_custom".to_string(),
+            "cat_dm".to_string(),
+        ];
+
+        for invalid_pref in [None, Some(""), Some("0"), Some("not-a-number")] {
+            let mut test_data = data.clone();
+            if let Some(val) = invalid_pref {
+                test_data.preferences.push(Preference {
+                    user_id: "u_me".to_string(),
+                    category: "sidebar_settings".to_string(),
+                    name: "limit_visible_dms_gms".to_string(),
+                    value: val.to_string(),
+                });
+            }
+            let sections = build_sidebar_sections_with_display(
+                &test_data,
+                &current_user,
+                None,
+                "",
+                false,
+                false,
+                "username",
+            );
+            let fav = sections
+                .iter()
+                .find(|s| s.category_id == "cat_fav")
+                .unwrap();
+            let custom = sections
+                .iter()
+                .find(|s| s.category_id == "cat_custom")
+                .unwrap();
+            let dms = sections.iter().find(|s| s.category_id == "cat_dm").unwrap();
+            assert_eq!(fav.items.len(), 2);
+            assert_eq!(custom.items.len(), 2);
+            assert_eq!(
+                dms.items.len(),
+                40,
+                "expected 40 DMs for pref {invalid_pref:?}"
+            );
+        }
+
+        let mut all_data = data.clone();
+        all_data.preferences.push(Preference {
+            user_id: "u_me".to_string(),
+            category: "sidebar_settings".to_string(),
+            name: "limit_visible_dms_gms".to_string(),
+            value: "10000".to_string(),
+        });
+        let sections_all = build_sidebar_sections_with_display(
+            &all_data,
+            &current_user,
+            None,
+            "",
+            false,
+            false,
+            "username",
+        );
+        let dms_all = sections_all
+            .iter()
+            .find(|s| s.category_id == "cat_dm")
+            .unwrap();
+        assert_eq!(dms_all.items.len(), 45);
     }
 }

@@ -1236,6 +1236,10 @@ impl LoginApp {
         )
     }
 
+    pub(crate) fn sidebar_settings(&self) -> settings::SidebarSettings {
+        settings::SidebarSettings::resolve(&self.preferences)
+    }
+
     fn sync_display_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
@@ -3076,6 +3080,20 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn switch_user_settings_tab(
+        &mut self,
+        tab: settings::UserSettingsTab,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.switch_tab(tab)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn edit_display_settings_section(
         &mut self,
         section: settings::DisplaySection,
@@ -3091,6 +3109,21 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn edit_sidebar_settings_section(
+        &mut self,
+        section: settings::SidebarSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.sidebar_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit_sidebar(section, &resolved)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn update_display_settings_draft(
         &mut self,
         draft: settings::DisplaySectionDraft,
@@ -3098,6 +3131,17 @@ impl LoginApp {
     ) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
             modal.set_draft(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_sidebar_settings_draft(
+        &mut self,
+        draft: settings::SidebarSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_sidebar_draft(draft);
             cx.notify();
         }
     }
@@ -3148,6 +3192,36 @@ impl LoginApp {
             self.ensure_active_thread_image_previews(cx);
         }
 
+        self.spawn_pending_settings_save(session, pending, cx);
+    }
+
+    pub(crate) fn save_sidebar_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(pending) = self
+            .user_settings_modal
+            .as_mut()
+            .and_then(|modal| modal.prepare_sidebar_save(&session.user.id, &mut self.preferences))
+        else {
+            return;
+        };
+
+        self.clear_timezone_search(window, cx);
+        self.sync_display_preferences_to_workspace(cx);
+        self.spawn_pending_settings_save(session, pending, cx);
+    }
+
+    fn spawn_pending_settings_save(
+        &mut self,
+        session: mattermost::LoginSuccess,
+        pending: settings::PendingSettingsSave,
+        cx: &mut Context<Self>,
+    ) {
         let expected_user_id = session.user.id.clone();
         let pending_for_task = pending.clone();
         cx.spawn(async move |this, cx| {
