@@ -1,7 +1,6 @@
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -9,6 +8,7 @@ use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
 use crate::mattermost::{MattermostUser, Post};
+use crate::wake_channel::{self, Receiver, Sender};
 
 const MAX_BACKOFF_SECS: u64 = 30;
 const READ_TIMEOUT: Duration = Duration::from_millis(250);
@@ -38,7 +38,7 @@ pub fn start_websocket_client(
     server_url: String,
     token: String,
 ) -> (WebSocketClientHandle, Receiver<WebSocketEvent>) {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = wake_channel::channel();
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = Arc::clone(&shutdown);
 
@@ -79,7 +79,7 @@ fn sleep_with_shutdown(duration: Duration, shutdown: &AtomicBool) {
 fn run_websocket_loop(
     server_url: &str,
     token: &str,
-    tx: &mpsc::Sender<WebSocketEvent>,
+    tx: &Sender<WebSocketEvent>,
     shutdown: &AtomicBool,
 ) {
     let mut attempt: u32 = 0;

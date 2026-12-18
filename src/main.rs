@@ -9,6 +9,7 @@ mod session_store;
 mod settings;
 mod sidebar;
 mod sound;
+mod wake_channel;
 mod websocket;
 
 use std::collections::{HashMap, HashSet};
@@ -119,7 +120,7 @@ pub(crate) struct LoginApp {
     pub(crate) toast_seq: u64,
     pub(crate) own_status: Option<String>,
     window_is_active: bool,
-    notification_click_tx: std::sync::mpsc::Sender<notifications::NotificationClickTarget>,
+    notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
     websocket_handle: Option<websocket::WebSocketClientHandle>,
     websocket_generation: u64,
     _subscriptions: Vec<Subscription>,
@@ -232,36 +233,22 @@ impl LoginApp {
         ];
 
         let (notification_click_tx, notification_click_rx) =
-            std::sync::mpsc::channel::<notifications::NotificationClickTarget>();
+            wake_channel::channel::<notifications::NotificationClickTarget>();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let mut rx = Some(notification_click_rx);
-            loop {
-                let Some(receiver) = rx.take() else {
-                    break;
-                };
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let target = receiver.recv().ok()?;
-                        Some((receiver, target))
-                    })
-                    .await;
-                let Some((returned_rx, target)) = result else {
-                    break;
-                };
-                rx = Some(returned_rx);
-
-                let entity = this.clone();
-                let _ = cx.update(|cx| {
-                    cx.activate(true);
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        let _ = entity.update(cx, |app, cx| {
-                            app.navigate_to_notification(target, Some(window), cx);
+            while let Some(batch) = notification_click_rx.recv_batch().await {
+                for target in batch {
+                    let entity = this.clone();
+                    let _ = cx.update(|cx| {
+                        cx.activate(true);
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            let _ = entity.update(cx, |app, cx| {
+                                app.navigate_to_notification(target, Some(window), cx);
+                            });
                         });
                     });
-                });
+                }
             }
         })
         .detach();
@@ -373,39 +360,21 @@ impl LoginApp {
         self.websocket_handle = Some(handle);
 
         cx.spawn(async move |this, cx| {
-            let mut rx = Some(rx);
-            loop {
-                let Some(receiver) = rx.take() else {
-                    break;
-                };
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let first = match receiver.recv() {
-                            Ok(ev) => ev,
-                            Err(_) => return None,
-                        };
-                        let mut batch = vec![first];
-                        while let Ok(ev) = receiver.try_recv() {
-                            batch.push(ev);
-                        }
-                        Some((receiver, batch))
-                    })
-                    .await;
-
-                let Some((returned_rx, batch)) = result else {
-                    break;
-                };
-                rx = Some(returned_rx);
-
+            while let Some(batch) = rx.recv_batch().await {
                 let mut should_continue = true;
                 let _ = this.update(cx, |this, cx| {
                     if this.websocket_generation != generation || this.session.is_none() {
                         should_continue = false;
                         return;
                     }
+                    let mut should_notify = false;
                     for event in batch {
-                        this.handle_websocket_event(event, cx);
+                        if this.handle_websocket_event(event, cx) {
+                            should_notify = true;
+                        }
+                    }
+                    if should_notify {
+                        cx.notify();
                     }
                 });
                 if !should_continue {
@@ -416,11 +385,15 @@ impl LoginApp {
         .detach();
     }
 
-    fn handle_websocket_event(&mut self, event: websocket::WebSocketEvent, cx: &mut Context<Self>) {
+    fn handle_websocket_event(
+        &mut self,
+        event: websocket::WebSocketEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event {
             websocket::WebSocketEvent::Posted(posted) => {
                 let Some(current_user_id) = self.session.as_ref().map(|s| s.user.id.clone()) else {
-                    return;
+                    return false;
                 };
                 let channel_id = posted.post.channel_id.clone();
                 let is_active_channel =
@@ -470,26 +443,21 @@ impl LoginApp {
                 }
 
                 self.handle_posted_notification(&posted, cx);
-                cx.notify();
+                true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.user.id == user_id)
-                {
-                    self.own_status = Some(status.clone());
-                }
-                if let Some(sidebar) = self.sidebar_data.as_mut() {
-                    sidebar.statuses_by_user_id.insert(user_id, status);
-                }
-                cx.notify();
+                let own_user_id = self.session.as_ref().map(|s| s.user.id.as_str());
+                let statuses = self
+                    .sidebar_data
+                    .as_mut()
+                    .map(|s| &mut s.statuses_by_user_id);
+                apply_status_change(own_user_id, &mut self.own_status, statuses, user_id, status)
             }
             websocket::WebSocketEvent::UserUpdated(user) => {
                 self.apply_updated_user(user);
-                cx.notify();
+                true
             }
-            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => {}
+            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
         }
     }
 
@@ -4749,6 +4717,27 @@ fn main() {
     });
 }
 
+fn apply_status_change(
+    own_user_id: Option<&str>,
+    own_status: &mut Option<String>,
+    statuses: Option<&mut HashMap<String, String>>,
+    user_id: String,
+    status: String,
+) -> bool {
+    let mut changed = false;
+    if own_user_id == Some(user_id.as_str()) && own_status.as_deref() != Some(status.as_str()) {
+        *own_status = Some(status.clone());
+        changed = true;
+    }
+    if let Some(statuses) = statuses
+        && statuses.get(&user_id).map(String::as_str) != Some(status.as_str())
+    {
+        statuses.insert(user_id, status);
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::detect_image_format;
@@ -4780,5 +4769,50 @@ mod tests {
             detect_image_format(None, b"<html>not an image</html>"),
             None
         );
+    }
+
+    #[test]
+    fn apply_status_change_returns_false_for_unchanged_status_and_true_on_change() {
+        use std::collections::HashMap;
+
+        let mut own_status = Some("online".to_string());
+        let mut statuses = HashMap::from([("u1".to_string(), "online".to_string())]);
+
+        // Unchanged status for own user & sidebar map
+        assert!(!super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            Some(&mut statuses),
+            "u1".to_string(),
+            "online".to_string(),
+        ));
+
+        // Changed status for own user
+        assert!(super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            Some(&mut statuses),
+            "u1".to_string(),
+            "away".to_string(),
+        ));
+        assert_eq!(own_status.as_deref(), Some("away"));
+        assert_eq!(statuses.get("u1").map(String::as_str), Some("away"));
+
+        // New user in map
+        assert!(super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            Some(&mut statuses),
+            "u2".to_string(),
+            "dnd".to_string(),
+        ));
+        // Unchanged for u2
+        assert!(!super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            Some(&mut statuses),
+            "u2".to_string(),
+            "dnd".to_string(),
+        ));
     }
 }

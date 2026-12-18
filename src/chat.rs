@@ -2562,6 +2562,7 @@ struct PostDisplayOptions<'a> {
     allow_reply_action: bool,
     show_thread_chip: bool,
     is_last: bool,
+    highlight_keys: &'a [crate::keywords::KeywordPattern],
 }
 
 fn attach_author_and_badges(
@@ -2649,7 +2650,6 @@ struct PostRowUiState {
     show_quick_reactions: bool,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
-    highlight_keys: Vec<crate::keywords::KeywordPattern>,
 }
 
 fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
@@ -2663,11 +2663,6 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let quick_emojis = app.quick_reaction_emojis.clone();
     let display = app.display_settings();
     let advanced = app.advanced_settings();
-    let highlight_keys = app
-        .session
-        .as_ref()
-        .map(|s| crate::keywords::build_all_highlightable_keys(&s.user))
-        .unwrap_or_default();
     PostRowUiState {
         hovered,
         overlay_kind,
@@ -2677,7 +2672,6 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
         show_quick_reactions: display.quick_reactions_active(),
         enable_formatting: advanced.formatting,
         render_emoticons_as_emoji: display.render_emoticons_as_emoji,
-        highlight_keys,
     }
 }
 
@@ -2721,6 +2715,7 @@ fn render_post_row_element(
         allow_reply_action,
         show_thread_chip,
         is_last,
+        highlight_keys,
     } = display;
     let post_id_owned = post_id.to_string();
     let row_key_owned = row_key.to_string();
@@ -2748,7 +2743,6 @@ fn render_post_row_element(
                 show_quick_reactions: true,
                 enable_formatting: true,
                 render_emoticons_as_emoji: true,
-                highlight_keys: Vec::new(),
             })
     };
     let is_hovered = ui_state.hovered;
@@ -2759,7 +2753,6 @@ fn render_post_row_element(
     let show_quick_reactions = ui_state.show_quick_reactions;
     let enable_formatting = ui_state.enable_formatting;
     let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
-    let highlight_keys = ui_state.highlight_keys;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
     let is_dark = cx.theme().mode.is_dark();
     let author_name_color = if compact && colorize_username {
@@ -3128,6 +3121,7 @@ fn render_timeline_row(
     channel_id: &str,
     crt_enabled: bool,
     expanded_post_ids: &HashSet<String>,
+    highlight_keys: &[crate::keywords::KeywordPattern],
     app_weak: &WeakEntity<LoginApp>,
     cx: &App,
 ) -> AnyElement {
@@ -3401,6 +3395,7 @@ fn render_timeline_row(
                     allow_reply_action: true,
                     show_thread_chip: crt_enabled,
                     is_last,
+                    highlight_keys,
                 },
                 None,
                 Some(app_weak.clone()),
@@ -3430,6 +3425,7 @@ fn render_thread_panel(
         .map(|d| &d.statuses_by_user_id)
         .unwrap_or(&empty_statuses);
     let root_post_id = thread.root_post_id.clone();
+    let highlight_keys = crate::keywords::build_all_highlightable_keys(&session.user);
 
     let mut post_elements: Vec<AnyElement> = Vec::new();
     let total = thread.chronological_ids.len();
@@ -3502,6 +3498,7 @@ fn render_thread_panel(
                 allow_reply_action: false,
                 show_thread_chip: false,
                 is_last: idx + 1 == total,
+                highlight_keys: &highlight_keys,
             },
             Some(app),
             Some(cx.entity().downgrade()),
@@ -3733,6 +3730,11 @@ pub fn render_chat_session(
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
     let expanded_post_ids = app.expanded_post_ids.clone();
+    let highlight_keys: Arc<[crate::keywords::KeywordPattern]> = app
+        .session
+        .as_ref()
+        .map(|s| crate::keywords::build_all_highlightable_keys(&s.user).into())
+        .unwrap_or_else(|| Arc::from([]));
 
     let main_pane = div()
         .v_flex()
@@ -3837,6 +3839,7 @@ pub fn render_chat_session(
                                         &scroller_ch_id,
                                         crt_enabled,
                                         &expanded_post_ids,
+                                        &highlight_keys,
                                         &app_weak,
                                         cx,
                                     );

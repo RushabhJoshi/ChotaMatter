@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::{Regex, RegexBuilder};
 
@@ -128,11 +130,41 @@ fn is_cjkr_char(ch: char) -> bool {
     )
 }
 
-enum CompiledKeyword {
+enum CompiledMatcher {
     /// Substring match (for CJK/Russian); group 0 is the exact match.
     Substring(Regex),
     /// Word-boundary match `(^|\W)(key)(\b|_+\b)`; group 2 is the exact match.
     Boundary(Regex),
+}
+
+struct CompiledKeyword {
+    matcher: CompiledMatcher,
+    /// When `Some((bytes, case_sensitive))`, the pattern is pure ASCII.
+    /// On pure-ASCII segments, if `bytes` is absent, no regex match is possible.
+    ascii_needle: Option<(Vec<u8>, bool)>,
+}
+
+const MAX_COMPILED_KEYWORD_CACHE: usize = 256;
+
+static COMPILED_KEYWORD_CACHE: OnceLock<
+    Mutex<HashMap<KeywordPattern, Option<Arc<CompiledKeyword>>>>,
+> = OnceLock::new();
+
+fn cached_compiled_keyword(key: &KeywordPattern) -> Option<Arc<CompiledKeyword>> {
+    let cache = COMPILED_KEYWORD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(key)
+    {
+        return cached.clone();
+    }
+    let compiled = compile_keyword(key).map(Arc::new);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_COMPILED_KEYWORD_CACHE {
+            guard.clear();
+        }
+        guard.insert(key.clone(), compiled.clone());
+    }
+    compiled
 }
 
 fn compile_keyword(key: &KeywordPattern) -> Option<CompiledKeyword> {
@@ -140,21 +172,51 @@ fn compile_keyword(key: &KeywordPattern) -> Option<CompiledKeyword> {
     if trimmed.is_empty() {
         return None;
     }
+    let ascii_needle = trimmed
+        .is_ascii()
+        .then(|| (trimmed.as_bytes().to_vec(), key.case_sensitive));
     let escaped = regex::escape(trimmed);
-    if trimmed.chars().any(is_cjkr_char) {
+    let matcher = if trimmed.chars().any(is_cjkr_char) {
         let re = RegexBuilder::new(&escaped)
             .case_insensitive(!key.case_sensitive)
             .build()
             .ok()?;
-        Some(CompiledKeyword::Substring(re))
+        CompiledMatcher::Substring(re)
     } else {
         let pattern = format!(r"(^|\W)({escaped})(\b|_+\b)");
         let re = RegexBuilder::new(&pattern)
             .case_insensitive(!key.case_sensitive)
             .build()
             .ok()?;
-        Some(CompiledKeyword::Boundary(re))
+        CompiledMatcher::Boundary(re)
+    };
+    Some(CompiledKeyword {
+        matcher,
+        ascii_needle,
+    })
+}
+
+fn segment_may_match(segment: &str, compiled: &CompiledKeyword) -> bool {
+    let Some((needle, case_sensitive)) = &compiled.ascii_needle else {
+        return true;
+    };
+    if !segment.is_ascii() {
+        return true;
     }
+    if *case_sensitive {
+        if let Ok(needle_str) = std::str::from_utf8(needle) {
+            return segment.contains(needle_str);
+        }
+        return true;
+    }
+    let hay = segment.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return false;
+    }
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    hay.windows(needle.len())
+        .any(|w| (w[0] == first_lo || w[0] == first_hi) && w.eq_ignore_ascii_case(needle))
 }
 
 fn find_matches_in_segment(
@@ -163,13 +225,16 @@ fn find_matches_in_segment(
     compiled: &CompiledKeyword,
     out: &mut Vec<Range<usize>>,
 ) {
-    match compiled {
-        CompiledKeyword::Substring(re) => {
+    if !segment_may_match(segment, compiled) {
+        return;
+    }
+    match &compiled.matcher {
+        CompiledMatcher::Substring(re) => {
             for m in re.find_iter(segment) {
                 out.push((base_offset + m.start())..(base_offset + m.end()));
             }
         }
-        CompiledKeyword::Boundary(re) => {
+        CompiledMatcher::Boundary(re) => {
             let mut pos = 0;
             while pos <= segment.len() {
                 let Some(caps) = re.captures(&segment[pos..]) else {
@@ -340,7 +405,8 @@ pub fn find_highlight_ranges(text: &str, keys: &[KeywordPattern]) -> Vec<Range<u
     if text.is_empty() || keys.is_empty() {
         return Vec::new();
     }
-    let compiled: Vec<CompiledKeyword> = keys.iter().filter_map(compile_keyword).collect();
+    let compiled: Vec<Arc<CompiledKeyword>> =
+        keys.iter().filter_map(cached_compiled_keyword).collect();
     if compiled.is_empty() {
         return Vec::new();
     }
@@ -379,7 +445,7 @@ pub fn find_highlight_ranges(text: &str, keys: &[KeywordPattern]) -> Vec<Range<u
 /// Returns `true` if `text` matches `key` outside of fenced code blocks and inline code spans.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn matches_keyword(text: &str, key: &KeywordPattern) -> bool {
-    let Some(compiled) = compile_keyword(key) else {
+    let Some(compiled) = cached_compiled_keyword(key) else {
         return false;
     };
     let mut ranges = Vec::new();
@@ -552,5 +618,34 @@ mod tests {
             highlight_markdown_prose(tilde, &keys).as_ref(),
             "~~~\ndeploy @alice\n~~~\n<mark>deploy</mark>"
         );
+    }
+
+    #[test]
+    fn compiled_keyword_cache_reuses_arc_across_repeated_lookups() {
+        let key = KeywordPattern::new("unique_cache_probe_kw_9f3a", false);
+        let first = cached_compiled_keyword(&key).expect("compiled keyword");
+        let second = cached_compiled_keyword(&key).expect("cached keyword");
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn ascii_prefilter_preserves_unicode_case_and_boundary_matching() {
+        let ci_ascii = KeywordPattern::new("Deploy", false);
+        let cs_ascii = KeywordPattern::new("Alice", true);
+        let ru_key = KeywordPattern::new("привет", false);
+
+        // Case-insensitive ASCII
+        assert!(matches_keyword("ready to DEPLOY now", &ci_ascii));
+        // Case-sensitive ASCII
+        assert!(matches_keyword("Hello Alice!", &cs_ascii));
+        assert!(!matches_keyword("Hello alice!", &cs_ascii));
+        // Non-ASCII prose containing ASCII keyword (falls back to regex)
+        assert!(matches_keyword("Привет deploy мир", &ci_ascii));
+        // Unicode CJK/Cyrillic keyword
+        assert!(matches_keyword("Всем Приветы!", &ru_key));
+        // Adjacent punctuation / repeated boundary matches
+        let at_alice = vec![KeywordPattern::new("@alice", false)];
+        let ranges = find_highlight_ranges("@alice,@ALICE", &at_alice);
+        assert_eq!(ranges.len(), 2);
     }
 }

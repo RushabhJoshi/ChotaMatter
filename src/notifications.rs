@@ -401,22 +401,30 @@ pub struct NotificationClickTarget {
     pub root_post_id: Option<String>,
 }
 
+fn dispatch_desktop_notification_on_thread(
+    dnd_check: impl FnOnce() -> bool + Send + 'static,
+    on_allowed: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if dnd_check() {
+            return;
+        }
+        on_allowed();
+    })
+}
+
 pub fn send_desktop_notification(
     formatted: FormattedNotification,
     sound_enabled: bool,
     sound: NotificationSound,
     click_target: NotificationClickTarget,
-    click_tx: std::sync::mpsc::Sender<NotificationClickTarget>,
+    click_tx: crate::wake_channel::Sender<NotificationClickTarget>,
 ) {
-    if is_os_dnd_active() {
-        return;
-    }
+    dispatch_desktop_notification_on_thread(is_os_dnd_active, move || {
+        if sound_enabled {
+            crate::sound::play_notification_sound_throttled(sound);
+        }
 
-    if sound_enabled {
-        crate::sound::play_notification_sound_throttled(sound);
-    }
-
-    std::thread::spawn(move || {
         let mut notification = notify_rust::Notification::new();
         notification
             .summary(&formatted.title)
@@ -863,5 +871,32 @@ mod tests {
                 body: "@carol: uploaded 2 files".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn dispatch_desktop_notification_runs_dnd_check_off_caller_thread() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (allowed_tx, allowed_rx) = mpsc::channel();
+
+        let handle = super::dispatch_desktop_notification_on_thread(
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                false
+            },
+            move || {
+                let _ = allowed_tx.send(());
+            },
+        );
+
+        // Caller returned before DND check was released; now unblock it.
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        allowed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = handle.join();
     }
 }
