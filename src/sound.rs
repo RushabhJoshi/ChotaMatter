@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use rodio::{Decoder, Source};
 
-#[allow(dead_code)]
 pub const SOUND_THROTTLE_DURATION: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,13 +65,11 @@ impl NotificationSound {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct SoundThrottle {
     last_played: Option<Instant>,
 }
 
-#[allow(dead_code)]
 impl SoundThrottle {
     pub fn new() -> Self {
         Self { last_played: None }
@@ -93,7 +90,6 @@ impl SoundThrottle {
     }
 }
 
-#[allow(dead_code)]
 fn global_sound_throttle() -> &'static Mutex<SoundThrottle> {
     static THROTTLE: OnceLock<Mutex<SoundThrottle>> = OnceLock::new();
     THROTTLE.get_or_init(|| Mutex::new(SoundThrottle::new()))
@@ -103,7 +99,6 @@ pub fn preview_notification_sound(sound: NotificationSound) {
     spawn_sound_playback(sound);
 }
 
-#[allow(dead_code)]
 pub fn play_notification_sound_throttled(sound: NotificationSound) {
     let allowed = global_sound_throttle()
         .lock()

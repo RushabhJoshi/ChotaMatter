@@ -188,15 +188,9 @@ pub struct PostedEvent {
 
 #[derive(Debug, Clone)]
 pub enum WebSocketEvent {
-    Hello {
-        connection_id: String,
-        server_version: String,
-    },
+    Hello { connection_id: String },
     Posted(PostedEvent),
-    StatusChange {
-        user_id: String,
-        status: String,
-    },
+    StatusChange { user_id: String, status: String },
     UserUpdated(MattermostUser),
     Other,
 }
@@ -247,8 +241,6 @@ struct RawPostedData {
 struct RawHelloData {
     #[serde(default)]
     connection_id: String,
-    #[serde(default)]
-    server_version: String,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -284,7 +276,6 @@ pub fn parse_websocket_message(raw: &str) -> Result<Option<ParsedWebSocketMessag
                 .map_err(|err| format!("Invalid hello payload: {err}"))?;
             WebSocketEvent::Hello {
                 connection_id: hello.connection_id,
-                server_version: hello.server_version,
             }
         }
         "posted" => {
@@ -493,12 +484,8 @@ mod tests {
         let hello = parse_websocket_message(hello_raw).unwrap().unwrap();
         assert_eq!(hello.seq, Some(0));
         match hello.event {
-            WebSocketEvent::Hello {
-                connection_id,
-                server_version,
-            } => {
+            WebSocketEvent::Hello { connection_id } => {
                 assert_eq!(connection_id, "conn-99");
-                assert_eq!(server_version, "9.5.0");
             }
             other => panic!("expected Hello, got {other:?}"),
         }

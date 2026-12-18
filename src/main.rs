@@ -431,6 +431,7 @@ impl LoginApp {
                             || posted.post.id == thread.root_post_id)
                 });
 
+                let crt_enabled = self.display_settings().collapsed_reply_threads;
                 if let Some(sidebar) = self.sidebar_data.as_mut() {
                     mattermost::apply_posted_to_sidebar(
                         sidebar,
@@ -439,6 +440,7 @@ impl LoginApp {
                         &posted.mentions,
                         is_active_channel,
                         is_active_thread,
+                        crt_enabled,
                     );
                 }
 
@@ -3848,42 +3850,31 @@ impl LoginApp {
         let Some(modal) = self.user_settings_modal.as_mut() else {
             return;
         };
-        let is_keywords_draft = if let Some(draft) = modal.notification_draft.as_mut() {
+        if let Some(draft) = modal.notification_draft.as_mut() {
             match draft {
                 settings::NotificationSectionDraft::MentionKeywords(d) => {
                     d.custom_keys_input = mention_input_val;
-                    true
                 }
                 settings::NotificationSectionDraft::HighlightKeywords(d) => {
                     d.keys_input = highlight_input_val;
-                    true
                 }
-                _ => false,
+                _ => {}
             }
-        } else {
-            false
-        };
+        }
 
-        let pending = if is_keywords_draft {
-            match modal.prepare_notification_save_for_user(&session.user, &mut notify_props) {
-                Ok(Some(p)) => p,
-                Ok(None) => return,
-                Err(validation_err) => {
-                    modal.error = Some(validation_err);
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            let Some(p) = modal.prepare_notification_save(
-                &session.user.id,
-                &resolved,
-                &mut self.preferences,
-                &mut notify_props,
-            ) else {
+        let pending = match modal.prepare_notification_save(
+            &session.user,
+            &resolved,
+            &mut self.preferences,
+            &mut notify_props,
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(validation_err) => {
+                modal.error = Some(validation_err);
+                cx.notify();
                 return;
-            };
-            p
+            }
         };
 
         self.apply_user_notify_props(&session.user.id, notify_props);
@@ -4078,12 +4069,13 @@ impl LoginApp {
                     }
                     Ok(SaveOutcome::NotifyProps(updated_user, refreshed_status)) => {
                         this.apply_updated_user(updated_user);
-                        if let Some(status) = refreshed_status
-                            && let Some(sidebar) = this.sidebar_data.as_mut()
-                        {
-                            sidebar
-                                .statuses_by_user_id
-                                .insert(status.user_id, status.status);
+                        if let Some(status) = refreshed_status {
+                            this.own_status = Some(status.status.clone());
+                            if let Some(sidebar) = this.sidebar_data.as_mut() {
+                                sidebar
+                                    .statuses_by_user_id
+                                    .insert(status.user_id, status.status);
+                            }
                         }
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
