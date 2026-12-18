@@ -1240,7 +1240,7 @@ impl LoginApp {
         settings::SidebarSettings::resolve(&self.preferences, &self.server_client_config)
     }
 
-    fn sync_display_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
+    fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
         }
@@ -3035,7 +3035,7 @@ impl LoginApp {
                             .is_some_and(|m| m.is_saving);
                         if !is_saving {
                             this.preferences = prefs;
-                            this.sync_display_preferences_to_workspace(cx);
+                            this.sync_preferences_to_workspace(cx);
                         }
                     }
                     Err(err) => {
@@ -3183,7 +3183,7 @@ impl LoginApp {
         }
     }
 
-    pub(crate) fn cancel_display_settings_edit(
+    pub(crate) fn cancel_settings_edit(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -3216,20 +3216,10 @@ impl LoginApp {
             return;
         };
 
-        self.clear_timezone_search(window, cx);
         if let settings::PendingSettingsSave::Timezone(_) = &pending {
             self.apply_user_timezone(&session.user.id, user_timezone);
         }
-        if pending.clears_image_preview_overrides() {
-            self.image_preview_overrides.clear();
-        }
-
-        self.sync_display_preferences_to_workspace(cx);
-        if pending.clears_image_preview_overrides() {
-            self.ensure_active_thread_image_previews(cx);
-        }
-
-        self.spawn_pending_settings_save(session, pending, cx);
+        self.finalize_settings_save(session, pending, window, cx);
     }
 
     pub(crate) fn save_sidebar_settings_section(
@@ -3248,8 +3238,25 @@ impl LoginApp {
             return;
         };
 
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
+    fn finalize_settings_save(
+        &mut self,
+        session: mattermost::LoginSuccess,
+        pending: settings::PendingSettingsSave,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_timezone_search(window, cx);
-        self.sync_display_preferences_to_workspace(cx);
+        let clears_previews = pending.clears_image_preview_overrides();
+        if clears_previews {
+            self.image_preview_overrides.clear();
+        }
+        self.sync_preferences_to_workspace(cx);
+        if clears_previews {
+            self.ensure_active_thread_image_previews(cx);
+        }
         self.spawn_pending_settings_save(session, pending, cx);
     }
 
@@ -3329,7 +3336,7 @@ impl LoginApp {
                         if let settings::PendingSettingsSave::Timezone(_) = &pending {
                             this.apply_user_timezone(&expected_user_id, rolled_back_tz);
                         }
-                        this.sync_display_preferences_to_workspace(cx);
+                        this.sync_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
                     }
                 }

@@ -889,11 +889,7 @@ impl UserSettingsModalState {
             }
         };
 
-        self.error = None;
-        self.expanded_section = Some(section);
-        self.draft = Some(draft);
-        self.expanded_sidebar_section = None;
-        self.sidebar_draft = None;
+        self.set_draft(draft);
         true
     }
 
@@ -913,26 +909,18 @@ impl UserSettingsModalState {
                 SidebarSectionDraft::LimitVisibleDmsGms(resolved.limit_visible_dms_gms)
             }
         };
-        self.error = None;
-        self.expanded_section = None;
-        self.draft = None;
-        self.expanded_sidebar_section = Some(section);
-        self.sidebar_draft = Some(draft);
+        self.set_sidebar_draft(draft);
         true
     }
 
     pub fn set_draft(&mut self, draft: DisplaySectionDraft) {
-        self.error = None;
+        self.cancel_edit();
         self.expanded_section = Some(draft.section());
         self.draft = Some(draft);
-        self.expanded_sidebar_section = None;
-        self.sidebar_draft = None;
     }
 
     pub fn set_sidebar_draft(&mut self, draft: SidebarSectionDraft) {
-        self.error = None;
-        self.expanded_section = None;
-        self.draft = None;
+        self.cancel_edit();
         self.expanded_sidebar_section = Some(draft.section());
         self.sidebar_draft = Some(draft);
     }
@@ -984,10 +972,7 @@ impl UserSettingsModalState {
             }
         };
 
-        self.expanded_section = None;
-        self.expanded_sidebar_section = None;
-        self.is_saving = true;
-        self.error = None;
+        self.start_saving();
         Some(pending)
     }
 
@@ -1003,11 +988,15 @@ impl UserSettingsModalState {
         let payload = draft.to_preferences(user_id);
         let pending =
             PendingSettingsSave::Preferences(apply_optimistic_preferences(preferences, payload));
+        self.start_saving();
+        Some(pending)
+    }
+
+    fn start_saving(&mut self) {
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
         self.is_saving = true;
         self.error = None;
-        Some(pending)
     }
 
     pub fn finish_save_ok(&mut self) {
@@ -1084,19 +1073,32 @@ fn render_radio_option(
         .into_any_element()
 }
 
-fn render_setting_section_frame(
-    key: &str,
+struct SettingSectionFrame<'a> {
+    key: &'a str,
     is_expanded: bool,
-    title: &str,
-    summary: &str,
-    description: &str,
-    locked_notice: Option<&str>,
+    title: &'a str,
+    summary: &'a str,
+    description: &'a str,
+    locked_notice: Option<&'a str>,
     is_saving: bool,
+}
+
+fn render_setting_section_frame(
+    frame: SettingSectionFrame<'_>,
     options: Vec<AnyElement>,
     on_edit: impl Fn(&mut LoginApp, &mut gpui_kit::Window, &mut Context<LoginApp>) + 'static,
     on_save: impl Fn(&mut LoginApp, &mut gpui_kit::Window, &mut Context<LoginApp>) + 'static,
     cx: &mut Context<LoginApp>,
 ) -> AnyElement {
+    let SettingSectionFrame {
+        key,
+        is_expanded,
+        title,
+        summary,
+        description,
+        locked_notice,
+        is_saving,
+    } = frame;
     if !is_expanded {
         return div()
             .id(SharedString::from(format!("settings-row-{key}")))
@@ -1207,7 +1209,7 @@ fn render_setting_section_frame(
                         .disabled(is_saving)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.cancel_display_settings_edit(Some(window), cx);
+                            this.cancel_settings_edit(Some(window), cx);
                         })),
                 ),
         )
@@ -1241,13 +1243,15 @@ fn render_setting_section(
     };
 
     render_setting_section_frame(
-        key,
-        is_expanded,
-        title,
-        summary,
-        description,
-        locked_notice,
-        modal.is_saving,
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice,
+            is_saving: modal.is_saving,
+        },
         options,
         move |this, window, cx| {
             this.edit_display_settings_section(section, Some(window), cx);
@@ -1275,13 +1279,15 @@ fn render_sidebar_setting_section(
     };
 
     render_setting_section_frame(
-        key,
-        is_expanded,
-        title,
-        summary,
-        description,
-        None,
-        modal.is_saving,
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice: None,
+            is_saving: modal.is_saving,
+        },
         options,
         move |this, window, cx| {
             this.edit_sidebar_settings_section(section, Some(window), cx);
