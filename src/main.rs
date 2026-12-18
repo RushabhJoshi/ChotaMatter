@@ -708,16 +708,141 @@ impl LoginApp {
         cx.notify();
     }
 
-    pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.search.dropdown_open {
+    fn apply_rhs_transition(
+        &mut self,
+        action: search::RhsAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> search::RhsTransition {
+        let transition = search::transition_rhs(self.search.mode, action);
+        self.search.mode = transition.next_mode;
+        if transition.clear_thread {
+            self.active_thread = None;
+        }
+        if transition.clear_search_query {
+            self.search.query.clear();
+            self.search.last_submitted_query = None;
+            if let Some(window) = window {
+                self.search.input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
+        }
+        transition
+    }
+
+    pub(crate) fn close_rhs(&mut self, cx: &mut Context<Self>) {
+        if self.search.mode != search::RhsMode::Closed
+            || self.search.dropdown_open
+            || self.active_thread.is_some()
+        {
+            self.apply_rhs_transition(search::RhsAction::Close, None, cx);
             self.search.dropdown_open = false;
             cx.notify();
         }
     }
 
-    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
-        if self.search.is_open || self.search.dropdown_open {
-            self.search.is_open = false;
+    pub(crate) fn toggle_recent_mentions(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.dropdown_open = false;
+        let transition =
+            self.apply_rhs_transition(search::RhsAction::ToggleRecentMentions, window, cx);
+        if transition.should_fetch {
+            self.fetch_recent_mentions(0, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fetch_recent_mentions(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(terms) = search::build_recent_mentions_query(&session.user) else {
+            self.search.request_seq = self.search.request_seq.wrapping_add(1);
+            self.search.is_loading = false;
+            self.search.error = None;
+            self.search.results.clear();
+            self.search.has_searched = true;
+            self.search.has_more = false;
+            self.search.page = 0;
+            cx.notify();
+            return;
+        };
+
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
+        self.search.is_loading = true;
+        self.search.error = None;
+        self.search.has_searched = true;
+        self.search.page = page;
+        if page == 0 {
+            self.search.results.clear();
+            self.search.has_more = false;
+        }
+        cx.notify();
+
+        let tz_offset = search::time_zone_offset_seconds(&self.display_settings().timezone);
+        let request = mattermost::PostSearchRequest::recent_mentions(terms, tz_offset, page);
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::search_posts(&session, None, &request, &known_user_ids)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.search.request_seq != req_seq
+                    || this.search.mode != search::RhsMode::RecentMentions
+                {
+                    return;
+                }
+                this.search.is_loading = false;
+                match result {
+                    Ok(mut payload) => {
+                        let users = std::mem::take(&mut payload.users);
+                        this.merge_users(users, cx);
+                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                        let post_list = payload.post_list;
+                        let returned_count = post_list.order.len();
+                        let mut new_items = Vec::with_capacity(returned_count);
+                        for post_id in &post_list.order {
+                            if let Some(post) = post_list.posts.get(post_id) {
+                                let matches =
+                                    post_list.matches.get(post_id).cloned().unwrap_or_default();
+                                new_items.push(search::SearchResultItem {
+                                    post: post.clone(),
+                                    matches,
+                                });
+                            }
+                        }
+                        if page == 0 {
+                            this.search.results = new_items;
+                        } else {
+                            this.search.results.extend(new_items);
+                        }
+                        this.search.has_more = returned_count
+                            >= mattermost::PostSearchRequest::RECENT_MENTIONS_PER_PAGE;
+                        this.search.error = None;
+                    }
+                    Err(err) => {
+                        this.search.error = Some(err.into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.search.dropdown_open {
             self.search.dropdown_open = false;
             cx.notify();
         }
@@ -824,8 +949,10 @@ impl LoginApp {
             return;
         }
 
-        self.search.is_open = true;
+        self.apply_rhs_transition(search::RhsAction::OpenSearchResults, None, cx);
         self.search.dropdown_open = false;
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
         self.search.is_loading = true;
         self.search.error = None;
         self.search.has_searched = true;
@@ -863,7 +990,10 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.search.last_submitted_query.as_deref() != Some(terms.as_str()) {
+                if this.search.request_seq != req_seq
+                    || this.search.mode != search::RhsMode::SearchResults
+                    || this.search.last_submitted_query.as_deref() != Some(terms.as_str())
+                {
                     return;
                 }
                 this.search.is_loading = false;
@@ -914,7 +1044,6 @@ impl LoginApp {
             self.select_channel(channel_id, cx);
         }
         if !post.root_id.is_empty() {
-            self.search.is_open = false;
             self.open_thread(post.root_id, window, cx);
         } else {
             self.show_toast("Jumped to channel", false, cx);
@@ -1071,7 +1200,7 @@ impl LoginApp {
         }
         self.active_team_id = Some(team_id);
         self.selected_channel_id = None;
-        self.active_thread = None;
+        self.apply_rhs_transition(search::RhsAction::SwitchTeam, None, cx);
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.refresh_sidebar(cx);
@@ -1707,7 +1836,7 @@ impl LoginApp {
     pub(crate) fn select_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
         let prev_channel_id = self.selected_channel_id.clone();
         self.selected_channel_id = Some(channel_id.clone());
-        self.active_thread = None;
+        self.apply_rhs_transition(search::RhsAction::SwitchChannel, None, cx);
 
         // Capture last_viewed_at before optimistically clearing unread counts so the
         // "New Messages" separator can be placed at the right boundary.
@@ -1948,6 +2077,8 @@ impl LoginApp {
             initial_order.push(root.id.clone());
         }
 
+        self.apply_rhs_transition(search::RhsAction::OpenThread, None, cx);
+        self.search.dropdown_open = false;
         self.active_thread = Some(chat::ActiveThreadState {
             channel_id: channel_id.clone(),
             root_post_id: root_post_id.clone(),
@@ -2027,7 +2158,7 @@ impl LoginApp {
     }
 
     pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
-        self.active_thread = None;
+        self.apply_rhs_transition(search::RhsAction::Close, None, cx);
         cx.notify();
     }
 
@@ -2835,6 +2966,8 @@ impl LoginApp {
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
+        self.search.mode = search::RhsMode::Closed;
+        self.search.dropdown_open = false;
         self.channel_composer_key = None;
         self.thread_composer_key = None;
         self.composer_drafts.clear();
@@ -4524,10 +4657,12 @@ impl Render for LoginApp {
                     this.open_search(Some(window), cx);
                     return;
                 }
-                if ks.modifiers.control && ks.modifiers.shift && ks.key == "m" {
-                    this.channel_composer
-                        .input
-                        .update(cx, |state, cx| state.focus(window, cx));
+                if ks.modifiers.secondary(cx)
+                    && ks.modifiers.shift
+                    && !ks.modifiers.alt
+                    && ks.key.eq_ignore_ascii_case("m")
+                {
+                    this.toggle_recent_mentions(Some(window), cx);
                     return;
                 }
                 if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
@@ -4559,10 +4694,10 @@ impl Render for LoginApp {
                         cx.notify();
                     } else if this.search.dropdown_open {
                         this.close_search_dropdown(cx);
-                    } else if this.search.is_open {
-                        this.close_search(cx);
-                    } else if this.active_thread.is_some() {
-                        this.close_thread(cx);
+                    } else if this.search.mode != search::RhsMode::Closed
+                        || this.active_thread.is_some()
+                    {
+                        this.close_rhs(cx);
                     }
                 } else if !this.is_any_input_focused(window, cx)
                     && this.forward_modal.is_none()
