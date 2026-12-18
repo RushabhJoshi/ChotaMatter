@@ -249,6 +249,48 @@ pub fn merge_posts_into_cache(
     cache.error = None;
 }
 
+fn upsert_sorted_post(
+    posts_by_id: &mut HashMap<String, Post>,
+    chronological_ids: &mut Vec<String>,
+    post: Post,
+) -> bool {
+    if posts_by_id.contains_key(&post.id) {
+        return false;
+    }
+    let post_id = post.id.clone();
+    posts_by_id.insert(post_id.clone(), post);
+    chronological_ids.push(post_id);
+    chronological_ids.sort_by(|a, b| {
+        let pa = &posts_by_id[a];
+        let pb = &posts_by_id[b];
+        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+    });
+    true
+}
+
+pub fn append_realtime_post_to_cache(cache: &mut ChannelChatCache, post: Post) -> bool {
+    let root_id = post.root_id.clone();
+    if !upsert_sorted_post(&mut cache.posts_by_id, &mut cache.chronological_ids, post) {
+        return false;
+    }
+    if !root_id.is_empty()
+        && let Some(root) = cache.posts_by_id.get_mut(&root_id)
+    {
+        root.reply_count += 1;
+    }
+    cache.oldest_post_id = cache.chronological_ids.first().cloned();
+    true
+}
+
+pub fn append_realtime_post_to_thread(thread: &mut ActiveThreadState, post: Post) -> bool {
+    if thread.channel_id != post.channel_id
+        || (post.root_id != thread.root_post_id && post.id != thread.root_post_id)
+    {
+        return false;
+    }
+    upsert_sorted_post(&mut thread.posts_by_id, &mut thread.chronological_ids, post)
+}
+
 pub fn format_date_separator(date: jiff::civil::Date, today: jiff::civil::Date) -> String {
     if date == today {
         "Today".to_string()
@@ -2101,27 +2143,42 @@ pub(crate) enum PostBodyRenderMode {
 pub(crate) struct PostBodyProjection {
     pub mode: PostBodyRenderMode,
     pub text: String,
+    pub highlight_ranges: Vec<std::ops::Range<usize>>,
     pub is_long: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn project_post_body(
     message: &str,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
 ) -> PostBodyProjection {
+    project_post_body_with_keywords(message, enable_formatting, render_emoticons_as_emoji, &[])
+}
+
+pub(crate) fn project_post_body_with_keywords(
+    message: &str,
+    enable_formatting: bool,
+    render_emoticons_as_emoji: bool,
+    highlight_keys: &[crate::keywords::KeywordPattern],
+) -> PostBodyProjection {
     let is_long = is_long_message(message);
     if !enable_formatting {
+        let highlight_ranges = crate::keywords::find_highlight_ranges(message, highlight_keys);
         return PostBodyProjection {
             mode: PostBodyRenderMode::PlainText,
             text: message.to_string(),
+            highlight_ranges,
             is_long,
         };
     }
 
     let rendered = format_post_message_text(message, render_emoticons_as_emoji);
+    let highlighted = crate::keywords::highlight_markdown_prose(&rendered, highlight_keys);
     PostBodyProjection {
         mode: PostBodyRenderMode::Markdown,
-        text: rendered.into_owned(),
+        text: highlighted.into_owned(),
+        highlight_ranges: Vec::new(),
         is_long,
     }
 }
@@ -2132,26 +2189,47 @@ fn render_post_message_body(
     is_expanded: bool,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
+    highlight_keys: &[crate::keywords::KeywordPattern],
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
-    let projection = project_post_body(message, enable_formatting, render_emoticons_as_emoji);
+    let projection = project_post_body_with_keywords(
+        message,
+        enable_formatting,
+        render_emoticons_as_emoji,
+        highlight_keys,
+    );
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    projection.text.hash(&mut hasher);
+    projection.highlight_ranges.hash(&mut hasher);
+    let text_hash = hasher.finish();
+
     let body_element: AnyElement = match projection.mode {
         PostBodyRenderMode::Markdown => TextView::markdown(
-            SharedString::from(format!("post-md-{post_id}")),
+            SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
             projection.text,
         )
         .selectable(true)
         .into_any_element(),
         PostBodyRenderMode::PlainText => {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            projection.text.hash(&mut hasher);
-            let text_hash = hasher.finish();
-            SelectableText::new(
+            let mut plain = SelectableText::new(
                 SharedString::from(format!("post-plain-{post_id}-{text_hash:x}")),
                 projection.text,
-            )
-            .into_any_element()
+            );
+            if !projection.highlight_ranges.is_empty() {
+                let highlight_style = HighlightStyle {
+                    background_color: Some(cx.theme().warning.opacity(0.28)),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                };
+                plain = plain.highlights(
+                    projection
+                        .highlight_ranges
+                        .into_iter()
+                        .map(move |range| (range, highlight_style)),
+                );
+            }
+            plain.into_any_element()
         }
     };
 
@@ -2571,6 +2649,7 @@ struct PostRowUiState {
     show_quick_reactions: bool,
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
+    highlight_keys: Vec<crate::keywords::KeywordPattern>,
 }
 
 fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
@@ -2584,6 +2663,11 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let quick_emojis = app.quick_reaction_emojis.clone();
     let display = app.display_settings();
     let advanced = app.advanced_settings();
+    let highlight_keys = app
+        .session
+        .as_ref()
+        .map(|s| crate::keywords::build_all_highlightable_keys(&s.user))
+        .unwrap_or_default();
     PostRowUiState {
         hovered,
         overlay_kind,
@@ -2593,6 +2677,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
         show_quick_reactions: display.quick_reactions_active(),
         enable_formatting: advanced.formatting,
         render_emoticons_as_emoji: display.render_emoticons_as_emoji,
+        highlight_keys,
     }
 }
 
@@ -2663,6 +2748,7 @@ fn render_post_row_element(
                 show_quick_reactions: true,
                 enable_formatting: true,
                 render_emoticons_as_emoji: true,
+                highlight_keys: Vec::new(),
             })
     };
     let is_hovered = ui_state.hovered;
@@ -2673,6 +2759,7 @@ fn render_post_row_element(
     let show_quick_reactions = ui_state.show_quick_reactions;
     let enable_formatting = ui_state.enable_formatting;
     let render_emoticons_as_emoji = ui_state.render_emoticons_as_emoji;
+    let highlight_keys = ui_state.highlight_keys;
     let show_hover_bar = !is_deleted && (is_hovered || open_overlay_kind.is_some());
     let is_dark = cx.theme().mode.is_dark();
     let author_name_color = if compact && colorize_username {
@@ -2909,6 +2996,7 @@ fn render_post_row_element(
                                 is_expanded,
                                 enable_formatting,
                                 render_emoticons_as_emoji,
+                                &highlight_keys,
                                 app_weak.as_ref(),
                                 cx,
                             ))
@@ -4583,12 +4671,14 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        ChannelChatCache, PostBodyRenderMode, TimelineRow, author_username_color,
+        ActiveThreadState, ChannelChatCache, PostBodyRenderMode, TimelineRow,
+        append_realtime_post_to_cache, append_realtime_post_to_thread, author_username_color,
         bounded_image_preview_size, build_timeline_rows_with_display,
         build_timeline_rows_with_settings, build_timeline_rows_with_tz, channel_stream_max_width,
         emoji_display, format_channel_header_note, format_date_separator, format_file_size,
         format_post_message_text, format_post_time, is_long_message, merge_posts_into_cache,
-        project_post_body, resolve_image_preview_expanded, should_open_thread_on_post_click,
+        project_post_body, project_post_body_with_keywords, resolve_image_preview_expanded,
+        should_open_thread_on_post_click,
     };
     use crate::mattermost::{
         Channel, ChannelPostsPayload, ChannelStats, MattermostUser, Post, PostList, PostMetadata,
@@ -5552,6 +5642,31 @@ mod tests {
     }
 
     #[test]
+    fn project_post_body_with_keywords_highlights_markdown_and_plaintext_without_corrupting_code() {
+        let keys = vec![
+            crate::keywords::KeywordPattern::new("@alice", false),
+            crate::keywords::KeywordPattern::new("outage", false),
+        ];
+        let raw =
+            "Hey @alice, `outage` in inline code and\n```\n@alice outage\n```\nbut outage here!";
+
+        let md = project_post_body_with_keywords(raw, true, true, &keys);
+        assert_eq!(md.mode, PostBodyRenderMode::Markdown);
+        assert_eq!(
+            md.text,
+            "Hey <mark>@alice</mark>, `outage` in inline code and\n```\n@alice outage\n```\nbut <mark>outage</mark> here!"
+        );
+        assert!(md.highlight_ranges.is_empty());
+
+        let plain = project_post_body_with_keywords(raw, false, true, &keys);
+        assert_eq!(plain.mode, PostBodyRenderMode::PlainText);
+        assert_eq!(plain.text, raw);
+        assert_eq!(plain.highlight_ranges.len(), 2);
+        assert_eq!(&plain.text[plain.highlight_ranges[0].clone()], "@alice");
+        assert_eq!(&plain.text[plain.highlight_ranges[1].clone()], "outage");
+    }
+
+    #[test]
     fn build_timeline_rows_with_settings_filters_join_leave_posts_except_current_user() {
         let me = sample_user("u1", "alice", "Alice", "Smith");
         let bob = sample_user("u2", "bob", "Bob", "Jones");
@@ -5805,5 +5920,54 @@ mod tests {
             ),
             UnreadScrollTarget::Bottom
         );
+    }
+
+    #[test]
+    fn append_realtime_post_to_cache_deduplicates_and_updates_root_reply_count() {
+        let mut cache = ChannelChatCache {
+            has_loaded_once: true,
+            ..Default::default()
+        };
+        let mut root = sample_post("root-1", "u1", 1_000, "root");
+        root.channel_id = "ch-1".into();
+        assert!(append_realtime_post_to_cache(&mut cache, root.clone()));
+        assert!(!append_realtime_post_to_cache(&mut cache, root));
+        assert_eq!(cache.chronological_ids, vec!["root-1"]);
+
+        let mut reply = sample_post("reply-1", "u2", 2_000, "reply");
+        reply.channel_id = "ch-1".into();
+        reply.root_id = "root-1".into();
+        assert!(append_realtime_post_to_cache(&mut cache, reply.clone()));
+        assert!(!append_realtime_post_to_cache(&mut cache, reply));
+        assert_eq!(cache.chronological_ids, vec!["root-1", "reply-1"]);
+        assert_eq!(cache.posts_by_id["root-1"].reply_count, 1);
+    }
+
+    #[test]
+    fn append_realtime_post_to_thread_filters_and_deduplicates() {
+        let mut root = sample_post("root-1", "u1", 1_000, "root");
+        root.channel_id = "ch-1".into();
+        let mut posts_by_id = HashMap::new();
+        posts_by_id.insert("root-1".into(), root);
+        let mut thread = ActiveThreadState {
+            channel_id: "ch-1".into(),
+            root_post_id: "root-1".into(),
+            posts_by_id,
+            chronological_ids: vec!["root-1".into()],
+            is_loading: false,
+            error: None,
+        };
+
+        let mut unrelated = sample_post("other-1", "u2", 1_500, "unrelated");
+        unrelated.channel_id = "ch-1".into();
+        unrelated.root_id = "root-2".into();
+        assert!(!append_realtime_post_to_thread(&mut thread, unrelated));
+
+        let mut reply = sample_post("reply-1", "u2", 2_000, "reply");
+        reply.channel_id = "ch-1".into();
+        reply.root_id = "root-1".into();
+        assert!(append_realtime_post_to_thread(&mut thread, reply.clone()));
+        assert!(!append_realtime_post_to_thread(&mut thread, reply));
+        assert_eq!(thread.chronological_ids, vec!["root-1", "reply-1"]);
     }
 }

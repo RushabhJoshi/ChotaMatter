@@ -1,11 +1,15 @@
 mod chat;
 mod composer;
 mod icons;
+mod keywords;
 mod mattermost;
+mod notifications;
 mod search;
 mod session_store;
 mod settings;
 mod sidebar;
+mod sound;
+mod websocket;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -106,10 +110,18 @@ pub(crate) struct LoginApp {
     pub(crate) forward_comment_input: Entity<InputState>,
     pub(crate) timezone_search_input: Entity<InputState>,
     pub(crate) timezone_search_query: String,
+    pub(crate) auto_responder_message_input: Entity<InputState>,
+    pub(crate) mention_keywords_input: Entity<InputState>,
+    pub(crate) highlight_keywords_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
+    pub(crate) own_status: Option<String>,
+    window_is_active: bool,
+    notification_click_tx: std::sync::mpsc::Sender<notifications::NotificationClickTarget>,
+    websocket_handle: Option<websocket::WebSocketClientHandle>,
+    websocket_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,6 +153,14 @@ impl LoginApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Add an optional message..."));
         let timezone_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search timezones (e.g. New_York, Tokyo)...")
+        });
+        let auto_responder_message_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
+        let mention_keywords_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
+        });
+        let highlight_keywords_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
         });
         let search = search::SearchState::new(window, cx);
 
@@ -194,6 +214,11 @@ impl LoginApp {
                 window,
                 Self::on_timezone_search_event,
             ),
+            cx.subscribe_in(
+                &auto_responder_message_input,
+                window,
+                Self::on_auto_responder_message_event,
+            ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
@@ -205,6 +230,41 @@ impl LoginApp {
                 this.thread_composer.sync_submit_on_enter(mode, cx);
             }),
         ];
+
+        let (notification_click_tx, notification_click_rx) =
+            std::sync::mpsc::channel::<notifications::NotificationClickTarget>();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let mut rx = Some(notification_click_rx);
+            loop {
+                let Some(receiver) = rx.take() else {
+                    break;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let target = receiver.recv().ok()?;
+                        Some((receiver, target))
+                    })
+                    .await;
+                let Some((returned_rx, target)) = result else {
+                    break;
+                };
+                rx = Some(returned_rx);
+
+                let entity = this.clone();
+                let _ = cx.update(|cx| {
+                    cx.activate(true);
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        let _ = entity.update(cx, |app, cx| {
+                            app.navigate_to_notification(target, Some(window), cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
 
         let mut app = Self {
             server_input,
@@ -261,10 +321,18 @@ impl LoginApp {
             forward_comment_input,
             timezone_search_input,
             timezone_search_query: String::new(),
+            auto_responder_message_input,
+            mention_keywords_input,
+            highlight_keywords_input,
             user_settings_modal: None,
             search,
             toast_message: None,
             toast_seq: 0,
+            own_status: None,
+            window_is_active: window.is_window_active(),
+            notification_click_tx,
+            websocket_handle: None,
+            websocket_generation: 0,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -279,7 +347,264 @@ impl LoginApp {
         self.sidebar_loading = true;
         self.sidebar_error = None;
         self.ensure_avatar_loaded(&user_id, cx);
+        self.start_websocket(cx);
         self.load_initial_workspace(cx);
+    }
+
+    fn stop_websocket(&mut self) {
+        self.websocket_generation = self.websocket_generation.wrapping_add(1);
+        if let Some(mut handle) = self.websocket_handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    fn start_websocket(&mut self, cx: &mut Context<Self>) {
+        self.stop_websocket();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(token) = session.token.clone().filter(|t| !t.is_empty()) else {
+            return;
+        };
+
+        let server_url = session.server_url.clone();
+        let generation = self.websocket_generation;
+        let (handle, rx) = websocket::start_websocket_client(server_url, token);
+        self.websocket_handle = Some(handle);
+
+        cx.spawn(async move |this, cx| {
+            let mut rx = Some(rx);
+            loop {
+                let Some(receiver) = rx.take() else {
+                    break;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let first = match receiver.recv() {
+                            Ok(ev) => ev,
+                            Err(_) => return None,
+                        };
+                        let mut batch = vec![first];
+                        while let Ok(ev) = receiver.try_recv() {
+                            batch.push(ev);
+                        }
+                        Some((receiver, batch))
+                    })
+                    .await;
+
+                let Some((returned_rx, batch)) = result else {
+                    break;
+                };
+                rx = Some(returned_rx);
+
+                let mut should_continue = true;
+                let _ = this.update(cx, |this, cx| {
+                    if this.websocket_generation != generation || this.session.is_none() {
+                        should_continue = false;
+                        return;
+                    }
+                    for event in batch {
+                        this.handle_websocket_event(event, cx);
+                    }
+                });
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_websocket_event(&mut self, event: websocket::WebSocketEvent, cx: &mut Context<Self>) {
+        match event {
+            websocket::WebSocketEvent::Posted(posted) => {
+                let Some(current_user_id) = self.session.as_ref().map(|s| s.user.id.clone()) else {
+                    return;
+                };
+                let channel_id = posted.post.channel_id.clone();
+                let is_active_channel =
+                    self.selected_channel_id.as_deref() == Some(channel_id.as_str());
+                let is_active_thread = self.active_thread.as_ref().is_some_and(|thread| {
+                    thread.channel_id == channel_id
+                        && (posted.post.root_id == thread.root_post_id
+                            || posted.post.id == thread.root_post_id)
+                });
+
+                let crt_enabled = self.display_settings().collapsed_reply_threads;
+                if let Some(sidebar) = self.sidebar_data.as_mut() {
+                    mattermost::apply_posted_to_sidebar(
+                        sidebar,
+                        &current_user_id,
+                        &posted.post,
+                        &posted.mentions,
+                        is_active_channel,
+                        is_active_thread,
+                        crt_enabled,
+                    );
+                }
+
+                let mut timeline_updated = false;
+                if let Some(cache) = self.chat_caches.get_mut(&channel_id)
+                    && cache.has_loaded_once
+                {
+                    timeline_updated =
+                        chat::append_realtime_post_to_cache(cache, posted.post.clone());
+                }
+
+                if let Some(thread) = self.active_thread.as_mut()
+                    && chat::append_realtime_post_to_thread(thread, posted.post.clone())
+                {
+                    self.thread_scroller.scroll_to_bottom();
+                }
+
+                if is_active_channel && timeline_updated {
+                    self.rebuild_active_timeline(false, cx);
+                }
+
+                if !posted.post.user_id.is_empty() {
+                    self.ensure_user_statuses_loaded(
+                        std::iter::once(posted.post.user_id.as_str()),
+                        cx,
+                    );
+                }
+
+                self.handle_posted_notification(&posted, cx);
+                cx.notify();
+            }
+            websocket::WebSocketEvent::StatusChange { user_id, status } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.user.id == user_id)
+                {
+                    self.own_status = Some(status.clone());
+                }
+                if let Some(sidebar) = self.sidebar_data.as_mut() {
+                    sidebar.statuses_by_user_id.insert(user_id, status);
+                }
+                cx.notify();
+            }
+            websocket::WebSocketEvent::UserUpdated(user) => {
+                self.apply_updated_user(user);
+                cx.notify();
+            }
+            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => {}
+        }
+    }
+
+    fn handle_posted_notification(
+        &mut self,
+        posted: &websocket::PostedEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let current_user = &session.user;
+        let member = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
+
+        let decision =
+            notifications::should_skip_notification(&notifications::NotificationContext {
+                post: &posted.post,
+                current_user,
+                member,
+                channel_type: &posted.channel_type,
+                own_status: self.own_status.as_deref(),
+                mentions: &posted.mentions,
+                followers: &posted.followers,
+                crt_enabled,
+                window_is_active: self.window_is_active,
+                active_channel_id: self.selected_channel_id.as_deref(),
+                active_thread_root_id,
+            });
+        if decision != notifications::NotificationDecision::Notify {
+            return;
+        }
+
+        let server_name = session
+            .server_url
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Mattermost");
+        let channel_display_name = if !posted.channel_display_name.trim().is_empty() {
+            posted.channel_display_name.as_str()
+        } else {
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
+                .map(|c| c.display_name.as_str())
+                .unwrap_or("")
+        };
+        let sender_name = if !posted.sender_name.trim().is_empty() {
+            posted.sender_name.as_str()
+        } else {
+            self.users_by_id
+                .get(&posted.post.user_id)
+                .map(|u| u.username.as_str())
+                .unwrap_or("")
+        };
+
+        let formatted = notifications::format_notification(
+            server_name,
+            channel_display_name,
+            &posted.channel_type,
+            sender_name,
+            &posted.post,
+        );
+        let sound_enabled = notifications::is_desktop_sound_enabled(member, current_user);
+        let sound = notifications::get_desktop_notification_sound(member, current_user);
+        let root_post_id = if crt_enabled && !posted.post.root_id.is_empty() {
+            Some(posted.post.root_id.clone())
+        } else {
+            None
+        };
+
+        notifications::send_desktop_notification(
+            formatted,
+            sound_enabled,
+            sound,
+            notifications::NotificationClickTarget {
+                team_id: posted.team_id.clone(),
+                channel_id: posted.post.channel_id.clone(),
+                root_post_id,
+            },
+            self.notification_click_tx.clone(),
+        );
+    }
+
+    fn navigate_to_notification(
+        &mut self,
+        target: notifications::NotificationClickTarget,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_none() {
+            return;
+        }
+        if !target.team_id.is_empty()
+            && self.active_team_id.as_deref() != Some(target.team_id.as_str())
+        {
+            self.switch_team(target.team_id, cx);
+        }
+        if self.selected_channel_id.as_deref() != Some(target.channel_id.as_str()) {
+            self.select_channel(target.channel_id, cx);
+        }
+        if let Some(root_post_id) = target.root_post_id
+            && !root_post_id.is_empty()
+        {
+            self.open_thread(root_post_id, window, cx);
+        }
+        cx.notify();
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,6 +1060,7 @@ impl LoginApp {
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
                         this.client_license = workspace.client_license;
+                        this.own_status = workspace.own_status.or_else(|| this.own_status.take());
                         this.sidebar_error = None;
                         if let Some(sidebar) = &workspace.sidebar {
                             this.merge_users(
@@ -1257,6 +1583,22 @@ impl LoginApp {
             &self.preferences,
             &self.server_client_config,
             self.session.as_ref().map(|s| &s.user),
+        )
+    }
+
+    pub(crate) fn notification_settings(&self) -> settings::NotificationSettings {
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let default_props = HashMap::new();
+        let notify_props = self
+            .session
+            .as_ref()
+            .map(|s| &s.user.notify_props)
+            .unwrap_or(&default_props);
+        settings::NotificationSettings::resolve(
+            notify_props,
+            &self.preferences,
+            &self.server_client_config,
+            crt_enabled,
         )
     }
 
@@ -1938,6 +2280,23 @@ impl LoginApp {
         }
     }
 
+    fn on_auto_responder_message_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.user_settings_modal.as_mut()
+            && let Some(settings::NotificationSectionDraft::AutomaticReplies { message, .. }) =
+                modal.notification_draft.as_mut()
+        {
+            *message = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -2485,7 +2844,9 @@ impl LoginApp {
                 }
             })
             .detach();
+        self.stop_websocket();
         self.session = None;
+        self.own_status = None;
         self.error_message = None;
         self.login_notice = None;
         self.teams.clear();
@@ -2520,6 +2881,8 @@ impl LoginApp {
         self.forward_channel_filter.clear();
         self.timezone_search_query.clear();
         self.timezone_search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.auto_responder_message_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.toast_message = None;
         self.channel_composer.clear_after_send(window, cx);
@@ -3074,13 +3437,14 @@ impl LoginApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let (prefs_res, user_res, config_res) = cx
+            let (prefs_res, user_res, config_res, license_res) = cx
                 .background_executor()
                 .spawn(async move {
                     let prefs = mattermost::fetch_preferences(&session);
                     let user = mattermost::fetch_current_user(&session);
                     let config = mattermost::fetch_server_client_config(&session);
-                    (prefs, user, config)
+                    let license = mattermost::fetch_client_license(&session);
+                    (prefs, user, config, license)
                 })
                 .await;
 
@@ -3110,6 +3474,19 @@ impl LoginApp {
                     Err(err) => {
                         refresh_err = Some(err);
                     }
+                }
+
+                match license_res {
+                    Ok(license) => {
+                        if !is_saving {
+                            this.client_license = license;
+                            needs_sync = true;
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
                 }
 
                 match prefs_res {
@@ -3172,6 +3549,26 @@ impl LoginApp {
             && let Some(u) = sidebar.users_by_id.get_mut(user_id)
         {
             u.timezone = timezone;
+        }
+    }
+
+    fn apply_user_notify_props(
+        &mut self,
+        user_id: &str,
+        notify_props: std::collections::HashMap<String, String>,
+    ) {
+        if let Some(sess) = self.session.as_mut()
+            && sess.user.id == user_id
+        {
+            sess.user.notify_props = notify_props.clone();
+        }
+        if let Some(u) = self.users_by_id.get_mut(user_id) {
+            u.notify_props = notify_props.clone();
+        }
+        if let Some(sidebar) = self.sidebar_data.as_mut()
+            && let Some(u) = sidebar.users_by_id.get_mut(user_id)
+        {
+            u.notify_props = notify_props;
         }
     }
 
@@ -3311,6 +3708,84 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn edit_notification_settings_section(
+        &mut self,
+        section: settings::NotificationSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.notification_settings();
+        let user = self.session.as_ref().map(|s| s.user.clone());
+        let Some(modal) = self.user_settings_modal.as_mut() else {
+            return;
+        };
+        let started = match section {
+            settings::NotificationSection::MentionKeywords
+            | settings::NotificationSection::HighlightKeywords => {
+                let Some(user) = user.as_ref() else {
+                    return;
+                };
+                modal.begin_edit_notification_keywords(
+                    section,
+                    user,
+                    &self.server_client_config,
+                    &self.client_license,
+                )
+            }
+            _ => modal.begin_edit_notification(section, &resolved),
+        };
+        if started {
+            if let Some(win) = window {
+                match &modal.notification_draft {
+                    Some(settings::NotificationSectionDraft::MentionKeywords(d)) => {
+                        let val = d.custom_keys_input.clone();
+                        self.mention_keywords_input.update(cx, |input, cx| {
+                            input.set_value(val, win, cx);
+                        });
+                    }
+                    Some(settings::NotificationSectionDraft::HighlightKeywords(d)) => {
+                        let val = d.keys_input.clone();
+                        self.highlight_keywords_input.update(cx, |input, cx| {
+                            input.set_value(val, win, cx);
+                        });
+                    }
+                    Some(settings::NotificationSectionDraft::AutomaticReplies { .. }) => {
+                        let value = resolved.auto_responder_message.clone();
+                        self.auto_responder_message_input
+                            .update(cx, |state, cx| state.set_value(value, win, cx));
+                    }
+                    _ => {}
+                }
+                self.clear_timezone_search(Some(win), cx);
+            } else {
+                self.clear_timezone_search(None, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_notification_settings_draft(
+        &mut self,
+        draft: settings::NotificationSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            let synced = match draft {
+                settings::NotificationSectionDraft::MentionKeywords(mut d) => {
+                    d.custom_keys_input = self.mention_keywords_input.read(cx).value().to_string();
+                    settings::NotificationSectionDraft::MentionKeywords(d)
+                }
+                settings::NotificationSectionDraft::HighlightKeywords(mut d) => {
+                    d.keys_input = self.highlight_keywords_input.read(cx).value().to_string();
+                    settings::NotificationSectionDraft::HighlightKeywords(d)
+                }
+                other => other,
+            };
+            modal.set_notification_draft(synced);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn edit_advanced_settings_section(
         &mut self,
         section: settings::AdvancedSection,
@@ -3357,6 +3832,53 @@ impl LoginApp {
             modal.set_advanced_draft(draft);
             cx.notify();
         }
+    }
+
+    pub(crate) fn save_notification_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let resolved = self.notification_settings();
+        let mention_input_val = self.mention_keywords_input.read(cx).value().to_string();
+        let highlight_input_val = self.highlight_keywords_input.read(cx).value().to_string();
+
+        let mut notify_props = session.user.notify_props.clone();
+        let Some(modal) = self.user_settings_modal.as_mut() else {
+            return;
+        };
+        if let Some(draft) = modal.notification_draft.as_mut() {
+            match draft {
+                settings::NotificationSectionDraft::MentionKeywords(d) => {
+                    d.custom_keys_input = mention_input_val;
+                }
+                settings::NotificationSectionDraft::HighlightKeywords(d) => {
+                    d.keys_input = highlight_input_val;
+                }
+                _ => {}
+            }
+        }
+
+        let pending = match modal.prepare_notification_save(
+            &session.user,
+            &resolved,
+            &mut self.preferences,
+            &mut notify_props,
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(validation_err) => {
+                modal.error = Some(validation_err);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.apply_user_notify_props(&session.user.id, notify_props);
+        self.finalize_settings_save(session, pending, window, cx);
     }
 
     pub(crate) fn cancel_settings_edit(
@@ -3467,6 +3989,7 @@ impl LoginApp {
             enum SaveOutcome {
                 Preferences,
                 Timezone(mattermost::MattermostUser),
+                NotifyProps(mattermost::MattermostUser, Option<mattermost::UserStatus>),
             }
 
             let result: Result<SaveOutcome, String> = cx
@@ -3483,6 +4006,38 @@ impl LoginApp {
                                 &tz_pending.payload,
                             )?;
                             Ok(SaveOutcome::Timezone(updated))
+                        }
+                        settings::PendingSettingsSave::NotifyProps(np_pending) => {
+                            let updated = mattermost::patch_current_user_notify_props(
+                                &session,
+                                &np_pending.updates,
+                            )?;
+                            let refreshed_status = if np_pending.refresh_own_status {
+                                mattermost::fetch_user_statuses(
+                                    &session,
+                                    std::slice::from_ref(&session.user.id),
+                                )
+                                .ok()
+                                .and_then(|mut statuses| statuses.pop())
+                            } else {
+                                None
+                            };
+                            Ok(SaveOutcome::NotifyProps(updated, refreshed_status))
+                        }
+                        settings::PendingSettingsSave::EmailNotifications(email_pending) => {
+                            let pref_payload = email_pending
+                                .preference_save
+                                .as_ref()
+                                .map(|p| p.payload.as_slice());
+                            let updated = settings::execute_email_notifications_save(
+                                pref_payload,
+                                &email_pending.notify_props_save.updates,
+                                |prefs| mattermost::save_preferences(&session, prefs),
+                                |updates| {
+                                    mattermost::patch_current_user_notify_props(&session, updates)
+                                },
+                            )?;
+                            Ok(SaveOutcome::NotifyProps(updated, None))
                         }
                     }
                 })
@@ -3512,24 +4067,60 @@ impl LoginApp {
                         this.rebuild_active_timeline(true, cx);
                         cx.notify();
                     }
+                    Ok(SaveOutcome::NotifyProps(updated_user, refreshed_status)) => {
+                        this.apply_updated_user(updated_user);
+                        if let Some(status) = refreshed_status {
+                            this.own_status = Some(status.status.clone());
+                            if let Some(sidebar) = this.sidebar_data.as_mut() {
+                                sidebar
+                                    .statuses_by_user_id
+                                    .insert(status.user_id, status.status);
+                            }
+                        }
+                        if let Some(modal) = this.user_settings_modal.as_mut() {
+                            modal.finish_save_ok();
+                        }
+                        this.rebuild_active_timeline(true, cx);
+                        cx.notify();
+                    }
                     Err(err) => {
                         let mut rolled_back_tz = this
                             .session
                             .as_ref()
                             .map(|s| s.user.timezone.clone())
                             .unwrap_or_default();
+                        let mut rolled_back_notify_props = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.notify_props.clone())
+                            .unwrap_or_default();
                         if let Some(modal) = this.user_settings_modal.as_mut() {
-                            modal.finish_save_err(
+                            modal.finish_save_err_with_notify_props(
                                 err.clone(),
                                 &mut this.preferences,
                                 &mut rolled_back_tz,
+                                &mut rolled_back_notify_props,
                                 &pending,
                             );
                         } else {
-                            pending.rollback(&mut this.preferences, &mut rolled_back_tz);
+                            pending.rollback_with_notify_props(
+                                &mut this.preferences,
+                                &mut rolled_back_tz,
+                                &mut rolled_back_notify_props,
+                            );
                         }
-                        if let settings::PendingSettingsSave::Timezone(_) = &pending {
-                            this.apply_user_timezone(&expected_user_id, rolled_back_tz);
+                        match &pending {
+                            settings::PendingSettingsSave::Timezone(_) => {
+                                this.apply_user_timezone(&expected_user_id, rolled_back_tz);
+                            }
+                            settings::PendingSettingsSave::NotifyProps(_)
+                            | settings::PendingSettingsSave::EmailNotifications(_) => {
+                                this.apply_user_notify_props(
+                                    &expected_user_id,
+                                    rolled_back_notify_props,
+                                );
+                            }
+                            settings::PendingSettingsSave::Preferences(_) => {}
                         }
                         this.sync_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
@@ -3932,6 +4523,7 @@ impl LoginApp {
 
 impl Render for LoginApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_is_active = window.is_window_active();
         if self.session.is_some() {
             self.sync_composer_drafts(window, cx);
         }

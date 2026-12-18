@@ -95,6 +95,8 @@ pub struct MattermostUser {
     pub last_picture_update: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub timezone: UserTimezone,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub notify_props: HashMap<String, String>,
 }
 
 impl MattermostUser {
@@ -256,8 +258,26 @@ pub struct Channel {
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ChannelNotifyProps {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mark_unread: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub push: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub email: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_sound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_notification_sound: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub desktop_threads: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub push_threads: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ignore_channel_mentions: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel_auto_follow_threads: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -368,6 +388,36 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub enable_join_leave_message_by_default: String,
+    #[serde(
+        rename = "SendPushNotifications",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub send_push_notifications: String,
+    #[serde(
+        rename = "SendEmailNotifications",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub send_email_notifications: String,
+    #[serde(
+        rename = "EnableEmailBatching",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_email_batching: String,
+    #[serde(
+        rename = "ExperimentalEnableAutomaticReplies",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub experimental_enable_automatic_replies: String,
+    #[serde(
+        rename = "BuildEnterpriseReady",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub build_enterprise_ready: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -384,6 +434,20 @@ pub struct ClientLicense {
         deserialize_with = "deserialize_null_default"
     )]
     pub lock_teammate_name_display: String,
+    #[serde(
+        rename = "SkuShortName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub sku_short_name: String,
+}
+
+impl ClientLicense {
+    /// Returns `true` when the server is unlicensed or on the Starter/Free SKU,
+    /// matching upstream Mattermost's `isEnterpriseOrSKUStarterFree` check.
+    pub fn is_enterprise_or_sku_starter_free(&self) -> bool {
+        self.is_licensed != "true" || self.sku_short_name.eq_ignore_ascii_case("starter")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -439,6 +503,7 @@ pub struct WorkspaceLoadResult {
     pub server_client_config: ServerClientConfig,
     pub client_license: ClientLicense,
     pub sidebar: Option<TeamSidebarData>,
+    pub own_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1030,6 +1095,40 @@ pub fn patch_current_user_timezone(
     auth_put_json(session, "/api/v4/users/me/patch", &body)
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PatchUserNotifyPropsRequest {
+    pub notify_props: HashMap<String, String>,
+}
+
+/// Overwrites only `updates` in `existing`, preserving all other keys (such as
+/// `calls_mobile_*`, `push_*`, and unknown server/plugin keys).
+pub fn merge_notify_props(
+    existing: &HashMap<String, String>,
+    updates: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut merged = existing.clone();
+    for (key, value) in updates {
+        merged.insert(key.clone(), value.clone());
+    }
+    merged
+}
+
+/// Safely updates `notify_props` via read-modify-write:
+/// 1. Re-fetches `GET /api/v4/users/me` so concurrent edits / unknown keys aren't lost.
+/// 2. Overwrites only the edited section's owned keys in the freshly fetched map.
+/// 3. Sends the complete merged map via `PUT /api/v4/users/me/patch`.
+pub fn patch_current_user_notify_props(
+    session: &LoginSuccess,
+    updates: &[(String, String)],
+) -> Result<MattermostUser, String> {
+    let fresh_user = fetch_current_user(session)?;
+    let merged = merge_notify_props(&fresh_user.notify_props, updates);
+    let body = PatchUserNotifyPropsRequest {
+        notify_props: merged,
+    };
+    auth_put_json(session, "/api/v4/users/me/patch", &body)
+}
+
 pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> Result<(), String> {
     if preferences.is_empty() {
         return Ok(());
@@ -1468,6 +1567,51 @@ pub fn mark_channels_read_optimistically(data: &mut TeamSidebarData, channel_ids
     }
 }
 
+/// Updates local channel and member message/mention counts when a WebSocket `posted` event arrives.
+pub fn apply_posted_to_sidebar(
+    data: &mut TeamSidebarData,
+    current_user_id: &str,
+    post: &Post,
+    mentions: &[String],
+    is_active_channel: bool,
+    is_active_thread: bool,
+    crt_enabled: bool,
+) -> bool {
+    let Some(channel) = data.channels.iter_mut().find(|c| c.id == post.channel_id) else {
+        return false;
+    };
+
+    let is_root = post.root_id.is_empty();
+    channel.total_msg_count += 1;
+    channel.last_post_at = channel.last_post_at.max(post.create_at);
+    if is_root {
+        channel.total_msg_count_root += 1;
+        channel.last_root_post_at = channel.last_root_post_at.max(post.create_at);
+    }
+
+    let total = channel.total_msg_count;
+    let total_root = channel.total_msg_count_root;
+
+    if let Some(member) = data.members_by_channel.get_mut(&post.channel_id) {
+        let is_own_post = post.user_id == current_user_id;
+        let is_viewed_here =
+            is_own_post || (is_active_channel && (!crt_enabled || is_root || is_active_thread));
+        if is_viewed_here {
+            member.msg_count = total;
+            if is_root {
+                member.msg_count_root = total_root;
+            }
+        } else if mentions.iter().any(|id| id == current_user_id) {
+            member.mention_count += 1;
+            if is_root {
+                member.mention_count_root += 1;
+            }
+        }
+    }
+
+    true
+}
+
 pub fn update_sidebar_category(
     session: &LoginSuccess,
     team_id: &str,
@@ -1695,6 +1839,20 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         None => None,
     };
 
+    let own_status = sidebar
+        .as_ref()
+        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned())
+        .or_else(|| {
+            fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
+                .ok()
+                .and_then(|statuses| {
+                    statuses
+                        .into_iter()
+                        .find(|st| st.user_id == session.user.id)
+                        .map(|st| st.status)
+                })
+        });
+
     Ok(WorkspaceLoadResult {
         teams,
         active_team_id,
@@ -1702,6 +1860,7 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         server_client_config,
         client_license,
         sidebar,
+        own_status,
     })
 }
 
@@ -2775,6 +2934,7 @@ mod tests {
                 mention_count: 0,
                 notify_props: ChannelNotifyProps {
                     mark_unread: "mention".into(),
+                    ..ChannelNotifyProps::default()
                 },
                 ..Default::default()
             },
@@ -4344,5 +4504,455 @@ mod tests {
             .map(|i| i.channel.id.as_str())
             .collect();
         assert_eq!(unread_ids, HashSet::from(["c_dm_0", "c_dm_1"]));
+    }
+
+    #[test]
+    fn mattermost_user_notify_props_deserializes_handles_nulls_and_preserves_unknown_keys() {
+        let raw = r#"{
+            "id": "u1",
+            "username": "alice",
+            "notify_props": {
+                "desktop": "mention",
+                "push": "all",
+                "push_status": "away",
+                "calls_mobile_sound": "true",
+                "custom_plugin_key": "custom_val"
+            }
+        }"#;
+        let user: MattermostUser = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            user.notify_props.get("desktop").map(String::as_str),
+            Some("mention")
+        );
+        assert_eq!(
+            user.notify_props.get("push").map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            user.notify_props.get("push_status").map(String::as_str),
+            Some("away")
+        );
+        assert_eq!(
+            user.notify_props
+                .get("calls_mobile_sound")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            user.notify_props
+                .get("custom_plugin_key")
+                .map(String::as_str),
+            Some("custom_val")
+        );
+
+        let roundtrip: MattermostUser =
+            serde_json::from_str(&serde_json::to_string(&user).unwrap()).unwrap();
+        assert_eq!(roundtrip.notify_props, user.notify_props);
+
+        let null_props: MattermostUser =
+            serde_json::from_str(r#"{"id": "u2", "notify_props": null}"#).unwrap();
+        assert!(null_props.notify_props.is_empty());
+
+        let missing_props: MattermostUser = serde_json::from_str(r#"{"id": "u3"}"#).unwrap();
+        assert!(missing_props.notify_props.is_empty());
+    }
+
+    #[test]
+    fn channel_notify_props_deserializes_all_notification_fields_and_handles_nulls() {
+        let raw = r#"{
+            "mark_unread": "mention",
+            "desktop": "all",
+            "push": "none",
+            "email": "default",
+            "desktop_sound": "off",
+            "desktop_notification_sound": "Bing",
+            "desktop_threads": "all",
+            "push_threads": "mention",
+            "ignore_channel_mentions": "on",
+            "channel_auto_follow_threads": "on"
+        }"#;
+        let props: ChannelNotifyProps = serde_json::from_str(raw).unwrap();
+        assert_eq!(props.mark_unread, "mention");
+        assert_eq!(props.desktop, "all");
+        assert_eq!(props.push, "none");
+        assert_eq!(props.email, "default");
+        assert_eq!(props.desktop_sound, "off");
+        assert_eq!(props.desktop_notification_sound, "Bing");
+        assert_eq!(props.desktop_threads, "all");
+        assert_eq!(props.push_threads, "mention");
+        assert_eq!(props.ignore_channel_mentions, "on");
+        assert_eq!(props.channel_auto_follow_threads, "on");
+
+        let nulls: ChannelNotifyProps = serde_json::from_str(
+            r#"{
+                "mark_unread": null,
+                "desktop": null,
+                "push": null,
+                "email": null,
+                "desktop_sound": null,
+                "desktop_notification_sound": null,
+                "desktop_threads": null,
+                "push_threads": null,
+                "ignore_channel_mentions": null,
+                "channel_auto_follow_threads": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(nulls.mark_unread, "");
+        assert_eq!(nulls.desktop, "");
+        assert_eq!(nulls.channel_auto_follow_threads, "");
+
+        let empty: ChannelNotifyProps = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.mark_unread, "");
+        assert_eq!(empty.desktop, "");
+    }
+
+    #[test]
+    fn server_client_config_and_license_notification_flags_and_sku_helper() {
+        let config_raw = r#"{
+            "SendPushNotifications": "true",
+            "SendEmailNotifications": "true",
+            "EnableEmailBatching": "false",
+            "ExperimentalEnableAutomaticReplies": "true",
+            "BuildEnterpriseReady": "true"
+        }"#;
+        let config: ServerClientConfig = serde_json::from_str(config_raw).unwrap();
+        assert_eq!(config.send_push_notifications, "true");
+        assert_eq!(config.send_email_notifications, "true");
+        assert_eq!(config.enable_email_batching, "false");
+        assert_eq!(config.experimental_enable_automatic_replies, "true");
+        assert_eq!(config.build_enterprise_ready, "true");
+
+        let config_nulls: ServerClientConfig = serde_json::from_str(
+            r#"{
+                "SendPushNotifications": null,
+                "SendEmailNotifications": null,
+                "EnableEmailBatching": null,
+                "ExperimentalEnableAutomaticReplies": null,
+                "BuildEnterpriseReady": null
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config_nulls, ServerClientConfig::default());
+
+        let license_starter: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "starter"}"#).unwrap();
+        assert_eq!(license_starter.sku_short_name, "starter");
+        assert!(license_starter.is_enterprise_or_sku_starter_free());
+
+        let license_unlicensed: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "false", "SkuShortName": null}"#).unwrap();
+        assert!(license_unlicensed.is_enterprise_or_sku_starter_free());
+        assert!(ClientLicense::default().is_enterprise_or_sku_starter_free());
+
+        let license_pro: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "professional"}"#)
+                .unwrap();
+        assert!(!license_pro.is_enterprise_or_sku_starter_free());
+
+        let license_ent: ClientLicense =
+            serde_json::from_str(r#"{"IsLicensed": "true", "SkuShortName": "enterprise"}"#)
+                .unwrap();
+        assert!(!license_ent.is_enterprise_or_sku_starter_free());
+    }
+
+    #[test]
+    fn merge_notify_props_overwrites_owned_keys_and_preserves_unknown_keys() {
+        let mut existing = HashMap::new();
+        existing.insert("desktop".to_string(), "all".to_string());
+        existing.insert("desktop_sound".to_string(), "true".to_string());
+        existing.insert("push".to_string(), "mention".to_string());
+        existing.insert("push_status".to_string(), "online".to_string());
+        existing.insert("calls_mobile_sound".to_string(), "true".to_string());
+        existing.insert("unknown_custom_key".to_string(), "keep_me".to_string());
+
+        let updates = vec![
+            ("desktop".to_string(), "mention".to_string()),
+            ("mention_keys".to_string(), "alice,@here".to_string()),
+        ];
+
+        let merged = merge_notify_props(&existing, &updates);
+        assert_eq!(merged.get("desktop").map(String::as_str), Some("mention"));
+        assert_eq!(
+            merged.get("mention_keys").map(String::as_str),
+            Some("alice,@here")
+        );
+        assert_eq!(
+            merged.get("desktop_sound").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(merged.get("push").map(String::as_str), Some("mention"));
+        assert_eq!(
+            merged.get("push_status").map(String::as_str),
+            Some("online")
+        );
+        assert_eq!(
+            merged.get("calls_mobile_sound").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            merged.get("unknown_custom_key").map(String::as_str),
+            Some("keep_me")
+        );
+
+        let req = PatchUserNotifyPropsRequest {
+            notify_props: merged.clone(),
+        };
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert_eq!(encoded["notify_props"]["desktop"], "mention");
+        assert_eq!(encoded["notify_props"]["calls_mobile_sound"], "true");
+        assert_eq!(encoded["notify_props"]["unknown_custom_key"], "keep_me");
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_updates_unreads_respecting_muted_and_crt() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+
+        // Normal channel: ch_public (id = "ch1"), muted channel: ch_muted ("ch2")
+        let ch1 = Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        };
+        let mut ch2 = ch1.clone();
+        ch2.id = "ch2".into();
+        ch2.name = "muted-chan".into();
+
+        data.channels = vec![ch1, ch2];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+        data.members_by_channel.insert(
+            "ch2".into(),
+            ChannelMember {
+                channel_id: "ch2".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                notify_props: ChannelNotifyProps {
+                    mark_unread: "mention".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        // 1. Thread reply in ch1 when CRT is enabled -> not unread unless mentioned
+        let reply_post = Post {
+            id: "p1".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &reply_post,
+            &[],
+            false,
+            false,
+            true,
+        ));
+        let (unread_crt, mentions_crt, _, _) = calculate_unread(
+            &data.channels[0],
+            data.members_by_channel.get("ch1"),
+            true,
+            false,
+        );
+        assert!(!unread_crt);
+        assert_eq!(mentions_crt, 0);
+
+        // With CRT disabled, that same post marks ch1 unread
+        let (unread_no_crt, _, _, _) = calculate_unread(
+            &data.channels[0],
+            data.members_by_channel.get("ch1"),
+            false,
+            false,
+        );
+        assert!(unread_no_crt);
+
+        // 2. Non-mention in muted ch2 -> stays read
+        let muted_post = Post {
+            id: "p2".into(),
+            channel_id: "ch2".into(),
+            user_id: "u-other".into(),
+            create_at: 3_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &muted_post,
+            &[],
+            false,
+            false,
+            true,
+        ));
+        let (unread_muted, mentions_muted, _, is_muted) = calculate_unread(
+            &data.channels[1],
+            data.members_by_channel.get("ch2"),
+            true,
+            false,
+        );
+        assert!(is_muted);
+        assert!(!unread_muted);
+        assert_eq!(mentions_muted, 0);
+
+        // 3. Mention in muted ch2 -> increments mention count and marks unread
+        let mention_post = Post {
+            id: "p3".into(),
+            channel_id: "ch2".into(),
+            user_id: "u-other".into(),
+            create_at: 4_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &mention_post,
+            &["u-me".to_string()],
+            false,
+            false,
+            true,
+        ));
+        let (unread_muted_mention, mentions_muted_after, _, _) = calculate_unread(
+            &data.channels[1],
+            data.members_by_channel.get("ch2"),
+            true,
+            false,
+        );
+        assert!(unread_muted_mention);
+        assert_eq!(mentions_muted_after, 1);
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_crt_thread_reply_mention_does_not_increment_root_mentions() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+        data.channels = vec![Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        }];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+
+        let thread_reply_mention = Post {
+            id: "p-reply".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &thread_reply_mention,
+            &["u-me".to_string()],
+            true,
+            false,
+            true,
+        ));
+
+        let member = data.members_by_channel.get("ch1").unwrap();
+        assert_eq!(member.mention_count, 1);
+        assert_eq!(member.mention_count_root, 0);
+
+        let (unread_crt, mentions_crt, _, _) =
+            calculate_unread(&data.channels[0], Some(member), true, false);
+        assert!(!unread_crt);
+        assert_eq!(mentions_crt, 0);
+    }
+
+    #[test]
+    fn apply_posted_to_sidebar_non_crt_open_channel_reply_marks_viewed() {
+        let me = MattermostUser {
+            id: "u-me".into(),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let mut data = base_sidebar_data(&me);
+        data.channels = vec![Channel {
+            id: "ch1".into(),
+            team_id: "t1".into(),
+            channel_type: "O".into(),
+            display_name: "Town Square".into(),
+            name: "town-square".into(),
+            total_msg_count: 10,
+            total_msg_count_root: 5,
+            ..Default::default()
+        }];
+        data.members_by_channel.insert(
+            "ch1".into(),
+            ChannelMember {
+                channel_id: "ch1".into(),
+                user_id: "u-me".into(),
+                msg_count: 10,
+                msg_count_root: 5,
+                ..Default::default()
+            },
+        );
+
+        let reply_in_open_channel = Post {
+            id: "p-reply".into(),
+            channel_id: "ch1".into(),
+            user_id: "u-other".into(),
+            root_id: "root-1".into(),
+            create_at: 2_000,
+            ..Default::default()
+        };
+        assert!(apply_posted_to_sidebar(
+            &mut data,
+            "u-me",
+            &reply_in_open_channel,
+            &[],
+            true,
+            false,
+            false,
+        ));
+
+        let member = data.members_by_channel.get("ch1").unwrap();
+        assert_eq!(member.msg_count, 11);
+        let (unread_no_crt, mentions_no_crt, _, _) =
+            calculate_unread(&data.channels[0], Some(member), false, false);
+        assert!(!unread_no_crt);
+        assert_eq!(mentions_no_crt, 0);
     }
 }
