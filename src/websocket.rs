@@ -7,7 +7,7 @@ use std::time::Duration;
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
-use crate::mattermost::{MattermostUser, Post};
+use crate::mattermost::{MattermostUser, Post, Preference};
 use crate::wake_channel::{self, Receiver, Sender};
 
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -125,7 +125,12 @@ fn run_websocket_loop(
                                     }
                                     ev @ (WebSocketEvent::Posted(_)
                                     | WebSocketEvent::StatusChange { .. }
-                                    | WebSocketEvent::UserUpdated(_)) => {
+                                    | WebSocketEvent::UserUpdated(_)
+                                    | WebSocketEvent::PreferenceChanged(_)
+                                    | WebSocketEvent::PreferencesChanged(_)
+                                    | WebSocketEvent::PreferencesDeleted(_)
+                                    | WebSocketEvent::PostEdited(_)
+                                    | WebSocketEvent::PostDeleted(_)) => {
                                         if tx.send(ev).is_err() {
                                             let _ = socket.close(None);
                                             return;
@@ -192,6 +197,11 @@ pub enum WebSocketEvent {
     Posted(PostedEvent),
     StatusChange { user_id: String, status: String },
     UserUpdated(MattermostUser),
+    PreferenceChanged(Preference),
+    PreferencesChanged(Vec<Preference>),
+    PreferencesDeleted(Vec<Preference>),
+    PostEdited(Post),
+    PostDeleted(Post),
     Other,
 }
 
@@ -256,6 +266,35 @@ struct RawUserUpdatedData {
     user: MattermostUser,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawPreferenceChangedData {
+    #[serde(default)]
+    preference: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawPreferencesBatchData {
+    #[serde(default)]
+    preferences: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawPostEventData {
+    #[serde(default)]
+    post: String,
+}
+
+fn parse_post_event_data(event_name: &str, data: serde_json::Value) -> Result<Post, String> {
+    let raw: RawPostEventData = serde_json::from_value(data)
+        .map_err(|err| format!("Invalid {event_name} payload: {err}"))?;
+    let post: Post = serde_json::from_str(&raw.post)
+        .map_err(|err| format!("Invalid {event_name}.post JSON: {err}"))?;
+    if post.id.is_empty() {
+        return Err(format!("Invalid {event_name} payload: missing post id"));
+    }
+    Ok(post)
+}
+
 fn parse_json_string_list(raw: Option<&str>) -> Vec<String> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
@@ -310,6 +349,36 @@ pub fn parse_websocket_message(raw: &str) -> Result<Option<ParsedWebSocketMessag
             let updated: RawUserUpdatedData = serde_json::from_value(envelope.data)
                 .map_err(|err| format!("Invalid user_updated payload: {err}"))?;
             WebSocketEvent::UserUpdated(updated.user)
+        }
+        "preference_changed" => {
+            let raw: RawPreferenceChangedData = serde_json::from_value(envelope.data)
+                .map_err(|err| format!("Invalid preference_changed payload: {err}"))?;
+            let pref: Preference = serde_json::from_str(&raw.preference)
+                .map_err(|err| format!("Invalid preference_changed.preference JSON: {err}"))?;
+            if pref.category.is_empty() && pref.name.is_empty() {
+                return Err("Invalid preference_changed payload: empty category and name".into());
+            }
+            WebSocketEvent::PreferenceChanged(pref)
+        }
+        "preferences_changed" => {
+            let raw: RawPreferencesBatchData = serde_json::from_value(envelope.data)
+                .map_err(|err| format!("Invalid preferences_changed payload: {err}"))?;
+            let prefs: Vec<Preference> = serde_json::from_str(&raw.preferences)
+                .map_err(|err| format!("Invalid preferences_changed.preferences JSON: {err}"))?;
+            WebSocketEvent::PreferencesChanged(prefs)
+        }
+        "preferences_deleted" => {
+            let raw: RawPreferencesBatchData = serde_json::from_value(envelope.data)
+                .map_err(|err| format!("Invalid preferences_deleted payload: {err}"))?;
+            let prefs: Vec<Preference> = serde_json::from_str(&raw.preferences)
+                .map_err(|err| format!("Invalid preferences_deleted.preferences JSON: {err}"))?;
+            WebSocketEvent::PreferencesDeleted(prefs)
+        }
+        "post_edited" => {
+            WebSocketEvent::PostEdited(parse_post_event_data("post_edited", envelope.data)?)
+        }
+        "post_deleted" => {
+            WebSocketEvent::PostDeleted(parse_post_event_data("post_deleted", envelope.data)?)
         }
         _ => WebSocketEvent::Other,
     };
@@ -582,5 +651,117 @@ mod tests {
 
         handle.shutdown();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn parse_websocket_message_handles_preference_events_and_malformed_payloads() {
+        let single_raw = r#"{"event":"preference_changed","seq":11,"data":{"preference":"{\"user_id\":\"u-me\",\"category\":\"flagged_post\",\"name\":\"p-10\",\"value\":\"true\"}"}}"#;
+        let single = parse_websocket_message(single_raw).unwrap().unwrap();
+        assert_eq!(single.seq, Some(11));
+        match single.event {
+            WebSocketEvent::PreferenceChanged(pref) => {
+                assert_eq!(pref.user_id, "u-me");
+                assert_eq!(pref.category, "flagged_post");
+                assert_eq!(pref.name, "p-10");
+                assert_eq!(pref.value, "true");
+            }
+            other => panic!("expected PreferenceChanged, got {other:?}"),
+        }
+
+        let batch_raw = r#"{"event":"preferences_changed","seq":12,"data":{"preferences":"[{\"user_id\":\"u-me\",\"category\":\"flagged_post\",\"name\":\"p-11\",\"value\":\"true\"},{\"user_id\":\"u-me\",\"category\":\"display_settings\",\"name\":\"use_military_time\",\"value\":\"true\"}]"}}"#;
+        let batch = parse_websocket_message(batch_raw).unwrap().unwrap();
+        assert_eq!(batch.seq, Some(12));
+        match batch.event {
+            WebSocketEvent::PreferencesChanged(prefs) => {
+                assert_eq!(prefs.len(), 2);
+                assert_eq!(prefs[0].name, "p-11");
+                assert_eq!(prefs[1].category, "display_settings");
+            }
+            other => panic!("expected PreferencesChanged, got {other:?}"),
+        }
+
+        let deleted_raw = r#"{"event":"preferences_deleted","seq":13,"data":{"preferences":"[{\"user_id\":\"u-me\",\"category\":\"flagged_post\",\"name\":\"p-10\",\"value\":\"true\"}]"}}"#;
+        let deleted = parse_websocket_message(deleted_raw).unwrap().unwrap();
+        assert_eq!(deleted.seq, Some(13));
+        match deleted.event {
+            WebSocketEvent::PreferencesDeleted(prefs) => {
+                assert_eq!(prefs.len(), 1);
+                assert_eq!(prefs[0].category, "flagged_post");
+                assert_eq!(prefs[0].name, "p-10");
+            }
+            other => panic!("expected PreferencesDeleted, got {other:?}"),
+        }
+
+        // Malformed / partial preference payloads must fail gracefully (Err) without panicking.
+        assert!(
+            parse_websocket_message(r#"{"event":"preference_changed","seq":14,"data":{}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_websocket_message(
+                r#"{"event":"preference_changed","seq":15,"data":{"preference":"{bad-json"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_websocket_message(
+                r#"{"event":"preference_changed","seq":16,"data":{"preference":"{}"}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_websocket_message(r#"{"event":"preferences_changed","seq":17,"data":{}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_websocket_message(
+                r#"{"event":"preferences_deleted","seq":18,"data":{"preferences":"not-json"}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_websocket_message_handles_post_edited_and_post_deleted_events() {
+        let edited_raw = r#"{"event":"post_edited","seq":20,"data":{"post":"{\"id\":\"p-20\",\"channel_id\":\"c-1\",\"user_id\":\"u-1\",\"message\":\"updated body\",\"edit_at\":1700000100000}"}}"#;
+        let edited = parse_websocket_message(edited_raw).unwrap().unwrap();
+        assert_eq!(edited.seq, Some(20));
+        match edited.event {
+            WebSocketEvent::PostEdited(post) => {
+                assert_eq!(post.id, "p-20");
+                assert_eq!(post.channel_id, "c-1");
+                assert_eq!(post.message, "updated body");
+                assert_eq!(post.edit_at, 1_700_000_100_000);
+            }
+            other => panic!("expected PostEdited, got {other:?}"),
+        }
+
+        let deleted_raw = r#"{"event":"post_deleted","seq":21,"data":{"post":"{\"id\":\"p-21\",\"channel_id\":\"c-1\",\"delete_at\":1700000200000}"}}"#;
+        let deleted = parse_websocket_message(deleted_raw).unwrap().unwrap();
+        assert_eq!(deleted.seq, Some(21));
+        match deleted.event {
+            WebSocketEvent::PostDeleted(post) => {
+                assert_eq!(post.id, "p-21");
+                assert_eq!(post.channel_id, "c-1");
+                assert_eq!(post.delete_at, 1_700_000_200_000);
+            }
+            other => panic!("expected PostDeleted, got {other:?}"),
+        }
+
+        // Malformed / partial post_edited & post_deleted payloads must fail gracefully.
+        assert!(parse_websocket_message(r#"{"event":"post_edited","seq":22,"data":{}}"#).is_err());
+        assert!(
+            parse_websocket_message(r#"{"event":"post_edited","seq":23,"data":{"post":"{bad"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_websocket_message(r#"{"event":"post_edited","seq":24,"data":{"post":"{}"}}"#)
+                .is_err()
+        );
+        assert!(parse_websocket_message(r#"{"event":"post_deleted","seq":25,"data":{}}"#).is_err());
+        assert!(
+            parse_websocket_message(r#"{"event":"post_deleted","seq":26,"data":{"post":"{}"}}"#)
+                .is_err()
+        );
     }
 }

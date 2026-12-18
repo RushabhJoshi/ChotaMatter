@@ -165,6 +165,61 @@ pub fn apply_saved_post_to_rhs_list(
     }
 }
 
+fn is_list_rhs_mode(mode: RhsMode) -> bool {
+    matches!(
+        mode,
+        RhsMode::SearchResults | RhsMode::RecentMentions | RhsMode::SavedMessages
+    )
+}
+
+/// Updates an existing post in an open list-style Right-Hand Sidebar view on `post_edited`.
+/// Preserves existing post metadata when the WebSocket payload omits it.
+pub fn apply_post_edited_to_rhs_list(
+    mode: RhsMode,
+    results: &mut [SearchResultItem],
+    edited_post: &Post,
+) -> bool {
+    if !is_list_rhs_mode(mode) {
+        return false;
+    }
+    let mut updated = false;
+    for item in results.iter_mut() {
+        if item.post.id == edited_post.id {
+            let preserved_metadata = item.post.metadata.take();
+            item.post = edited_post.clone();
+            if item.post.metadata.is_none() {
+                item.post.metadata = preserved_metadata;
+            }
+            updated = true;
+        }
+    }
+    updated
+}
+
+/// Removes a deleted post from an open list-style Right-Hand Sidebar view on `post_deleted`.
+pub fn apply_post_deleted_to_rhs_list(
+    mode: RhsMode,
+    results: &mut Vec<SearchResultItem>,
+    post_id: &str,
+) -> bool {
+    if !is_list_rhs_mode(mode) {
+        return false;
+    }
+    let before = results.len();
+    results.retain(|item| item.post.id != post_id);
+    results.len() != before
+}
+
+/// Incoming `posted` events never auto-insert into open Recent Mentions, Saved Messages,
+/// or Search Results lists (matching Mattermost Desktop).
+pub fn apply_posted_to_rhs_list(
+    _mode: RhsMode,
+    _results: &mut Vec<SearchResultItem>,
+    _post: &Post,
+) -> bool {
+    false
+}
+
 fn is_channel_wide_mention(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
@@ -2869,5 +2924,108 @@ mod tests {
         );
         let ids_final: Vec<&str> = saved_results.iter().map(|i| i.post.id.as_str()).collect();
         assert_eq!(ids_final, vec!["p2", "p1"]);
+    }
+
+    #[test]
+    fn rhs_list_live_sync_handles_post_edit_delete_and_non_insertion_on_posted() {
+        use super::{
+            RhsMode, SearchResultItem, apply_post_deleted_to_rhs_list,
+            apply_post_edited_to_rhs_list, apply_posted_to_rhs_list,
+        };
+
+        let make_item = |id: &str, msg: &str| SearchResultItem {
+            post: Post {
+                id: id.into(),
+                channel_id: "c1".into(),
+                message: msg.into(),
+                metadata: Some(crate::mattermost::PostMetadata {
+                    reactions: vec![crate::mattermost::Reaction {
+                        user_id: "u1".into(),
+                        post_id: id.into(),
+                        emoji_name: "thumbsup".into(),
+                        create_at: 1,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            matches: vec!["hello".into()],
+        };
+
+        for mode in [
+            RhsMode::RecentMentions,
+            RhsMode::SavedMessages,
+            RhsMode::SearchResults,
+        ] {
+            let mut results = vec![make_item("p1", "hello world"), make_item("p2", "second")];
+
+            // post_edited updates message and preserves existing metadata when WS payload omits it
+            let edited = Post {
+                id: "p1".into(),
+                channel_id: "c1".into(),
+                message: "hello edited".into(),
+                edit_at: 500,
+                metadata: None,
+                ..Default::default()
+            };
+            assert!(apply_post_edited_to_rhs_list(mode, &mut results, &edited));
+            assert_eq!(results[0].post.message, "hello edited");
+            assert_eq!(results[0].post.edit_at, 500);
+            assert_eq!(
+                results[0].post.metadata.as_ref().map(|m| m.reactions.len()),
+                Some(1)
+            );
+
+            // Editing a post not in the list returns false
+            let unrelated = Post {
+                id: "p99".into(),
+                ..Default::default()
+            };
+            assert!(!apply_post_edited_to_rhs_list(
+                mode,
+                &mut results,
+                &unrelated
+            ));
+
+            // posted never auto-inserts into RecentMentions (or any RHS list)
+            let new_post = Post {
+                id: "p3".into(),
+                channel_id: "c1".into(),
+                message: "@alice new mention".into(),
+                ..Default::default()
+            };
+            assert!(!apply_posted_to_rhs_list(mode, &mut results, &new_post));
+            assert_eq!(results.len(), 2);
+
+            // post_deleted removes the matching item
+            assert!(apply_post_deleted_to_rhs_list(mode, &mut results, "p1"));
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|i| i.post.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["p2"]
+            );
+            assert!(!apply_post_deleted_to_rhs_list(mode, &mut results, "p1"));
+        }
+
+        // Closed and Thread modes do not mutate search results
+        let mut closed_results = vec![make_item("p1", "hello")];
+        assert!(!apply_post_edited_to_rhs_list(
+            RhsMode::Closed,
+            &mut closed_results,
+            &Post {
+                id: "p1".into(),
+                message: "changed".into(),
+                ..Default::default()
+            }
+        ));
+        assert!(!apply_post_deleted_to_rhs_list(
+            RhsMode::Thread,
+            &mut closed_results,
+            "p1"
+        ));
+        assert_eq!(closed_results[0].post.message, "hello");
+        assert_eq!(closed_results.len(), 1);
     }
 }
