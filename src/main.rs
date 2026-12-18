@@ -60,6 +60,11 @@ fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_
     }
 }
 
+struct PendingJump {
+    channel_id: String,
+    thread_root_id: Option<String>,
+}
+
 pub(crate) struct LoginApp {
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
@@ -94,8 +99,7 @@ pub(crate) struct LoginApp {
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
     pub(crate) active_thread: Option<chat::ActiveThreadState>,
-    pending_channel_select: Option<String>,
-    pending_thread_root_id: Option<String>,
+    pending_jump: Option<PendingJump>,
     pub(crate) channel_composer: composer::ComposerState,
     pub(crate) thread_composer: composer::ComposerState,
     pub(crate) channel_composer_key: Option<String>,
@@ -291,8 +295,7 @@ impl LoginApp {
             message_scroller,
             thread_scroller: ScrollHandle::new(),
             active_thread: None,
-            pending_channel_select: None,
-            pending_thread_root_id: None,
+            pending_jump: None,
             channel_composer,
             thread_composer,
             channel_composer_key: None,
@@ -479,74 +482,65 @@ impl LoginApp {
             websocket::WebSocketEvent::PreferencesDeleted(prefs) => {
                 self.handle_preference_sync(prefs, true)
             }
-            websocket::WebSocketEvent::PostEdited(edited_post) => {
-                let mut updated_active_channel = false;
-                let mut changed = false;
-                let active_channel = self.selected_channel_id.clone();
-                for (ch_id, cache) in &mut self.chat_caches {
-                    if chat::apply_post_edited_to_cache(cache, &edited_post) {
-                        changed = true;
-                        if active_channel.as_deref() == Some(ch_id.as_str()) {
-                            updated_active_channel = true;
-                        }
-                    }
-                }
-                if let Some(thread) = self.active_thread.as_mut()
-                    && chat::apply_post_edited_to_thread(thread, &edited_post)
-                {
-                    changed = true;
-                }
-                if search::apply_post_edited_to_rhs_list(
-                    self.search.mode,
-                    &mut self.search.results,
-                    &edited_post,
-                ) {
-                    changed = true;
-                }
-                if updated_active_channel {
-                    self.rebuild_active_timeline(true, cx);
-                }
-                changed
-            }
-            websocket::WebSocketEvent::PostDeleted(deleted_post) => {
-                let mut updated_active_channel = false;
-                let mut changed = false;
-                let active_channel = self.selected_channel_id.clone();
-                for (ch_id, cache) in &mut self.chat_caches {
-                    if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
-                        changed = true;
-                        if active_channel.as_deref() == Some(ch_id.as_str()) {
-                            updated_active_channel = true;
-                        }
-                    }
-                }
-                if let Some(thread) = self.active_thread.as_mut()
-                    && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
-                {
-                    changed = true;
-                }
-                if search::apply_post_deleted_to_rhs_list(
-                    self.search.mode,
-                    &mut self.search.results,
-                    &deleted_post.id,
-                ) {
-                    changed = true;
-                }
-                if updated_active_channel {
-                    self.rebuild_active_timeline(true, cx);
-                }
-                changed
-            }
+            websocket::WebSocketEvent::PostEdited(edited_post) => self
+                .apply_post_mutation_across_views(
+                    |cache| chat::apply_post_edited_to_cache(cache, &edited_post),
+                    |thread| chat::apply_post_edited_to_thread(thread, &edited_post),
+                    |mode, results| {
+                        search::apply_post_edited_to_rhs_list(mode, results, &edited_post)
+                    },
+                    cx,
+                ),
+            websocket::WebSocketEvent::PostDeleted(deleted_post) => self
+                .apply_post_mutation_across_views(
+                    |cache| chat::apply_post_deleted_to_cache(cache, &deleted_post.id),
+                    |thread| chat::apply_post_deleted_to_thread(thread, &deleted_post.id),
+                    |mode, results| {
+                        search::apply_post_deleted_to_rhs_list(mode, results, &deleted_post.id)
+                    },
+                    cx,
+                ),
             websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
         }
+    }
+
+    fn apply_post_mutation_across_views(
+        &mut self,
+        update_cache: impl Fn(&mut chat::ChannelChatCache) -> bool,
+        update_thread: impl Fn(&mut chat::ActiveThreadState) -> bool,
+        update_rhs: impl Fn(search::RhsMode, &mut Vec<search::SearchResultItem>) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut updated_active_channel = false;
+        let mut changed = false;
+        let active_channel = self.selected_channel_id.clone();
+        for (ch_id, cache) in &mut self.chat_caches {
+            if update_cache(cache) {
+                changed = true;
+                if active_channel.as_deref() == Some(ch_id.as_str()) {
+                    updated_active_channel = true;
+                }
+            }
+        }
+        if let Some(thread) = self.active_thread.as_mut()
+            && update_thread(thread)
+        {
+            changed = true;
+        }
+        if update_rhs(self.search.mode, &mut self.search.results) {
+            changed = true;
+        }
+        if updated_active_channel {
+            self.rebuild_active_timeline(true, cx);
+        }
+        changed
     }
 
     fn handle_preference_sync(&mut self, prefs: Vec<Preference>, deleted: bool) -> bool {
         let mut cached_posts = HashMap::new();
         if !deleted && self.search.mode == search::RhsMode::SavedMessages {
             for pref in &prefs {
-                if pref.category == "flagged_post"
-                    && pref.value == "true"
+                if pref.is_flagged_post_saved()
                     && let Some(post) = self.find_post(&pref.name).cloned().or_else(|| {
                         self.search
                             .results
@@ -906,49 +900,15 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.search.request_seq != req_seq
-                    || this.search.mode != search::RhsMode::RecentMentions
-                {
-                    return;
-                }
-                this.search.is_loading = false;
-                match result {
-                    Ok(mut payload) => {
-                        let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
-                        let post_list = payload.post_list;
-                        let returned_count = post_list.order.len();
-                        let mut new_items = Vec::with_capacity(returned_count);
-                        for post_id in &post_list.order {
-                            if let Some(post) = post_list.posts.get(post_id) {
-                                let matches =
-                                    post_list.matches.get(post_id).cloned().unwrap_or_default();
-                                new_items.push(search::SearchResultItem {
-                                    post: post.clone(),
-                                    matches,
-                                });
-                            }
-                        }
-                        let missing_channels: Vec<String> = new_items
-                            .iter()
-                            .map(|item| item.post.channel_id.clone())
-                            .collect();
-                        if page == 0 {
-                            this.search.results = new_items;
-                        } else {
-                            this.search.results.extend(new_items);
-                        }
-                        this.search.has_more = returned_count
-                            >= mattermost::PostSearchRequest::RECENT_MENTIONS_PER_PAGE;
-                        this.search.error = None;
-                        this.ensure_channels_loaded(missing_channels, cx);
-                    }
-                    Err(err) => {
-                        this.search.error = Some(err.into());
-                    }
-                }
-                cx.notify();
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::RecentMentions,
+                    None,
+                    page,
+                    Some(mattermost::PostSearchRequest::RECENT_MENTIONS_PER_PAGE),
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -993,44 +953,74 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.search.request_seq != req_seq
-                    || this.search.mode != search::RhsMode::SavedMessages
-                {
-                    return;
-                }
-                this.search.is_loading = false;
-                match result {
-                    Ok(mut payload) => {
-                        let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
-                        let post_list = payload.post_list;
-                        let mut new_items = Vec::with_capacity(post_list.order.len());
-                        for post_id in &post_list.order {
-                            if let Some(post) = post_list.posts.get(post_id) {
-                                new_items.push(search::SearchResultItem {
-                                    post: post.clone(),
-                                    matches: Vec::new(),
-                                });
-                            }
-                        }
-                        let missing_channels: Vec<String> = new_items
-                            .iter()
-                            .map(|item| item.post.channel_id.clone())
-                            .collect();
-                        this.search.results = new_items;
-                        this.search.has_more = false;
-                        this.search.error = None;
-                        this.ensure_channels_loaded(missing_channels, cx);
-                    }
-                    Err(err) => {
-                        this.search.error = Some(err.into());
-                    }
-                }
-                cx.notify();
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::SavedMessages,
+                    None,
+                    0,
+                    None,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
+    }
+
+    fn apply_rhs_post_list_payload(
+        &mut self,
+        req_seq: u64,
+        expected_mode: search::RhsMode,
+        expected_query: Option<&str>,
+        page: usize,
+        page_size: Option<usize>,
+        result: Result<mattermost::PostSearchPayload, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.request_seq != req_seq || self.search.mode != expected_mode {
+            return;
+        }
+        if let Some(query) = expected_query
+            && self.search.last_submitted_query.as_deref() != Some(query)
+        {
+            return;
+        }
+        self.search.is_loading = false;
+        match result {
+            Ok(mut payload) => {
+                let users = std::mem::take(&mut payload.users);
+                self.merge_users(users, cx);
+                self.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                let post_list = payload.post_list;
+                let returned_count = post_list.order.len();
+                let mut new_items = Vec::with_capacity(returned_count);
+                for post_id in &post_list.order {
+                    if let Some(post) = post_list.posts.get(post_id) {
+                        let matches = post_list.matches.get(post_id).cloned().unwrap_or_default();
+                        new_items.push(search::SearchResultItem {
+                            post: post.clone(),
+                            matches,
+                        });
+                    }
+                }
+                let missing_channels: Vec<String> = new_items
+                    .iter()
+                    .map(|item| item.post.channel_id.clone())
+                    .collect();
+                if page == 0 {
+                    self.search.results = new_items;
+                } else {
+                    self.search.results.extend(new_items);
+                }
+                self.search.has_more = page_size.is_some_and(|size| returned_count >= size);
+                self.search.error = None;
+                self.ensure_channels_loaded(missing_channels, cx);
+            }
+            Err(err) => {
+                self.search.error = Some(err.into());
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
@@ -1182,49 +1172,15 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.search.request_seq != req_seq
-                    || this.search.mode != search::RhsMode::SearchResults
-                    || this.search.last_submitted_query.as_deref() != Some(terms.as_str())
-                {
-                    return;
-                }
-                this.search.is_loading = false;
-                match result {
-                    Ok(mut payload) => {
-                        let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
-                        let post_list = payload.post_list;
-                        let returned_count = post_list.order.len();
-                        let mut new_items = Vec::with_capacity(returned_count);
-                        for post_id in &post_list.order {
-                            if let Some(post) = post_list.posts.get(post_id) {
-                                let matches =
-                                    post_list.matches.get(post_id).cloned().unwrap_or_default();
-                                new_items.push(search::SearchResultItem {
-                                    post: post.clone(),
-                                    matches,
-                                });
-                            }
-                        }
-                        let missing_channels: Vec<String> = new_items
-                            .iter()
-                            .map(|item| item.post.channel_id.clone())
-                            .collect();
-                        if page == 0 {
-                            this.search.results = new_items;
-                        } else {
-                            this.search.results.extend(new_items);
-                        }
-                        this.search.has_more = returned_count >= search::SEARCH_PAGE_SIZE;
-                        this.search.error = None;
-                        this.ensure_channels_loaded(missing_channels, cx);
-                    }
-                    Err(err) => {
-                        this.search.error = Some(err.into());
-                    }
-                }
-                cx.notify();
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::SearchResults,
+                    Some(terms.as_str()),
+                    page,
+                    Some(search::SEARCH_PAGE_SIZE),
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1335,8 +1291,10 @@ impl LoginApp {
 
         if let Some(team_id) = plan.switch_to_team_id {
             self.switch_team(team_id, cx);
-            self.pending_channel_select = plan.select_channel_id;
-            self.pending_thread_root_id = plan.open_thread_root_id;
+            self.pending_jump = plan.select_channel_id.map(|channel_id| PendingJump {
+                channel_id,
+                thread_root_id: plan.open_thread_root_id,
+            });
         } else {
             if let Some(channel_id) = plan.select_channel_id {
                 self.select_channel(channel_id, cx);
@@ -1509,8 +1467,7 @@ impl LoginApp {
         }
         self.active_team_id = Some(team_id);
         self.selected_channel_id = None;
-        self.pending_channel_select = None;
-        self.pending_thread_root_id = None;
+        self.pending_jump = None;
         self.apply_rhs_transition(search::RhsAction::SwitchTeam, None, cx);
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -1554,13 +1511,11 @@ impl LoginApp {
                         for ch in &sidebar.channels {
                             this.channels_by_id.insert(ch.id.clone(), ch.clone());
                         }
-                        let pending_channel = this.pending_channel_select.take();
-                        let pending_thread = this.pending_thread_root_id.take();
-                        if let Some(pending_ch_id) = pending_channel {
+                        if let Some(pending) = this.pending_jump.take() {
                             this.sidebar_data = Some(sidebar);
-                            this.select_channel(pending_ch_id.clone(), cx);
-                            if let Some(root_id) = pending_thread {
-                                this.open_thread_in_channel(pending_ch_id, root_id, None, cx);
+                            this.select_channel(pending.channel_id.clone(), cx);
+                            if let Some(root_id) = pending.thread_root_id {
+                                this.open_thread_in_channel(pending.channel_id, root_id, None, cx);
                             } else {
                                 this.show_toast("Jumped to channel", false, cx);
                             }
@@ -3304,8 +3259,7 @@ impl LoginApp {
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
-        self.pending_channel_select = None;
-        self.pending_thread_root_id = None;
+        self.pending_jump = None;
         self.search.mode = search::RhsMode::Closed;
         self.search.dropdown_open = false;
         self.channel_composer_key = None;
@@ -3581,7 +3535,7 @@ impl LoginApp {
         let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
         let removed_from_rhs = if was_saved {
             self.preferences
-                .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                .retain(|p| !(p.is_flagged_post() && p.name == post_id));
             search::apply_saved_post_to_rhs_list(
                 self.search.mode,
                 &mut self.search.results,
@@ -3591,12 +3545,8 @@ impl LoginApp {
                 None,
             )
         } else {
-            self.preferences.push(Preference {
-                user_id: session.user.id.clone(),
-                category: "flagged_post".to_string(),
-                name: post_id.clone(),
-                value: "true".to_string(),
-            });
+            self.preferences
+                .push(Preference::flagged_post(&session.user.id, &post_id));
             let post_for_rhs = self
                 .find_post(&post_id)
                 .or_else(|| {
@@ -3645,16 +3595,13 @@ impl LoginApp {
                 }
                 Err(err) => {
                     if was_saved {
-                        this.preferences.push(Preference {
-                            user_id: this
-                                .session
+                        this.preferences.push(Preference::flagged_post(
+                            this.session
                                 .as_ref()
-                                .map(|s| s.user.id.clone())
+                                .map(|s| s.user.id.as_str())
                                 .unwrap_or_default(),
-                            category: "flagged_post".to_string(),
-                            name: post_id.clone(),
-                            value: "true".to_string(),
-                        });
+                            &post_id,
+                        ));
                         if let Some((idx, item)) = removed_from_rhs {
                             search::apply_saved_post_to_rhs_list(
                                 this.search.mode,
@@ -3667,7 +3614,7 @@ impl LoginApp {
                         }
                     } else {
                         this.preferences
-                            .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                            .retain(|p| !(p.is_flagged_post() && p.name == post_id));
                         search::apply_saved_post_to_rhs_list(
                             this.search.mode,
                             &mut this.search.results,
@@ -5273,7 +5220,7 @@ fn apply_preference_sync_events(
             if preferences.len() != before_prefs {
                 changed = true;
             }
-            if pref.category == "flagged_post"
+            if pref.is_flagged_post()
                 && search::apply_saved_post_to_rhs_list(
                     rhs_mode,
                     rhs_results,
@@ -5301,8 +5248,8 @@ fn apply_preference_sync_events(
                 changed = true;
             }
 
-            if pref.category == "flagged_post" {
-                let is_saved = pref.value == "true";
+            if pref.is_flagged_post() {
+                let is_saved = pref.is_flagged_post_saved();
                 let cached_post = if is_saved {
                     lookup_cached_post(&pref.name)
                 } else {

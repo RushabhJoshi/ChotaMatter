@@ -295,11 +295,7 @@ fn apply_post_edited_in_map(posts_by_id: &mut HashMap<String, Post>, edited_post
     let Some(existing) = posts_by_id.get_mut(&edited_post.id) else {
         return false;
     };
-    let preserved_metadata = existing.metadata.take();
-    *existing = edited_post.clone();
-    if existing.metadata.is_none() {
-        existing.metadata = preserved_metadata;
-    }
+    crate::mattermost::merge_edited_post(existing, edited_post);
     true
 }
 
