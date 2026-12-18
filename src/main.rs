@@ -83,6 +83,8 @@ pub(crate) struct LoginApp {
     pub(crate) filter_query: String,
     pub(crate) unread_only: bool,
     pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
+    pub(crate) channels_by_id: HashMap<String, mattermost::Channel>,
+    pub(crate) in_flight_channel_fetches: HashSet<String>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) avatars: HashMap<String, AvatarState>,
     pub(crate) file_previews: HashMap<String, AvatarState>,
@@ -92,6 +94,8 @@ pub(crate) struct LoginApp {
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
     pub(crate) active_thread: Option<chat::ActiveThreadState>,
+    pending_channel_select: Option<String>,
+    pending_thread_root_id: Option<String>,
     pub(crate) channel_composer: composer::ComposerState,
     pub(crate) thread_composer: composer::ComposerState,
     pub(crate) channel_composer_key: Option<String>,
@@ -276,6 +280,8 @@ impl LoginApp {
             filter_query: String::new(),
             unread_only: false,
             chat_caches: HashMap::new(),
+            channels_by_id: HashMap::new(),
+            in_flight_channel_fetches: HashSet::new(),
             users_by_id: HashMap::new(),
             avatars: HashMap::new(),
             file_previews: HashMap::new(),
@@ -285,6 +291,8 @@ impl LoginApp {
             message_scroller,
             thread_scroller: ScrollHandle::new(),
             active_thread: None,
+            pending_channel_select: None,
+            pending_thread_root_id: None,
             channel_composer,
             thread_composer,
             channel_composer_key: None,
@@ -822,6 +830,10 @@ impl LoginApp {
                                 });
                             }
                         }
+                        let missing_channels: Vec<String> = new_items
+                            .iter()
+                            .map(|item| item.post.channel_id.clone())
+                            .collect();
                         if page == 0 {
                             this.search.results = new_items;
                         } else {
@@ -830,6 +842,7 @@ impl LoginApp {
                         this.search.has_more = returned_count
                             >= mattermost::PostSearchRequest::RECENT_MENTIONS_PER_PAGE;
                         this.search.error = None;
+                        this.ensure_channels_loaded(missing_channels, cx);
                     }
                     Err(err) => {
                         this.search.error = Some(err.into());
@@ -901,9 +914,14 @@ impl LoginApp {
                                 });
                             }
                         }
+                        let missing_channels: Vec<String> = new_items
+                            .iter()
+                            .map(|item| item.post.channel_id.clone())
+                            .collect();
                         this.search.results = new_items;
                         this.search.has_more = false;
                         this.search.error = None;
+                        this.ensure_channels_loaded(missing_channels, cx);
                     }
                     Err(err) => {
                         this.search.error = Some(err.into());
@@ -1089,6 +1107,10 @@ impl LoginApp {
                                 });
                             }
                         }
+                        let missing_channels: Vec<String> = new_items
+                            .iter()
+                            .map(|item| item.post.channel_id.clone())
+                            .collect();
                         if page == 0 {
                             this.search.results = new_items;
                         } else {
@@ -1096,6 +1118,7 @@ impl LoginApp {
                         }
                         this.search.has_more = returned_count >= search::SEARCH_PAGE_SIZE;
                         this.search.error = None;
+                        this.ensure_channels_loaded(missing_channels, cx);
                     }
                     Err(err) => {
                         this.search.error = Some(err.into());
@@ -1107,22 +1130,134 @@ impl LoginApp {
         .detach();
     }
 
+    pub(crate) fn resolve_channel(&self, channel_id: &str) -> Option<&mattermost::Channel> {
+        self.sidebar_data
+            .as_ref()
+            .and_then(|data| data.channels.iter().find(|c| c.id == channel_id))
+            .or_else(|| self.channels_by_id.get(channel_id))
+    }
+
+    pub(crate) fn ensure_channels_loaded(
+        &mut self,
+        channel_ids: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for channel_id in channel_ids {
+            if channel_id.is_empty() || !seen.insert(channel_id.clone()) {
+                continue;
+            }
+            if self.resolve_channel(&channel_id).is_some()
+                || self.in_flight_channel_fetches.contains(&channel_id)
+            {
+                continue;
+            }
+            self.in_flight_channel_fetches.insert(channel_id.clone());
+            missing.push(channel_id);
+        }
+
+        if missing.is_empty() {
+            return;
+        }
+
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        cx.spawn(async move |this, cx| {
+            let missing_for_bg = missing.clone();
+            let (fetched_channels, fetched_users) =
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut channels = Vec::new();
+                        let mut dm_user_ids = Vec::new();
+                        for cid in missing_for_bg {
+                            if let Ok(ch) = mattermost::fetch_channel(&session, &cid) {
+                                if ch.channel_type == "D"
+                                    && let Some(teammate_id) =
+                                        mattermost::get_user_id_from_channel_name(
+                                            &session.user.id,
+                                            &ch.name,
+                                        )
+                                    && !known_user_ids.contains(&teammate_id)
+                                {
+                                    dm_user_ids.push(teammate_id);
+                                }
+                                channels.push(ch);
+                            }
+                        }
+                        let users = if dm_user_ids.is_empty() {
+                            HashMap::new()
+                        } else {
+                            mattermost::fetch_users_by_ids(&session, &dm_user_ids)
+                        };
+                        (channels, users)
+                    })
+                    .await;
+
+            let _ = this.update(cx, |this, cx| {
+                for cid in &missing {
+                    this.in_flight_channel_fetches.remove(cid);
+                }
+                let updated = !fetched_channels.is_empty() || !fetched_users.is_empty();
+                for ch in fetched_channels {
+                    this.channels_by_id.insert(ch.id.clone(), ch);
+                }
+                if !fetched_users.is_empty() {
+                    this.merge_users(fetched_users, cx);
+                }
+                if updated {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn jump_to_search_result(
         &mut self,
         post: mattermost::Post,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let channel_id = post.channel_id.clone();
-        if self.selected_channel_id.as_deref() != Some(channel_id.as_str()) {
-            self.select_channel(channel_id, cx);
-        }
-        if !post.root_id.is_empty() {
-            self.open_thread(post.root_id, window, cx);
+        let channel_team_id = self
+            .resolve_channel(&post.channel_id)
+            .map(|ch| ch.team_id.clone());
+        let plan = search::plan_rhs_jump(
+            &post,
+            channel_team_id.as_deref(),
+            self.active_team_id.as_deref(),
+            self.selected_channel_id.as_deref(),
+            self.search.mode,
+        );
+
+        if let Some(team_id) = plan.switch_to_team_id {
+            self.switch_team(team_id, cx);
+            self.pending_channel_select = plan.select_channel_id;
+            self.pending_thread_root_id = plan.open_thread_root_id;
         } else {
-            self.show_toast("Jumped to channel", false, cx);
+            if let Some(channel_id) = plan.select_channel_id {
+                self.select_channel(channel_id, cx);
+            }
+            if let Some(root_id) = plan.open_thread_root_id {
+                self.open_thread_in_channel(post.channel_id, root_id, window, cx);
+            } else {
+                self.show_toast("Jumped to channel", false, cx);
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn reply_to_search_result(
+        &mut self,
+        post: mattermost::Post,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let plan = search::plan_rhs_reply(&post, self.search.mode);
+        self.open_thread_in_channel(plan.thread_channel_id, plan.thread_root_post_id, window, cx);
     }
 
     fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1274,6 +1409,8 @@ impl LoginApp {
         }
         self.active_team_id = Some(team_id);
         self.selected_channel_id = None;
+        self.pending_channel_select = None;
+        self.pending_thread_root_id = None;
         self.apply_rhs_transition(search::RhsAction::SwitchTeam, None, cx);
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -1314,22 +1451,37 @@ impl LoginApp {
                                 .map(|(k, v)| (k.clone(), v.clone())),
                             cx,
                         );
-                        let keep_selected = this
-                            .selected_channel_id
-                            .as_ref()
-                            .is_some_and(|id| sidebar.channels.iter().any(|c| &c.id == id));
-                        let display = this.display_settings();
-                        let picked = if !keep_selected && let Some(session) = &this.session {
-                            Self::pick_initial_channel(&sidebar, session, &display)
+                        for ch in &sidebar.channels {
+                            this.channels_by_id.insert(ch.id.clone(), ch.clone());
+                        }
+                        let pending_channel = this.pending_channel_select.take();
+                        let pending_thread = this.pending_thread_root_id.take();
+                        if let Some(pending_ch_id) = pending_channel {
+                            this.sidebar_data = Some(sidebar);
+                            this.select_channel(pending_ch_id.clone(), cx);
+                            if let Some(root_id) = pending_thread {
+                                this.open_thread_in_channel(pending_ch_id, root_id, None, cx);
+                            } else {
+                                this.show_toast("Jumped to channel", false, cx);
+                            }
                         } else {
-                            None
-                        };
-                        this.sidebar_data = Some(sidebar);
-                        if let Some(ch_id) = picked {
-                            this.select_channel(ch_id, cx);
-                        } else if !keep_selected {
-                            this.selected_channel_id = None;
-                            this.rebuild_active_timeline(false, cx);
+                            let keep_selected = this
+                                .selected_channel_id
+                                .as_ref()
+                                .is_some_and(|id| sidebar.channels.iter().any(|c| &c.id == id));
+                            let display = this.display_settings();
+                            let picked = if !keep_selected && let Some(session) = &this.session {
+                                Self::pick_initial_channel(&sidebar, session, &display)
+                            } else {
+                                None
+                            };
+                            this.sidebar_data = Some(sidebar);
+                            if let Some(ch_id) = picked {
+                                this.select_channel(ch_id, cx);
+                            } else if !keep_selected {
+                                this.selected_channel_id = None;
+                                this.rebuild_active_timeline(false, cx);
+                            }
                         }
                     }
                     Err(err) => {
@@ -2138,6 +2290,16 @@ impl LoginApp {
         let Some(channel_id) = self.selected_channel_id.clone() else {
             return;
         };
+        self.open_thread_in_channel(channel_id, root_post_id, window, cx);
+    }
+
+    pub(crate) fn open_thread_in_channel(
+        &mut self,
+        channel_id: String,
+        root_post_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -3032,6 +3194,8 @@ impl LoginApp {
         self.sidebar_error = None;
         self.selected_channel_id = None;
         self.chat_caches.clear();
+        self.channels_by_id.clear();
+        self.in_flight_channel_fetches.clear();
         self.users_by_id.clear();
         self.avatars.clear();
         self.file_previews.clear();
@@ -3040,6 +3204,8 @@ impl LoginApp {
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
+        self.pending_channel_select = None;
+        self.pending_thread_root_id = None;
         self.search.mode = search::RhsMode::Closed;
         self.search.dropdown_open = false;
         self.channel_composer_key = None;

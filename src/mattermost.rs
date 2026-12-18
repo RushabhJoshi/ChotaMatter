@@ -188,7 +188,7 @@ struct ApiErrorBody {
     message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Team {
     pub id: String,
     #[serde(default)]
@@ -230,17 +230,21 @@ impl Team {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Channel {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub team_id: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub channel_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub header: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub purpose: String,
     #[serde(default)]
     pub create_at: i64,
@@ -1399,6 +1403,14 @@ pub fn fetch_users_by_usernames(
         }
     }
     users
+}
+
+pub fn channel_path(channel_id: &str) -> String {
+    format!("/api/v4/channels/{channel_id}")
+}
+
+pub fn fetch_channel(session: &LoginSuccess, channel_id: &str) -> Result<Channel, String> {
+    auth_get_json(session, &channel_path(channel_id))
 }
 
 pub fn fetch_channel_stats(
@@ -5046,6 +5058,46 @@ mod tests {
             post_list.matches.get("p1"),
             Some(&vec!["@alice".to_string(), "deploy".to_string()])
         );
+    }
+
+    #[test]
+    fn on_demand_channel_metadata_endpoint_and_json_parsing() {
+        assert_eq!(
+            channel_path("ch-other-team"),
+            "/api/v4/channels/ch-other-team"
+        );
+
+        let channel_json = r#"{
+            "id": "ch-other-team",
+            "team_id": "team-2",
+            "type": "P",
+            "display_name": "Release Ops",
+            "name": "release-ops",
+            "header": null,
+            "purpose": null,
+            "create_at": 1700000000000,
+            "last_post_at": 1700000001000,
+            "delete_at": 0
+        }"#;
+        let ch: Channel = serde_json::from_str(channel_json).unwrap();
+        assert_eq!(ch.id, "ch-other-team");
+        assert_eq!(ch.team_id, "team-2");
+        assert_eq!(ch.channel_type, "P");
+        assert_eq!(ch.display_name, "Release Ops");
+        assert_eq!(ch.name, "release-ops");
+
+        let dm_json = r#"{
+            "id": "dm-1",
+            "team_id": null,
+            "type": "D",
+            "display_name": "",
+            "name": "u1__u2"
+        }"#;
+        let dm: Channel = serde_json::from_str(dm_json).unwrap();
+        assert_eq!(dm.id, "dm-1");
+        assert_eq!(dm.team_id, "");
+        assert_eq!(dm.channel_type, "D");
+        assert_eq!(dm.name, "u1__u2");
     }
 
     #[test]
