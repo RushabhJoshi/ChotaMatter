@@ -1237,12 +1237,15 @@ impl LoginApp {
     }
 
     pub(crate) fn sidebar_settings(&self) -> settings::SidebarSettings {
-        settings::SidebarSettings::resolve(&self.preferences)
+        settings::SidebarSettings::resolve(&self.preferences, &self.server_client_config)
     }
 
     fn sync_display_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
+        }
+        if self.sidebar_settings().show_unread_section {
+            self.unread_only = false;
         }
         self.rebuild_active_timeline(true, cx);
         cx.notify();

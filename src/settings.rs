@@ -17,7 +17,8 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::{
-    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference, visible_dm_limit,
+    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference,
+    resolve_group_unread_channels, visible_dm_limit,
 };
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
@@ -35,6 +36,7 @@ pub const PREF_ONE_CLICK_REACTIONS_ENABLED: &str = "one_click_reactions_enabled"
 pub const PREF_RENDER_EMOTICONS_AS_EMOJI: &str = "render_emoticons_as_emoji";
 
 pub const SIDEBAR_SETTINGS_CATEGORY: &str = "sidebar_settings";
+pub const PREF_SHOW_UNREAD_SECTION: &str = "show_unread_section";
 pub const PREF_LIMIT_VISIBLE_DMS_GMS: &str = "limit_visible_dms_gms";
 pub const STANDARD_DM_LIMITS: [usize; 4] = [10, 15, 20, 40];
 pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
@@ -63,6 +65,7 @@ pub enum DisplaySection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSection {
+    GroupUnreadChannels,
     LimitVisibleDmsGms,
 }
 
@@ -492,13 +495,23 @@ impl DisplaySettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarSettings {
+    pub show_unread_section: bool,
     pub limit_visible_dms_gms: usize,
 }
 
 impl SidebarSettings {
-    pub fn resolve(preferences: &[Preference]) -> Self {
+    pub fn resolve(preferences: &[Preference], config: &ServerClientConfig) -> Self {
         Self {
+            show_unread_section: resolve_group_unread_channels(preferences, config),
             limit_visible_dms_gms: visible_dm_limit(preferences),
+        }
+    }
+
+    pub fn group_unread_channels_summary(&self) -> &'static str {
+        if self.show_unread_section {
+            "On"
+        } else {
+            "Off"
         }
     }
 
@@ -659,18 +672,26 @@ impl DisplaySectionDraft {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarSectionDraft {
+    GroupUnreadChannels(bool),
     LimitVisibleDmsGms(usize),
 }
 
 impl SidebarSectionDraft {
     pub fn section(&self) -> SidebarSection {
         match self {
+            Self::GroupUnreadChannels(_) => SidebarSection::GroupUnreadChannels,
             Self::LimitVisibleDmsGms(_) => SidebarSection::LimitVisibleDmsGms,
         }
     }
 
     pub fn to_preferences(&self, user_id: &str) -> Vec<Preference> {
         match self {
+            Self::GroupUnreadChannels(enabled) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: SIDEBAR_SETTINGS_CATEGORY.to_string(),
+                name: PREF_SHOW_UNREAD_SECTION.to_string(),
+                value: if *enabled { "true" } else { "false" }.to_string(),
+            }],
             Self::LimitVisibleDmsGms(limit) => vec![Preference {
                 user_id: user_id.to_string(),
                 category: SIDEBAR_SETTINGS_CATEGORY.to_string(),
@@ -885,6 +906,9 @@ impl UserSettingsModalState {
             return false;
         }
         let draft = match section {
+            SidebarSection::GroupUnreadChannels => {
+                SidebarSectionDraft::GroupUnreadChannels(resolved.show_unread_section)
+            }
             SidebarSection::LimitVisibleDmsGms => {
                 SidebarSectionDraft::LimitVisibleDmsGms(resolved.limit_visible_dms_gms)
             }
@@ -1246,6 +1270,7 @@ fn render_sidebar_setting_section(
 ) -> AnyElement {
     let is_expanded = modal.expanded_sidebar_section == Some(section);
     let key = match section {
+        SidebarSection::GroupUnreadChannels => "group-unread-channels",
         SidebarSection::LimitVisibleDmsGms => "limit-visible-dms-gms",
     };
 
@@ -2119,11 +2144,43 @@ pub fn render_user_settings_modal(
                                             UserSettingsTab::Display => sections,
                                             UserSettingsTab::Sidebar => {
                                                 let sidebar = app.sidebar_settings();
+                                                let selected_group_unreads = match modal.sidebar_draft {
+                                                    Some(SidebarSectionDraft::GroupUnreadChannels(
+                                                        v,
+                                                    )) => v,
+                                                    _ => sidebar.show_unread_section,
+                                                };
+                                                let group_unreads_options = vec![
+                                                    render_radio_option(
+                                                        "settings-group-unreads-on",
+                                                        "On",
+                                                        selected_group_unreads,
+                                                        |this, cx| {
+                                                            this.update_sidebar_settings_draft(
+                                                                SidebarSectionDraft::GroupUnreadChannels(true),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    ),
+                                                    render_radio_option(
+                                                        "settings-group-unreads-off",
+                                                        "Off",
+                                                        !selected_group_unreads,
+                                                        |this, cx| {
+                                                            this.update_sidebar_settings_draft(
+                                                                SidebarSectionDraft::GroupUnreadChannels(false),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    ),
+                                                ];
                                                 let selected_limit = match modal.sidebar_draft {
                                                     Some(SidebarSectionDraft::LimitVisibleDmsGms(
                                                         v,
                                                     )) => v,
-                                                    None => sidebar.limit_visible_dms_gms,
+                                                    _ => sidebar.limit_visible_dms_gms,
                                                 };
                                                 let dm_limit_options = sidebar
                                                     .limit_visible_dms_gms_options()
@@ -2143,15 +2200,26 @@ pub fn render_user_settings_modal(
                                                         )
                                                     })
                                                     .collect();
-                                                vec![render_sidebar_setting_section(
-                                                    SidebarSection::LimitVisibleDmsGms,
-                                                    "Number of direct messages to show",
-                                                    &sidebar.limit_visible_dms_gms_summary(),
-                                                    "",
-                                                    modal,
-                                                    dm_limit_options,
-                                                    cx,
-                                                )]
+                                                vec![
+                                                    render_sidebar_setting_section(
+                                                        SidebarSection::GroupUnreadChannels,
+                                                        "Group unread channels separately",
+                                                        sidebar.group_unread_channels_summary(),
+                                                        "When enabled, all unread channels and direct messages will be grouped together in the sidebar.",
+                                                        modal,
+                                                        group_unreads_options,
+                                                        cx,
+                                                    ),
+                                                    render_sidebar_setting_section(
+                                                        SidebarSection::LimitVisibleDmsGms,
+                                                        "Number of direct messages to show",
+                                                        &sidebar.limit_visible_dms_gms_summary(),
+                                                        "",
+                                                        modal,
+                                                        dm_limit_options,
+                                                        cx,
+                                                    ),
+                                                ]
                                             }
                                         }),
                                 ),
@@ -3263,7 +3331,7 @@ mod tests {
                     )]
                 })
                 .unwrap_or_default();
-            let resolved = SidebarSettings::resolve(&prefs);
+            let resolved = SidebarSettings::resolve(&prefs, &ServerClientConfig::default());
             assert_eq!(resolved.limit_visible_dms_gms, 40);
             assert_eq!(resolved.limit_visible_dms_gms_summary(), "40");
             assert_eq!(
@@ -3283,7 +3351,7 @@ mod tests {
                 PREF_LIMIT_VISIBLE_DMS_GMS,
                 &std_val.to_string(),
             )];
-            let resolved = SidebarSettings::resolve(&prefs);
+            let resolved = SidebarSettings::resolve(&prefs, &ServerClientConfig::default());
             assert_eq!(resolved.limit_visible_dms_gms, std_val);
             assert_eq!(
                 resolved.limit_visible_dms_gms_summary(),
@@ -3297,7 +3365,7 @@ mod tests {
             PREF_LIMIT_VISIBLE_DMS_GMS,
             "10000",
         )];
-        let resolved_all = SidebarSettings::resolve(&prefs_all);
+        let resolved_all = SidebarSettings::resolve(&prefs_all, &ServerClientConfig::default());
         assert_eq!(resolved_all.limit_visible_dms_gms, 10000);
         assert_eq!(resolved_all.limit_visible_dms_gms_summary(), "All");
         assert_eq!(
@@ -3316,7 +3384,8 @@ mod tests {
             PREF_LIMIT_VISIBLE_DMS_GMS,
             "75",
         )];
-        let resolved_custom = SidebarSettings::resolve(&prefs_custom);
+        let resolved_custom =
+            SidebarSettings::resolve(&prefs_custom, &ServerClientConfig::default());
         assert_eq!(resolved_custom.limit_visible_dms_gms, 75);
         assert_eq!(resolved_custom.limit_visible_dms_gms_summary(), "75");
         assert_eq!(
@@ -3374,7 +3443,7 @@ mod tests {
             pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "true"),
         ];
         let mut user_tz = UserTimezone::default();
-        let resolved_sidebar = SidebarSettings::resolve(&prefs);
+        let resolved_sidebar = SidebarSettings::resolve(&prefs, &ServerClientConfig::default());
         assert_eq!(resolved_sidebar.limit_visible_dms_gms, 10000);
 
         let mut modal = UserSettingsModalState::open();
@@ -3405,7 +3474,7 @@ mod tests {
         assert!(modal.is_saving);
         assert_eq!(modal.expanded_sidebar_section, None);
 
-        let optimistic_sidebar = SidebarSettings::resolve(&prefs);
+        let optimistic_sidebar = SidebarSettings::resolve(&prefs, &ServerClientConfig::default());
         assert_eq!(optimistic_sidebar.limit_visible_dms_gms, 15);
         assert_eq!(optimistic_sidebar.limit_visible_dms_gms_summary(), "15");
         assert_eq!(
@@ -3421,7 +3490,7 @@ mod tests {
         );
         assert!(!modal.is_saving);
         assert_eq!(modal.error.as_deref(), Some("Server rejected"));
-        let rolled_back = SidebarSettings::resolve(&prefs);
+        let rolled_back = SidebarSettings::resolve(&prefs, &ServerClientConfig::default());
         assert_eq!(rolled_back.limit_visible_dms_gms, 10000);
         assert_eq!(rolled_back.limit_visible_dms_gms_summary(), "All");
 
@@ -3430,5 +3499,130 @@ mod tests {
         assert!(modal.switch_tab(UserSettingsTab::Display));
         assert_eq!(modal.expanded_sidebar_section, None);
         assert_eq!(modal.sidebar_draft, None);
+    }
+
+    #[test]
+    fn sidebar_settings_resolve_group_unread_channels_3_step_fallback() {
+        let config_off = ServerClientConfig::default();
+        let config_on = ServerClientConfig {
+            experimental_group_unread_channels: "DEFAULT_ON".to_string(),
+            ..ServerClientConfig::default()
+        };
+
+        // Step 3: fallback to ServerClientConfig.ExperimentalGroupUnreadChannels == "default_on".
+        assert!(
+            !SidebarSettings::resolve(&[], &config_off).show_unread_section,
+            "default without config or prefs should be false"
+        );
+        let from_config = SidebarSettings::resolve(&[], &config_on);
+        assert!(from_config.show_unread_section);
+        assert_eq!(from_config.group_unread_channels_summary(), "On");
+
+        // Step 2: legacy sidebar_settings / "" JSON .unreads_at_top overrides config.
+        let legacy_on = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            "",
+            r#"{"unreads_at_top":"true"}"#,
+        )];
+        assert!(SidebarSettings::resolve(&legacy_on, &config_off).show_unread_section);
+
+        let legacy_off = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            "",
+            r#"{"unreads_at_top":"false"}"#,
+        )];
+        assert!(!SidebarSettings::resolve(&legacy_off, &config_on).show_unread_section);
+
+        // Invalid legacy JSON falls through to config.
+        let legacy_invalid = vec![pref(SIDEBAR_SETTINGS_CATEGORY, "", "not-json")];
+        assert!(SidebarSettings::resolve(&legacy_invalid, &config_on).show_unread_section);
+
+        // Step 1: explicit sidebar_settings / show_unread_section overrides both legacy and config.
+        let explicit_false = vec![
+            pref(SIDEBAR_SETTINGS_CATEGORY, PREF_SHOW_UNREAD_SECTION, "false"),
+            pref(
+                SIDEBAR_SETTINGS_CATEGORY,
+                "",
+                r#"{"unreads_at_top":"true"}"#,
+            ),
+        ];
+        let resolved_false = SidebarSettings::resolve(&explicit_false, &config_on);
+        assert!(!resolved_false.show_unread_section);
+        assert_eq!(resolved_false.group_unread_channels_summary(), "Off");
+
+        let explicit_true = vec![
+            pref(SIDEBAR_SETTINGS_CATEGORY, PREF_SHOW_UNREAD_SECTION, "true"),
+            pref(
+                SIDEBAR_SETTINGS_CATEGORY,
+                "",
+                r#"{"unreads_at_top":"false"}"#,
+            ),
+        ];
+        assert!(SidebarSettings::resolve(&explicit_true, &config_off).show_unread_section);
+
+        // Empty explicit preference falls through to legacy/config.
+        let empty_explicit = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            PREF_SHOW_UNREAD_SECTION,
+            "",
+        )];
+        assert!(SidebarSettings::resolve(&empty_explicit, &config_on).show_unread_section);
+    }
+
+    #[test]
+    fn sidebar_settings_group_unread_channels_edit_save_and_rollback_cycle() {
+        let mut prefs = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            PREF_LIMIT_VISIBLE_DMS_GMS,
+            "20",
+        )];
+        let config = ServerClientConfig::default();
+        let mut user_tz = UserTimezone::default();
+        let resolved = SidebarSettings::resolve(&prefs, &config);
+        assert!(!resolved.show_unread_section);
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Sidebar));
+        assert!(modal.begin_edit_sidebar(SidebarSection::GroupUnreadChannels, &resolved));
+        assert_eq!(
+            modal.expanded_sidebar_section,
+            Some(SidebarSection::GroupUnreadChannels)
+        );
+        assert_eq!(
+            modal.sidebar_draft,
+            Some(SidebarSectionDraft::GroupUnreadChannels(false))
+        );
+
+        modal.set_sidebar_draft(SidebarSectionDraft::GroupUnreadChannels(true));
+        let pending = modal
+            .prepare_sidebar_save("u1", &mut prefs)
+            .expect("group unread channels save should produce pending payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].user_id, "u1");
+        assert_eq!(pref_pending.payload[0].category, SIDEBAR_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_SHOW_UNREAD_SECTION);
+        assert_eq!(pref_pending.payload[0].value, "true");
+
+        let optimistic = SidebarSettings::resolve(&prefs, &config);
+        assert!(optimistic.show_unread_section);
+        assert_eq!(optimistic.group_unread_channels_summary(), "On");
+        // Unrelated sidebar preference is preserved.
+        assert_eq!(optimistic.limit_visible_dms_gms, 20);
+
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Network error"));
+        let rolled_back = SidebarSettings::resolve(&prefs, &config);
+        assert!(!rolled_back.show_unread_section);
+        assert_eq!(rolled_back.group_unread_channels_summary(), "Off");
     }
 }

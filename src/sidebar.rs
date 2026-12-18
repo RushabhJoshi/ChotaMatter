@@ -11,8 +11,8 @@ use gpui_kit::*;
 use crate::LoginApp;
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
-    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection,
-    build_sidebar_sections_with_display,
+    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, UNREADS_CATEGORY_TYPE,
+    build_sidebar_sections_with_settings,
 };
 
 // Official Mattermost Denim theme colors
@@ -265,6 +265,7 @@ fn render_sidebar_header(
 
 fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElement {
     let unread_only = app.unread_only;
+    let show_unreads_category = app.sidebar_settings().show_unread_section;
 
     div()
         .v_flex()
@@ -310,40 +311,42 @@ fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl In
                             }),
                     ),
                 )
-                .child(
-                    div()
-                        .id("sidebar-unreads-toggle")
-                        .h_flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(28.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if unread_only {
-                            rgb(SIDEBAR_ACTIVE_BORDER)
-                        } else {
-                            rgba(0xffffff22)
-                        })
-                        .bg(if unread_only {
-                            rgba(SIDEBAR_ACTIVE_BG)
-                        } else {
-                            rgba(0xffffff0a)
-                        })
-                        .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                        .child(Label::new("Unreads").text_xs().font_medium().text_color(
-                            if unread_only {
-                                rgb(SIDEBAR_TEXT_BRIGHT)
+                .when(!show_unreads_category, |this| {
+                    this.child(
+                        div()
+                            .id("sidebar-unreads-toggle")
+                            .h_flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if unread_only {
+                                rgb(SIDEBAR_ACTIVE_BORDER)
                             } else {
-                                rgba(SIDEBAR_TEXT)
-                            },
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.unread_only = !this.unread_only;
-                            cx.notify();
-                        })),
-                ),
+                                rgba(0xffffff22)
+                            })
+                            .bg(if unread_only {
+                                rgba(SIDEBAR_ACTIVE_BG)
+                            } else {
+                                rgba(0xffffff0a)
+                            })
+                            .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
+                            .child(Label::new("Unreads").text_xs().font_medium().text_color(
+                                if unread_only {
+                                    rgb(SIDEBAR_TEXT_BRIGHT)
+                                } else {
+                                    rgba(SIDEBAR_TEXT)
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.unread_only = !this.unread_only;
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
 }
 
@@ -526,6 +529,7 @@ fn render_section(
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let category_id = section.category_id.clone();
+    let is_unreads_section = section.category_type == UNREADS_CATEGORY_TYPE;
     let total_count = section.items.len();
 
     let projection = project_section_visibility(
@@ -557,8 +561,9 @@ fn render_section(
                 .gap_1p5()
                 .items_center()
                 .justify_between()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff0d)))
+                .when(!is_unreads_section, |this| {
+                    this.cursor_pointer().hover(|s| s.bg(rgba(0xffffff0d)))
+                })
                 .child(
                     div()
                         .h_flex()
@@ -566,16 +571,18 @@ fn render_section(
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
-                        .child(icon(
-                            if section.collapsed && !filter_active {
-                                AssetIconName::ChevronRight
-                            } else {
-                                AssetIconName::ChevronDown
-                            },
-                            13.,
-                            rgba(SIDEBAR_TEXT_MUTED),
-                            cx,
-                        ))
+                        .when(!is_unreads_section, |this| {
+                            this.child(icon(
+                                if section.collapsed && !filter_active {
+                                    AssetIconName::ChevronRight
+                                } else {
+                                    AssetIconName::ChevronDown
+                                },
+                                13.,
+                                rgba(SIDEBAR_TEXT_MUTED),
+                                cx,
+                            ))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -648,9 +655,11 @@ fn render_section(
                         )
                     },
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_category_collapsed(category_id.clone(), cx);
-                })),
+                .when(!is_unreads_section, |this| {
+                    this.on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_category_collapsed(category_id.clone(), cx);
+                    }))
+                }),
         )
         .child(
             div()
@@ -782,7 +791,9 @@ fn render_sidebar(
     collapse_category_with_unreads: bool,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
-    let filter_active = !app.filter_query.trim().is_empty() || app.unread_only;
+    let show_unreads_category = app.sidebar_settings().show_unread_section;
+    let filter_active =
+        !app.filter_query.trim().is_empty() || (!show_unreads_category && app.unread_only);
     let mut section_elements: Vec<AnyElement> = Vec::with_capacity(sections.len());
     if app.sidebar_data.is_some() {
         for section in sections {
@@ -875,11 +886,12 @@ pub fn render_workspace(
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let display = app.display_settings();
+    let sidebar_settings = app.sidebar_settings();
     let sections = app
         .sidebar_data
         .as_ref()
         .map(|data| {
-            build_sidebar_sections_with_display(
+            build_sidebar_sections_with_settings(
                 data,
                 &session.user,
                 app.selected_channel_id.as_deref(),
@@ -887,6 +899,7 @@ pub fn render_workspace(
                 app.unread_only,
                 display.collapsed_reply_threads,
                 display.teammate_name_display.as_str(),
+                sidebar_settings.show_unread_section,
             )
         })
         .unwrap_or_default();
