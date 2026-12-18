@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::{
-    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference,
+    ClientLicense, MattermostUser, Preference, ServerClientConfig, UserTimezone, find_preference,
     resolve_group_unread_channels, visible_dm_limit,
 };
 
@@ -41,10 +41,18 @@ pub const PREF_LIMIT_VISIBLE_DMS_GMS: &str = "limit_visible_dms_gms";
 pub const STANDARD_DM_LIMITS: [usize; 4] = [10, 15, 20, 40];
 pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
 
+pub const ADVANCED_SETTINGS_CATEGORY: &str = "advanced_settings";
+pub const PREF_SEND_ON_CTRL_ENTER: &str = "send_on_ctrl_enter";
+pub const PREF_CODE_BLOCK_CTRL_ENTER: &str = "code_block_ctrl_enter";
+pub const PREF_FORMATTING: &str = "formatting";
+pub const PREF_JOIN_LEAVE: &str = "join_leave";
+pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
     Display,
     Sidebar,
+    Advanced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +75,15 @@ pub enum DisplaySection {
 pub enum SidebarSection {
     GroupUnreadChannels,
     LimitVisibleDmsGms,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedSection {
+    SendOnCtrlEnter,
+    Formatting,
+    JoinLeave,
+    UnreadScrollPosition,
+    DeactivateAccount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,12 +289,21 @@ pub fn filter_iana_timezones(query: &str, limit: usize) -> Vec<&'static str> {
     prefix_matches
 }
 
-fn pref_bool(preferences: &[Preference], key: &str, default: bool) -> bool {
-    match find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, key) {
+fn pref_bool_in_category(
+    preferences: &[Preference],
+    category: &str,
+    key: &str,
+    default: bool,
+) -> bool {
+    match find_preference(preferences, category, key) {
         Some("true") => true,
         Some("false") => false,
         _ => default,
     }
+}
+
+fn pref_bool(preferences: &[Preference], key: &str, default: bool) -> bool {
+    pref_bool_in_category(preferences, DISPLAY_SETTINGS_CATEGORY, key, default)
 }
 
 fn bool_str(enabled: bool) -> &'static str {
@@ -542,6 +568,239 @@ impl SidebarSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOnCtrlEnterMode {
+    On,
+    CodeBlocksOnly,
+    Off,
+}
+
+impl SendOnCtrlEnterMode {
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::On => "On for all messages",
+            Self::CodeBlocksOnly => "On only for code blocks starting with ```",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn to_pref_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::On => ("true", "true"),
+            Self::CodeBlocksOnly => ("false", "true"),
+            Self::Off => ("false", "false"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadScrollPosition {
+    StartFromLeftOff,
+    StartFromNewest,
+}
+
+impl UnreadScrollPosition {
+    pub fn from_pref_value(value: &str) -> Self {
+        match value.trim() {
+            "start_from_newest" => Self::StartFromNewest,
+            _ => Self::StartFromLeftOff,
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::StartFromLeftOff => "Start me where I left off",
+            Self::StartFromNewest => "Start me at the newest message",
+        }
+    }
+
+    pub fn to_pref_value(self) -> &'static str {
+        match self {
+            Self::StartFromLeftOff => "start_from_left_off",
+            Self::StartFromNewest => "start_from_newest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvancedSettings {
+    pub send_on_ctrl_enter: SendOnCtrlEnterMode,
+    pub formatting: bool,
+    pub join_leave: bool,
+    pub unread_scroll_position: UnreadScrollPosition,
+    pub show_deactivate_account: bool,
+}
+
+impl AdvancedSettings {
+    #[cfg(test)]
+    pub fn resolve(preferences: &[Preference], config: &ServerClientConfig) -> Self {
+        Self::resolve_with_config(preferences, config, None)
+    }
+
+    pub fn resolve_with_config(
+        preferences: &[Preference],
+        config: &ServerClientConfig,
+        user: Option<&MattermostUser>,
+    ) -> Self {
+        let send_all = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            false,
+        );
+        let code_blocks = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_CODE_BLOCK_CTRL_ENTER,
+            true,
+        );
+        let send_on_ctrl_enter = if send_all {
+            SendOnCtrlEnterMode::On
+        } else if code_blocks {
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        } else {
+            SendOnCtrlEnterMode::Off
+        };
+        let formatting = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_FORMATTING,
+            true,
+        );
+        let join_leave_default = if config
+            .enable_join_leave_message_by_default
+            .trim()
+            .is_empty()
+        {
+            true
+        } else {
+            config.enable_join_leave_message_by_default == "true"
+        };
+        let join_leave = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_JOIN_LEAVE,
+            join_leave_default,
+        );
+        let unread_scroll_position = find_preference(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+        )
+        .map(UnreadScrollPosition::from_pref_value)
+        .unwrap_or(UnreadScrollPosition::StartFromLeftOff);
+        let show_deactivate_account = user.is_some_and(|u| u.auth_service.trim().is_empty())
+            && config
+                .enable_user_deactivation
+                .trim()
+                .eq_ignore_ascii_case("true");
+        Self {
+            send_on_ctrl_enter,
+            formatting,
+            join_leave,
+            unread_scroll_position,
+            show_deactivate_account,
+        }
+    }
+
+    pub fn send_on_ctrl_enter_summary(&self) -> &'static str {
+        self.send_on_ctrl_enter.summary_label()
+    }
+
+    pub fn formatting_summary(&self) -> &'static str {
+        if self.formatting { "On" } else { "Off" }
+    }
+
+    pub fn join_leave_summary(&self) -> &'static str {
+        if self.join_leave { "On" } else { "Off" }
+    }
+
+    pub fn unread_scroll_position_summary(&self) -> &'static str {
+        self.unread_scroll_position.summary_label()
+    }
+
+    pub fn unread_scroll_position_title() -> &'static str {
+        "Scroll position when viewing an unread channel"
+    }
+
+    pub fn send_on_ctrl_enter_title() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Send Messages on ⌘+ENTER"
+        } else {
+            "Send Messages on CTRL+ENTER"
+        }
+    }
+
+    pub fn send_on_ctrl_enter_help() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "When enabled, ⌘ + ENTER will send the message and ENTER inserts a new line."
+        } else {
+            "When enabled, CTRL + ENTER will send the message and ENTER inserts a new line."
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvancedSectionDraft {
+    SendOnCtrlEnter(SendOnCtrlEnterMode),
+    Formatting(bool),
+    JoinLeave(bool),
+    UnreadScrollPosition(UnreadScrollPosition),
+}
+
+impl AdvancedSectionDraft {
+    pub fn section(&self) -> AdvancedSection {
+        match self {
+            Self::SendOnCtrlEnter(_) => AdvancedSection::SendOnCtrlEnter,
+            Self::Formatting(_) => AdvancedSection::Formatting,
+            Self::JoinLeave(_) => AdvancedSection::JoinLeave,
+            Self::UnreadScrollPosition(_) => AdvancedSection::UnreadScrollPosition,
+        }
+    }
+
+    pub fn to_preferences(&self, user_id: &str) -> Vec<Preference> {
+        match self {
+            Self::SendOnCtrlEnter(mode) => {
+                let (send_on_ctrl_enter, code_block_ctrl_enter) = mode.to_pref_values();
+                vec![
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_SEND_ON_CTRL_ENTER.to_string(),
+                        value: send_on_ctrl_enter.to_string(),
+                    },
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_CODE_BLOCK_CTRL_ENTER.to_string(),
+                        value: code_block_ctrl_enter.to_string(),
+                    },
+                ]
+            }
+            Self::Formatting(enabled) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                name: PREF_FORMATTING.to_string(),
+                value: enabled.to_string(),
+            }],
+            Self::JoinLeave(enabled) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                name: PREF_JOIN_LEAVE.to_string(),
+                value: enabled.to_string(),
+            }],
+            Self::UnreadScrollPosition(position) => {
+                vec![Preference {
+                    user_id: user_id.to_string(),
+                    category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                    name: PREF_UNREAD_SCROLL_POSITION.to_string(),
+                    value: position.to_pref_value().to_string(),
+                }]
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimezoneDraft {
     pub use_automatic: bool,
@@ -798,6 +1057,10 @@ pub struct UserSettingsModalState {
     pub draft: Option<DisplaySectionDraft>,
     pub expanded_sidebar_section: Option<SidebarSection>,
     pub sidebar_draft: Option<SidebarSectionDraft>,
+    pub expanded_advanced_section: Option<AdvancedSection>,
+    pub advanced_draft: Option<AdvancedSectionDraft>,
+    pub confirm_deactivate_account: bool,
+    pub is_deactivating: bool,
     pub is_refreshing: bool,
     pub is_saving: bool,
     pub error: Option<String>,
@@ -811,10 +1074,22 @@ impl UserSettingsModalState {
             draft: None,
             expanded_sidebar_section: None,
             sidebar_draft: None,
+            expanded_advanced_section: None,
+            advanced_draft: None,
+            confirm_deactivate_account: false,
+            is_deactivating: false,
             is_refreshing: true,
             is_saving: false,
             error: None,
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.is_saving || self.is_deactivating
+    }
+
+    pub fn can_close(&self) -> bool {
+        !self.is_busy()
     }
 
     pub fn finish_refresh(&mut self, error: Option<String>) {
@@ -825,7 +1100,7 @@ impl UserSettingsModalState {
     }
 
     pub fn begin_edit(&mut self, section: DisplaySection, resolved: &DisplaySettings) -> bool {
-        if self.is_saving || !resolved.can_edit(section) {
+        if self.is_busy() || !resolved.can_edit(section) {
             return false;
         }
         let draft = match section {
@@ -898,7 +1173,7 @@ impl UserSettingsModalState {
         section: SidebarSection,
         resolved: &SidebarSettings,
     ) -> bool {
-        if self.is_saving {
+        if self.is_busy() {
             return false;
         }
         let draft = match section {
@@ -925,21 +1200,99 @@ impl UserSettingsModalState {
         self.sidebar_draft = Some(draft);
     }
 
+    pub fn begin_edit_advanced(
+        &mut self,
+        section: AdvancedSection,
+        resolved: &AdvancedSettings,
+    ) -> bool {
+        if self.is_busy()
+            || (section == AdvancedSection::DeactivateAccount && !resolved.show_deactivate_account)
+        {
+            return false;
+        }
+        let draft = match section {
+            AdvancedSection::SendOnCtrlEnter => Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                resolved.send_on_ctrl_enter,
+            )),
+            AdvancedSection::Formatting => {
+                Some(AdvancedSectionDraft::Formatting(resolved.formatting))
+            }
+            AdvancedSection::JoinLeave => {
+                Some(AdvancedSectionDraft::JoinLeave(resolved.join_leave))
+            }
+            AdvancedSection::UnreadScrollPosition => Some(
+                AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position),
+            ),
+            AdvancedSection::DeactivateAccount => None,
+        };
+        if let Some(draft) = draft {
+            self.set_advanced_draft(draft);
+        } else {
+            self.cancel_edit();
+            self.expanded_advanced_section = Some(section);
+        }
+        true
+    }
+
+    pub fn set_advanced_draft(&mut self, draft: AdvancedSectionDraft) {
+        self.cancel_edit();
+        self.expanded_advanced_section = Some(draft.section());
+        self.advanced_draft = Some(draft);
+    }
+
     pub fn cancel_edit(&mut self) {
+        if self.is_busy() {
+            return;
+        }
         self.error = None;
         self.expanded_section = None;
         self.draft = None;
         self.expanded_sidebar_section = None;
         self.sidebar_draft = None;
+        self.expanded_advanced_section = None;
+        self.advanced_draft = None;
+        self.confirm_deactivate_account = false;
     }
 
     pub fn switch_tab(&mut self, tab: UserSettingsTab) -> bool {
-        if self.is_saving {
+        if self.is_busy() {
             return false;
         }
         self.active_tab = tab;
         self.cancel_edit();
         true
+    }
+
+    pub fn open_deactivate_confirmation(&mut self, resolved: &AdvancedSettings) -> bool {
+        if self.is_busy() || !resolved.show_deactivate_account {
+            return false;
+        }
+        self.error = None;
+        self.confirm_deactivate_account = true;
+        true
+    }
+
+    pub fn dismiss_deactivate_confirmation(&mut self) -> bool {
+        if self.is_deactivating {
+            return false;
+        }
+        self.confirm_deactivate_account = false;
+        true
+    }
+
+    pub fn start_deactivating(&mut self) -> bool {
+        if !self.confirm_deactivate_account || self.is_busy() {
+            return false;
+        }
+        self.error = None;
+        self.is_deactivating = true;
+        true
+    }
+
+    pub fn finish_deactivate_err(&mut self, err: impl Into<String>) {
+        self.is_deactivating = false;
+        self.confirm_deactivate_account = false;
+        self.error = Some(err.into());
     }
 
     pub fn prepare_save(
@@ -949,7 +1302,7 @@ impl UserSettingsModalState {
         preferences: &mut Vec<Preference>,
         user_timezone: &mut UserTimezone,
     ) -> Option<PendingSettingsSave> {
-        if self.is_saving {
+        if self.is_busy() {
             return None;
         }
         let draft = self.draft.take()?;
@@ -981,7 +1334,7 @@ impl UserSettingsModalState {
         user_id: &str,
         preferences: &mut Vec<Preference>,
     ) -> Option<PendingSettingsSave> {
-        if self.is_saving {
+        if self.is_busy() {
             return None;
         }
         let draft = self.sidebar_draft.take()?;
@@ -992,9 +1345,26 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_advanced_save(
+        &mut self,
+        user_id: &str,
+        preferences: &mut Vec<Preference>,
+    ) -> Option<PendingSettingsSave> {
+        if self.is_busy() {
+            return None;
+        }
+        let draft = self.advanced_draft.take()?;
+        let payload = draft.to_preferences(user_id);
+        let pending =
+            PendingSettingsSave::Preferences(apply_optimistic_preferences(preferences, payload));
+        self.start_saving();
+        Some(pending)
+    }
+
     fn start_saving(&mut self) {
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
+        self.expanded_advanced_section = None;
         self.is_saving = true;
         self.error = None;
     }
@@ -1014,6 +1384,28 @@ impl UserSettingsModalState {
         self.error = Some(err);
         pending.rollback(preferences, user_timezone);
     }
+}
+
+fn render_advanced_bool_radio_options(
+    id_prefix: &'static str,
+    selected: bool,
+    make_draft: fn(bool) -> AdvancedSectionDraft,
+    cx: &mut Context<LoginApp>,
+) -> Vec<AnyElement> {
+    [("on", "On", true), ("off", "Off", false)]
+        .into_iter()
+        .map(|(suffix, label, val)| {
+            render_radio_option(
+                format!("{id_prefix}-{suffix}"),
+                label,
+                selected == val,
+                move |this, cx| {
+                    this.update_advanced_settings_draft(make_draft(val), cx);
+                },
+                cx,
+            )
+        })
+        .collect()
 }
 
 fn render_radio_option(
@@ -1297,6 +1689,236 @@ fn render_sidebar_setting_section(
         },
         cx,
     )
+}
+
+fn render_advanced_setting_section(
+    section: AdvancedSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_advanced_section == Some(section);
+    let key = match section {
+        AdvancedSection::SendOnCtrlEnter => "send-on-ctrl-enter",
+        AdvancedSection::Formatting => "formatting",
+        AdvancedSection::JoinLeave => "join-leave",
+        AdvancedSection::UnreadScrollPosition => "unread-scroll-position",
+        AdvancedSection::DeactivateAccount => "deactivate-account",
+    };
+
+    render_setting_section_frame(
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice: None,
+            is_saving: modal.is_saving,
+        },
+        options,
+        move |this, window, cx| {
+            this.edit_advanced_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_advanced_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_deactivate_account_section(
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_advanced_section == Some(AdvancedSection::DeactivateAccount);
+    let is_busy = modal.is_busy();
+
+    if !is_expanded {
+        return div()
+            .id("settings-row-deactivate-account")
+            .h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_4()
+            .py_3p5()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        Label::new("Deactivate Account")
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground),
+                    )
+                    .child(
+                        Label::new("Click 'Edit' to deactivate your account")
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .child(
+                Button::new("settings-edit-deactivate-account")
+                    .small()
+                    .ghost()
+                    .disabled(is_busy)
+                    .label("Edit")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit_advanced_settings_section(
+                            AdvancedSection::DeactivateAccount,
+                            Some(window),
+                            cx,
+                        );
+                    })),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .id("settings-editor-deactivate-account")
+        .v_flex()
+        .w_full()
+        .gap_3()
+        .p_4()
+        .bg(cx.theme().secondary)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            Label::new("Deactivate Account")
+                .text_sm()
+                .font_semibold()
+                .text_color(cx.theme().foreground),
+        )
+        .child(
+            Label::new(
+                "Deactivating your account removes your ability to log in to this server and disables your access to all teams and channels. An administrator can reactivate your account later if needed.",
+            )
+            .text_xs()
+            .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .child(
+                    Button::new("settings-deactivate-account-btn")
+                        .small()
+                        .danger()
+                        .disabled(is_busy)
+                        .label("Deactivate")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_deactivate_account_confirmation(cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-cancel-deactivate-account")
+                        .small()
+                        .ghost()
+                        .disabled(is_busy)
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_settings_edit(Some(window), cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_deactivate_account_confirm_overlay(
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_deactivating = modal.is_deactivating;
+    div()
+        .id("deactivate-account-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(rgba(0x00000099))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dismiss_deactivate_confirmation(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("deactivate-account-confirm-card")
+                .w(px(440.))
+                .max_w_full()
+                .mx_4()
+                .v_flex()
+                .gap_4()
+                .p_5()
+                .rounded(px(12.))
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .shadow_lg()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Label::new("Confirm Deactivation")
+                        .text_base()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground),
+                )
+                .child(
+                    Label::new(
+                        "Are you sure you want to deactivate your account? All of your active sessions will be signed out immediately, and you will no longer be able to sign in unless an administrator reactivates your account.",
+                    )
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            Button::new("deactivate-confirm-cancel")
+                                .small()
+                                .ghost()
+                                .disabled(is_deactivating)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_deactivate_confirmation(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("deactivate-confirm-submit")
+                                .small()
+                                .danger()
+                                .disabled(is_deactivating)
+                                .label(if is_deactivating {
+                                    "Deactivating..."
+                                } else {
+                                    "Yes, deactivate my account"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_deactivate_account(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_settings_tab_button(
@@ -2080,6 +2702,14 @@ pub fn render_user_settings_modal(
                                     "Sidebar",
                                     modal,
                                     cx,
+                                ))
+                                .child(render_settings_tab_button(
+                                    "user-settings-tab-advanced",
+                                    UserSettingsTab::Advanced,
+                                    AssetIconName::Settings,
+                                    "Advanced",
+                                    modal,
+                                    cx,
                                 )),
                         )
                         .child(
@@ -2098,6 +2728,7 @@ pub fn render_user_settings_modal(
                                             Label::new(match modal.active_tab {
                                                 UserSettingsTab::Display => "Display Settings",
                                                 UserSettingsTab::Sidebar => "Sidebar Settings",
+                                                UserSettingsTab::Advanced => "Advanced Settings",
                                             })
                                             .text_sm()
                                             .font_semibold()
@@ -2144,6 +2775,9 @@ pub fn render_user_settings_modal(
                                             }
                                             UserSettingsTab::Sidebar => {
                                                 "user-settings-sidebar-scroll"
+                                            }
+                                            UserSettingsTab::Advanced => {
+                                                "user-settings-advanced-scroll"
                                             }
                                         })
                                         .children(match modal.active_tab {
@@ -2227,18 +2861,179 @@ pub fn render_user_settings_modal(
                                                     ),
                                                 ]
                                             }
+                                            UserSettingsTab::Advanced => {
+                                                let advanced = app.advanced_settings();
+                                                let selected_send_mode = match modal.advanced_draft {
+                                                    Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                                                        mode,
+                                                    )) => mode,
+                                                    _ => advanced.send_on_ctrl_enter,
+                                                };
+                                                let ctrl_send_options = [
+                                                    (
+                                                        "settings-ctrl-send-on",
+                                                        SendOnCtrlEnterMode::On,
+                                                    ),
+                                                    (
+                                                        "settings-ctrl-send-code-blocks",
+                                                        SendOnCtrlEnterMode::CodeBlocksOnly,
+                                                    ),
+                                                    (
+                                                        "settings-ctrl-send-off",
+                                                        SendOnCtrlEnterMode::Off,
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, mode)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        mode.summary_label(),
+                                                        selected_send_mode == mode,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::SendOnCtrlEnter(
+                                                                    mode,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
+
+                                                let selected_formatting = match modal.advanced_draft
+                                                {
+                                                    Some(AdvancedSectionDraft::Formatting(val)) => {
+                                                        val
+                                                    }
+                                                    _ => advanced.formatting,
+                                                };
+                                                let formatting_options =
+                                                    render_advanced_bool_radio_options(
+                                                        "settings-formatting",
+                                                        selected_formatting,
+                                                        AdvancedSectionDraft::Formatting,
+                                                        cx,
+                                                    );
+
+                                                let selected_join_leave = match modal.advanced_draft
+                                                {
+                                                    Some(AdvancedSectionDraft::JoinLeave(val)) => {
+                                                        val
+                                                    }
+                                                    _ => advanced.join_leave,
+                                                };
+                                                let join_leave_options =
+                                                    render_advanced_bool_radio_options(
+                                                        "settings-join-leave",
+                                                        selected_join_leave,
+                                                        AdvancedSectionDraft::JoinLeave,
+                                                        cx,
+                                                    );
+                                                let selected_unread_scroll = match modal
+                                                    .advanced_draft
+                                                {
+                                                    Some(
+                                                        AdvancedSectionDraft::UnreadScrollPosition(
+                                                            position,
+                                                        ),
+                                                    ) => position,
+                                                    _ => advanced.unread_scroll_position,
+                                                };
+                                                let unread_scroll_options = [
+                                                    (
+                                                        "settings-unread-scroll-left-off",
+                                                        UnreadScrollPosition::StartFromLeftOff,
+                                                    ),
+                                                    (
+                                                        "settings-unread-scroll-newest",
+                                                        UnreadScrollPosition::StartFromNewest,
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, position)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        position.summary_label(),
+                                                        selected_unread_scroll == position,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::UnreadScrollPosition(
+                                                                    position,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
+
+                                                let mut advanced_sections = vec![
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::SendOnCtrlEnter,
+                                                        AdvancedSettings::send_on_ctrl_enter_title(),
+                                                        advanced.send_on_ctrl_enter_summary(),
+                                                        AdvancedSettings::send_on_ctrl_enter_help(),
+                                                        modal,
+                                                        ctrl_send_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::Formatting,
+                                                        "Enable Post Formatting",
+                                                        advanced.formatting_summary(),
+                                                        "If enabled, posts will be formatted to create links, show emoji, style the text, and add line breaks. By default, this setting is enabled.",
+                                                        modal,
+                                                        formatting_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::JoinLeave,
+                                                        "Enable Join/Leave Messages",
+                                                        advanced.join_leave_summary(),
+                                                        "When \"On\", System Messages saying a user has joined or left a channel will be visible. When \"Off\", System Messages about joining or leaving a channel will be hidden. A message will still show up when you are added to a channel, so you can receive a notification.",
+                                                        modal,
+                                                        join_leave_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::UnreadScrollPosition,
+                                                        AdvancedSettings::unread_scroll_position_title(),
+                                                        advanced.unread_scroll_position_summary(),
+                                                        "Choose where to scroll when opening an unread channel.",
+                                                        modal,
+                                                        unread_scroll_options,
+                                                        cx,
+                                                    ),
+                                                ];
+                                                if advanced.show_deactivate_account {
+                                                    advanced_sections.push(
+                                                        render_deactivate_account_section(
+                                                            modal, cx,
+                                                        ),
+                                                    );
+                                                }
+                                                advanced_sections
+                                            }
                                         }),
                                 ),
                         ),
                 ),
         )
+        .when(modal.confirm_deactivate_account, |this| {
+            this.child(render_deactivate_account_confirm_overlay(modal, cx))
+        })
         .into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mattermost::{ClientLicense, Preference, ServerClientConfig, UserTimezone};
+    use crate::mattermost::{
+        ClientLicense, MattermostUser, Preference, ServerClientConfig, UserTimezone,
+    };
 
     fn pref(category: &str, name: &str, value: &str) -> Preference {
         Preference {
@@ -3508,6 +4303,432 @@ mod tests {
     }
 
     #[test]
+    fn advanced_settings_resolve_send_on_ctrl_enter_defaults_and_modes() {
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
+        assert_eq!(
+            default_resolved.send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+        assert_eq!(
+            default_resolved.send_on_ctrl_enter_summary(),
+            "On only for code blocks starting with ```"
+        );
+
+        let on_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "true"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "false",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&on_prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::On
+        );
+        assert_eq!(
+            AdvancedSettings::resolve(&on_prefs, &config).send_on_ctrl_enter_summary(),
+            "On for all messages"
+        );
+
+        let code_only_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "false"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "true",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&code_only_prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        let off_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "false"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "false",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&off_prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::Off
+        );
+        assert_eq!(
+            AdvancedSettings::resolve(&off_prefs, &config).send_on_ctrl_enter_summary(),
+            "Off"
+        );
+
+        let invalid_prefs = vec![
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_SEND_ON_CTRL_ENTER,
+                "invalid",
+            ),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "invalid",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&invalid_prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+    }
+
+    #[test]
+    fn advanced_settings_send_on_ctrl_enter_edit_save_rollback_and_3_tab_lifecycle() {
+        let config = ServerClientConfig::default();
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved_adv = AdvancedSettings::resolve(&prefs, &config);
+        assert_eq!(
+            resolved_adv.send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+
+        assert!(modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &resolved_adv));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::SendOnCtrlEnter)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::SendOnCtrlEnter(
+            SendOnCtrlEnterMode::On,
+        ));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("advanced save should produce paired preference payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 2);
+        assert_eq!(pref_pending.payload[0].user_id, "u1");
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_SEND_ON_CTRL_ENTER);
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert_eq!(pref_pending.payload[1].user_id, "u1");
+        assert_eq!(pref_pending.payload[1].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[1].name, PREF_CODE_BLOCK_CTRL_ENTER);
+        assert_eq!(pref_pending.payload[1].value, "true");
+        assert!(modal.is_saving);
+        assert_eq!(modal.expanded_advanced_section, None);
+
+        // In-flight save blocks tab switching and editing.
+        assert!(!modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+        assert!(!modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &resolved_adv));
+
+        // Optimistic apply is immediately visible while unrelated prefs remain untouched.
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::On
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME),
+            Some("true")
+        );
+
+        // Server error rolls back both paired preferences and surfaces inline error.
+        modal.finish_save_err(
+            "Server rejected".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Server rejected"));
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs, &config).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        // Switching across tabs discards active advanced draft and clears error.
+        let rolled_back = AdvancedSettings::resolve(&prefs, &config);
+        assert!(modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &rolled_back));
+        modal.error = Some("Stale".to_string());
+        assert!(modal.switch_tab(UserSettingsTab::Sidebar));
+        assert_eq!(modal.active_tab, UserSettingsTab::Sidebar);
+        assert_eq!(modal.expanded_advanced_section, None);
+        assert_eq!(modal.advanced_draft, None);
+        assert_eq!(modal.error, None);
+    }
+
+    #[test]
+    fn advanced_settings_formatting_resolution_and_surgical_save_rollback() {
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
+        assert!(default_resolved.formatting);
+        assert_eq!(default_resolved.formatting_summary(), "On");
+
+        let off_prefs = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING, "false")];
+        let off_resolved = AdvancedSettings::resolve(&off_prefs, &config);
+        assert!(!off_resolved.formatting);
+        assert_eq!(off_resolved.formatting_summary(), "Off");
+
+        let invalid_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_FORMATTING,
+            "not-a-bool",
+        )];
+        assert!(AdvancedSettings::resolve(&invalid_prefs, &config).formatting);
+
+        let mut prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved = AdvancedSettings::resolve(&prefs, &config);
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::Formatting, &resolved));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::Formatting)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::Formatting(true))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::Formatting(false));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("formatting save should produce payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_FORMATTING);
+        assert_eq!(pref_pending.payload[0].value, "false");
+        assert!(!AdvancedSettings::resolve(&prefs, &config).formatting);
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Network error".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(AdvancedSettings::resolve(&prefs, &config).formatting);
+        assert_eq!(modal.error.as_deref(), Some("Network error"));
+    }
+
+    #[test]
+    fn advanced_settings_join_leave_fallback_and_surgical_save_rollback() {
+        let config_default = ServerClientConfig::default();
+        assert!(AdvancedSettings::resolve(&[], &config_default).join_leave);
+        assert_eq!(
+            AdvancedSettings::resolve(&[], &config_default).join_leave_summary(),
+            "On"
+        );
+
+        let config_off = ServerClientConfig {
+            enable_join_leave_message_by_default: "false".to_string(),
+            ..ServerClientConfig::default()
+        };
+        assert!(!AdvancedSettings::resolve(&[], &config_off).join_leave);
+        assert_eq!(
+            AdvancedSettings::resolve(&[], &config_off).join_leave_summary(),
+            "Off"
+        );
+
+        let config_on = ServerClientConfig {
+            enable_join_leave_message_by_default: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        assert!(AdvancedSettings::resolve(&[], &config_on).join_leave);
+
+        // Explicit user preference overrides ServerClientConfig fallback.
+        let explicit_on = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_JOIN_LEAVE, "true")];
+        assert!(AdvancedSettings::resolve(&explicit_on, &config_off).join_leave);
+
+        let explicit_off = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_JOIN_LEAVE, "false")];
+        assert!(!AdvancedSettings::resolve(&explicit_off, &config_on).join_leave);
+
+        // Surgical save + rollback.
+        let mut prefs = vec![pref(ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING, "true")];
+        let mut user_tz = UserTimezone::default();
+        let resolved = AdvancedSettings::resolve(&prefs, &config_off);
+        assert!(!resolved.join_leave);
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::JoinLeave, &resolved));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::JoinLeave)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::JoinLeave(false))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::JoinLeave(true));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("join_leave save should produce payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_JOIN_LEAVE);
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert!(AdvancedSettings::resolve(&prefs, &config_off).join_leave);
+
+        modal.finish_save_err(
+            "Save failed".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!AdvancedSettings::resolve(&prefs, &config_off).join_leave);
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_FORMATTING),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn advanced_settings_resolve_unread_scroll_position_defaults_and_modes() {
+        let config = ServerClientConfig::default();
+        let default_resolved = AdvancedSettings::resolve(&[], &config);
+        assert_eq!(
+            default_resolved.unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+        assert_eq!(
+            default_resolved.unread_scroll_position_summary(),
+            "Start me where I left off"
+        );
+
+        let newest_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "start_from_newest",
+        )];
+        let newest_resolved = AdvancedSettings::resolve(&newest_prefs, &config);
+        assert_eq!(
+            newest_resolved.unread_scroll_position,
+            UnreadScrollPosition::StartFromNewest
+        );
+        assert_eq!(
+            newest_resolved.unread_scroll_position_summary(),
+            "Start me at the newest message"
+        );
+
+        let left_off_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "start_from_left_off",
+        )];
+        assert_eq!(
+            AdvancedSettings::resolve(&left_off_prefs, &config).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+
+        let invalid_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "invalid",
+        )];
+        assert_eq!(
+            AdvancedSettings::resolve(&invalid_prefs, &config).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+    }
+
+    #[test]
+    fn advanced_settings_unread_scroll_position_edit_save_and_rollback() {
+        let config = ServerClientConfig::default();
+        let mut prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            "true",
+        )];
+        let resolved_adv = AdvancedSettings::resolve(&prefs, &config);
+        assert_eq!(
+            resolved_adv.unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::UnreadScrollPosition, &resolved_adv));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::UnreadScrollPosition)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::UnreadScrollPosition(
+                UnreadScrollPosition::StartFromLeftOff
+            ))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::UnreadScrollPosition(
+            UnreadScrollPosition::StartFromNewest,
+        ));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("expected pending save");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_UNREAD_SCROLL_POSITION);
+        assert_eq!(pref_pending.payload[0].value, "start_from_newest");
+
+        // Optimistic apply updated prefs immediately while preserving unrelated prefs.
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs, &config).unread_scroll_position,
+            UnreadScrollPosition::StartFromNewest
+        );
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER),
+            Some("true")
+        );
+
+        // Simulated save error rolls back prefs and surfaces inline error.
+        let mut tz = UserTimezone::default();
+        modal.finish_save_err("network failure".to_string(), &mut prefs, &mut tz, &pending);
+        assert_eq!(modal.error.as_deref(), Some("network failure"));
+        assert_eq!(modal.expanded_advanced_section, None);
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs, &config).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+    }
+
+    #[test]
     fn sidebar_settings_resolve_group_unread_channels_3_step_fallback() {
         let config_off = ServerClientConfig::default();
         let config_on = ServerClientConfig {
@@ -3630,5 +4851,128 @@ mod tests {
         let rolled_back = SidebarSettings::resolve(&prefs, &config);
         assert!(!rolled_back.show_unread_section);
         assert_eq!(rolled_back.group_unread_channels_summary(), "Off");
+    }
+
+    #[test]
+    fn advanced_settings_deactivate_account_visibility_gating() {
+        let email_user = MattermostUser {
+            id: "u1".to_string(),
+            auth_service: String::new(),
+            ..MattermostUser::default()
+        };
+        let saml_user = MattermostUser {
+            id: "u2".to_string(),
+            auth_service: "saml".to_string(),
+            ..MattermostUser::default()
+        };
+        let config_enabled = ServerClientConfig {
+            enable_user_deactivation: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let config_disabled = ServerClientConfig {
+            enable_user_deactivation: "false".to_string(),
+            ..ServerClientConfig::default()
+        };
+
+        assert!(
+            AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&email_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&saml_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_disabled, Some(&email_user))
+                .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(
+                &[],
+                &ServerClientConfig::default(),
+                Some(&email_user)
+            )
+            .show_deactivate_account
+        );
+        assert!(
+            !AdvancedSettings::resolve_with_config(&[], &config_enabled, None)
+                .show_deactivate_account
+        );
+    }
+
+    #[test]
+    fn advanced_settings_deactivate_account_confirmation_and_in_flight_guard() {
+        let email_user = MattermostUser {
+            id: "u1".to_string(),
+            auth_service: String::new(),
+            ..MattermostUser::default()
+        };
+        let config_enabled = ServerClientConfig {
+            enable_user_deactivation: "true".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let visible =
+            AdvancedSettings::resolve_with_config(&[], &config_enabled, Some(&email_user));
+        let hidden = AdvancedSettings::resolve(&[], &ServerClientConfig::default());
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+
+        // Hidden section cannot be edited or confirmed.
+        assert!(!modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &hidden));
+        assert!(!modal.open_deactivate_confirmation(&hidden));
+        assert!(!modal.confirm_deactivate_account);
+
+        // Visible section expands and opens confirmation overlay.
+        assert!(modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &visible));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::DeactivateAccount)
+        );
+        modal.error = Some("Stale".to_string());
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.confirm_deactivate_account);
+        assert_eq!(modal.error, None);
+
+        // Dismissing confirmation leaves User Settings open.
+        assert!(modal.dismiss_deactivate_confirmation());
+        assert!(!modal.confirm_deactivate_account);
+
+        // Switching tabs dismisses confirmation cleanly when not in flight.
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.switch_tab(UserSettingsTab::Display));
+        assert!(!modal.confirm_deactivate_account);
+        assert_eq!(modal.expanded_advanced_section, None);
+
+        // Re-open on Advanced tab and start deactivation.
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::DeactivateAccount, &visible));
+        assert!(!modal.start_deactivating()); // Cannot start without confirmation open.
+        assert!(modal.open_deactivate_confirmation(&visible));
+        assert!(modal.start_deactivating());
+        assert!(modal.is_deactivating);
+        assert!(!modal.can_close());
+
+        // In-flight guard blocks duplicate submissions, dismissal, tab switch, and edits.
+        assert!(!modal.start_deactivating());
+        assert!(!modal.dismiss_deactivate_confirmation());
+        assert!(modal.confirm_deactivate_account);
+        assert!(!modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+        assert!(!modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &visible));
+        modal.cancel_edit();
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::DeactivateAccount)
+        );
+
+        // Step-1 failure clears in-flight state, dismisses confirmation, and surfaces inline error.
+        modal.finish_deactivate_err("Failed to deactivate account");
+        assert!(!modal.is_deactivating);
+        assert!(!modal.confirm_deactivate_account);
+        assert_eq!(modal.error.as_deref(), Some("Failed to deactivate account"));
+        assert!(modal.can_close());
+        assert!(modal.switch_tab(UserSettingsTab::Display));
     }
 }

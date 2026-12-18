@@ -86,6 +86,8 @@ pub struct MattermostUser {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub position: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub auth_service: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub is_bot: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub delete_at: i64,
@@ -354,6 +356,18 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub experimental_group_unread_channels: String,
+    #[serde(
+        rename = "EnableUserDeactivation",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_user_deactivation: String,
+    #[serde(
+        rename = "EnableJoinLeaveMessageByDefault",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_join_leave_message_by_default: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -1023,6 +1037,55 @@ pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> R
     let _: serde_json::Value =
         auth_put_json(session, "/api/v4/users/me/preferences", &preferences)?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateUserActiveRequest {
+    pub active: bool,
+}
+
+pub fn update_user_active(
+    session: &LoginSuccess,
+    user_id: &str,
+    active: bool,
+) -> Result<(), String> {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return Err("User ID is required to update account active status.".to_string());
+    }
+    let path = format!("/api/v4/users/{trimmed}/active");
+    let _: serde_json::Value = auth_put_json(session, &path, &UpdateUserActiveRequest { active })?;
+    Ok(())
+}
+
+pub fn revoke_all_sessions_for_user(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        return Err("User ID is required to revoke sessions.".to_string());
+    }
+    let path = format!("/api/v4/users/{trimmed}/sessions/revoke/all");
+    let _: serde_json::Value = auth_post_json(session, &path, &serde_json::json!({}))?;
+    Ok(())
+}
+
+/// Runs the sequential account-deactivation contract:
+/// 1. Deactivate the user (`active = false`); abort on failure without revoking sessions.
+/// 2. Revoke all sessions; even if session revocation fails (e.g., because the server
+///    already invalidated the token), allow local sign-out to proceed.
+pub fn run_deactivate_account_sequence(
+    update_active: impl FnOnce() -> Result<(), String>,
+    revoke_sessions: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    update_active()?;
+    let _ = revoke_sessions();
+    Ok(())
+}
+
+pub fn deactivate_account(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    run_deactivate_account_sequence(
+        || update_user_active(session, user_id, false),
+        || revoke_all_sessions_for_user(session, user_id),
+    )
 }
 
 fn synthesize_default_categories(
@@ -3169,6 +3232,114 @@ mod tests {
 
         let missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.experimental_group_unread_channels, "");
+    }
+
+    #[test]
+    fn server_client_config_enable_user_deactivation_and_user_auth_service_deserialize() {
+        let config_true: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableUserDeactivation": "true"}"#).unwrap();
+        assert_eq!(config_true.enable_user_deactivation, "true");
+
+        let config_false: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableUserDeactivation": "false"}"#).unwrap();
+        assert_eq!(config_false.enable_user_deactivation, "false");
+
+        let config_null: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableUserDeactivation": null}"#).unwrap();
+        assert_eq!(config_null.enable_user_deactivation, "");
+
+        let config_missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config_missing.enable_user_deactivation, "");
+
+        let user_saml: MattermostUser =
+            serde_json::from_str(r#"{"id": "u1", "auth_service": "saml"}"#).unwrap();
+        assert_eq!(user_saml.auth_service, "saml");
+
+        let user_email: MattermostUser =
+            serde_json::from_str(r#"{"id": "u1", "auth_service": ""}"#).unwrap();
+        assert_eq!(user_email.auth_service, "");
+
+        let user_null: MattermostUser =
+            serde_json::from_str(r#"{"id": "u1", "auth_service": null}"#).unwrap();
+        assert_eq!(user_null.auth_service, "");
+
+        let user_missing: MattermostUser = serde_json::from_str(r#"{"id": "u1"}"#).unwrap();
+        assert_eq!(user_missing.auth_service, "");
+    }
+
+    #[test]
+    fn deactivate_account_sequence_contract_and_endpoint_validation() {
+        let req = UpdateUserActiveRequest { active: false };
+        assert_eq!(serde_json::to_string(&req).unwrap(), r#"{"active":false}"#);
+
+        let dummy_session = LoginSuccess {
+            server_url: "https://example.com".to_string(),
+            user: sample_user("u1", "alice", "Alice", "Smith"),
+            token: Some("tok".to_string()),
+        };
+        assert!(update_user_active(&dummy_session, "   ", false).is_err());
+        assert!(revoke_all_sessions_for_user(&dummy_session, "   ").is_err());
+
+        let mut step2_called = false;
+        let err = run_deactivate_account_sequence(
+            || Err("permission denied".to_string()),
+            || {
+                step2_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "permission denied");
+        assert!(
+            !step2_called,
+            "step 2 must not run when updateUserActive(false) fails"
+        );
+
+        let steps = std::cell::RefCell::new(Vec::new());
+        run_deactivate_account_sequence(
+            || {
+                steps.borrow_mut().push("update_active_false");
+                Ok(())
+            },
+            || {
+                steps.borrow_mut().push("revoke_all_sessions");
+                Ok(())
+            },
+        )
+        .expect("both steps succeeding should succeed");
+        assert_eq!(
+            *steps.borrow(),
+            vec!["update_active_false", "revoke_all_sessions"]
+        );
+
+        let mut step2_ran = false;
+        run_deactivate_account_sequence(
+            || Ok(()),
+            || {
+                step2_ran = true;
+                Err("401 Invalid or expired session".to_string())
+            },
+        )
+        .expect("step 2 failure after step 1 success must still allow local sign-out");
+        assert!(step2_ran);
+    }
+
+    #[test]
+    fn server_client_config_enable_join_leave_message_by_default_deserializes() {
+        let on: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": "true"}"#).unwrap();
+        assert_eq!(on.enable_join_leave_message_by_default, "true");
+
+        let off: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": "false"}"#).unwrap();
+        assert_eq!(off.enable_join_leave_message_by_default, "false");
+
+        let null_val: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableJoinLeaveMessageByDefault": null}"#).unwrap();
+        assert_eq!(null_val.enable_join_leave_message_by_default, "");
+
+        let missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.enable_join_leave_message_by_default, "");
     }
 
     #[test]
