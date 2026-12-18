@@ -1387,6 +1387,24 @@ pub fn mark_channel_viewed(
     Ok(())
 }
 
+/// Optimistically clears local unread, mention, and urgent mention counts for the given channels.
+pub fn mark_channels_read_optimistically(data: &mut TeamSidebarData, channel_ids: &[String]) {
+    for channel_id in channel_ids {
+        let Some(channel) = data.channels.iter().find(|c| &c.id == channel_id) else {
+            continue;
+        };
+        let total = channel.total_msg_count;
+        let total_root = channel.total_msg_count_root;
+        if let Some(member) = data.members_by_channel.get_mut(channel_id) {
+            member.msg_count = total;
+            member.msg_count_root = total_root;
+            member.mention_count = 0;
+            member.mention_count_root = 0;
+            member.urgent_mention_count = 0;
+        }
+    }
+}
+
 pub fn update_sidebar_category(
     session: &LoginSuccess,
     team_id: &str,
@@ -3894,5 +3912,81 @@ mod tests {
                 .all(|s| s.category_type != UNREADS_CATEGORY_TYPE),
             "UNREADS should be omitted when no unread channels match search query"
         );
+    }
+
+    #[test]
+    fn mark_channels_read_optimistically_clears_unreads_mentions_and_urgent_across_channels() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+
+        // Make c_town (plain unread), c_priv (mention + urgent), and c_dm_alice (CRT root unread + mention_root) unread.
+        {
+            let m_town = data.members_by_channel.get_mut("c_town").unwrap();
+            m_town.msg_count = 7;
+            m_town.msg_count_root = 3;
+        }
+        {
+            let m_priv = data.members_by_channel.get_mut("c_priv").unwrap();
+            m_priv.msg_count = 8;
+            m_priv.msg_count_root = 4;
+            m_priv.mention_count = 2;
+            m_priv.mention_count_root = 1;
+            m_priv.urgent_mention_count = 1;
+        }
+        data.members_by_channel.insert(
+            "c_dm_alice".to_string(),
+            ChannelMember {
+                channel_id: "c_dm_alice".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 9,
+                msg_count_root: 4,
+                mention_count: 1,
+                mention_count_root: 1,
+                urgent_mention_count: 0,
+                last_viewed_at: 0,
+                notify_props: Default::default(),
+            },
+        );
+
+        let before = build_sidebar_sections_with_settings(
+            &data, &me, None, "", false, false, "username", true,
+        );
+        assert_eq!(before[0].category_type, UNREADS_CATEGORY_TYPE);
+        let unread_ids: Vec<String> = before[0]
+            .items
+            .iter()
+            .map(|item| item.channel.id.clone())
+            .collect();
+        assert_eq!(unread_ids.len(), 3);
+
+        mark_channels_read_optimistically(&mut data, &unread_ids);
+
+        for id in &unread_ids {
+            let channel = data.channels.iter().find(|c| &c.id == id).unwrap();
+            let member = data.members_by_channel.get(id).unwrap();
+            assert_eq!(member.msg_count, channel.total_msg_count);
+            assert_eq!(member.msg_count_root, channel.total_msg_count_root);
+            assert_eq!(member.mention_count, 0);
+            assert_eq!(member.mention_count_root, 0);
+            assert_eq!(member.urgent_mention_count, 0);
+        }
+
+        let after = build_sidebar_sections_with_settings(
+            &data, &me, None, "", false, false, "username", true,
+        );
+        assert!(
+            after
+                .iter()
+                .all(|s| s.category_type != UNREADS_CATEGORY_TYPE),
+            "UNREADS category should be omitted once all unread channels are marked read"
+        );
+        let all_items: Vec<&SidebarChannelItem> =
+            after.iter().flat_map(|s| s.items.iter()).collect();
+        for id in &unread_ids {
+            let item = all_items.iter().find(|i| &i.channel.id == id).unwrap();
+            assert!(!item.is_unread);
+            assert_eq!(item.mentions, 0);
+            assert!(!item.has_urgent);
+        }
     }
 }

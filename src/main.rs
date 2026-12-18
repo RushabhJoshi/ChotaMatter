@@ -1388,18 +1388,8 @@ impl LoginApp {
         }
 
         // Optimistically clear unread/mention badges in the sidebar.
-        if let Some(data) = self.sidebar_data.as_mut()
-            && let Some(channel) = data.channels.iter().find(|c| c.id == channel_id)
-        {
-            let total = channel.total_msg_count;
-            let total_root = channel.total_msg_count_root;
-            if let Some(member) = data.members_by_channel.get_mut(&channel_id) {
-                member.msg_count = total;
-                member.msg_count_root = total_root;
-                member.mention_count = 0;
-                member.mention_count_root = 0;
-                member.urgent_mention_count = 0;
-            }
+        if let Some(data) = self.sidebar_data.as_mut() {
+            mattermost::mark_channels_read_optimistically(data, std::slice::from_ref(&channel_id));
         }
 
         self.rebuild_active_timeline(false, cx);
@@ -1417,6 +1407,50 @@ impl LoginApp {
                 .detach();
         }
         cx.notify();
+    }
+
+    /// Optimistically marks all channels in the Unreads Category as read and dispatches
+    /// `POST /api/v4/channels/members/me/view` for each in the background, refreshing
+    /// the sidebar from the server if any request fails.
+    pub(crate) fn mark_all_unreads_read(
+        &mut self,
+        channel_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if channel_ids.is_empty() || !self.filter_query.trim().is_empty() {
+            return;
+        }
+
+        if let Some(data) = self.sidebar_data.as_mut() {
+            mattermost::mark_channels_read_optimistically(data, &channel_ids);
+        }
+        cx.notify();
+
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let any_failed = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut failed = false;
+                    for channel_id in &channel_ids {
+                        if mattermost::mark_channel_viewed(&session, channel_id, None).is_err() {
+                            failed = true;
+                        }
+                    }
+                    failed
+                })
+                .await;
+
+            if any_failed {
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_sidebar(cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_channel_posts(
