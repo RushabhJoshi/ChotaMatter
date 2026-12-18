@@ -1332,6 +1332,12 @@ impl LoginApp {
             tz,
             today,
         );
+        let unread_scroll_target = if !preserve_anchor {
+            let unread_scroll_position = self.advanced_settings().unread_scroll_position;
+            chat::resolve_unread_scroll_target(&new_rows, cache, unread_scroll_position)
+        } else {
+            chat::UnreadScrollTarget::Bottom
+        };
         let new_len = new_rows.len();
         self.active_timeline = Arc::new(new_rows);
 
@@ -1350,6 +1356,13 @@ impl LoginApp {
                     },
                     cx,
                 );
+            });
+        } else if !preserve_anchor
+            && let chat::UnreadScrollTarget::Row(target_idx) = unread_scroll_target
+        {
+            self.message_scroller.update(cx, |s, cx| {
+                s.reset(new_len, cx);
+                s.scroll_to_item(target_idx, cx);
             });
         } else {
             self.message_scroller.update(cx, |s, cx| {
@@ -1396,8 +1409,13 @@ impl LoginApp {
             .unwrap_or((false, 0));
 
         {
+            let unread_scroll_position = self.advanced_settings().unread_scroll_position;
             let cache = self.chat_caches.entry(channel_id.clone()).or_default();
-            if is_unread && cache.initial_last_viewed_at == 0 && last_viewed_at > 0 {
+            if !is_unread
+                || unread_scroll_position == settings::UnreadScrollPosition::StartFromNewest
+            {
+                cache.initial_last_viewed_at = 0;
+            } else if cache.initial_last_viewed_at == 0 && last_viewed_at > 0 {
                 cache.initial_last_viewed_at = last_viewed_at;
             }
         }

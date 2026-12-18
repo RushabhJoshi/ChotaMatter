@@ -44,6 +44,7 @@ pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
 pub const ADVANCED_SETTINGS_CATEGORY: &str = "advanced_settings";
 pub const PREF_SEND_ON_CTRL_ENTER: &str = "send_on_ctrl_enter";
 pub const PREF_CODE_BLOCK_CTRL_ENTER: &str = "code_block_ctrl_enter";
+pub const PREF_UNREAD_SCROLL_POSITION: &str = "unread_scroll_position";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
@@ -77,6 +78,7 @@ pub enum SidebarSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvancedSection {
     SendOnCtrlEnter,
+    UnreadScrollPosition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,9 +588,39 @@ impl SendOnCtrlEnterMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadScrollPosition {
+    StartFromLeftOff,
+    StartFromNewest,
+}
+
+impl UnreadScrollPosition {
+    pub fn from_pref_value(value: &str) -> Self {
+        match value.trim() {
+            "start_from_newest" => Self::StartFromNewest,
+            _ => Self::StartFromLeftOff,
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::StartFromLeftOff => "Start me where I left off",
+            Self::StartFromNewest => "Start me at the newest message",
+        }
+    }
+
+    pub fn to_pref_value(self) -> &'static str {
+        match self {
+            Self::StartFromLeftOff => "start_from_left_off",
+            Self::StartFromNewest => "start_from_newest",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvancedSettings {
     pub send_on_ctrl_enter: SendOnCtrlEnterMode,
+    pub unread_scroll_position: UnreadScrollPosition,
 }
 
 impl AdvancedSettings {
@@ -612,11 +644,29 @@ impl AdvancedSettings {
         } else {
             SendOnCtrlEnterMode::Off
         };
-        Self { send_on_ctrl_enter }
+        let unread_scroll_position = find_preference(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+        )
+        .map(UnreadScrollPosition::from_pref_value)
+        .unwrap_or(UnreadScrollPosition::StartFromLeftOff);
+        Self {
+            send_on_ctrl_enter,
+            unread_scroll_position,
+        }
     }
 
     pub fn send_on_ctrl_enter_summary(&self) -> &'static str {
         self.send_on_ctrl_enter.summary_label()
+    }
+
+    pub fn unread_scroll_position_summary(&self) -> &'static str {
+        self.unread_scroll_position.summary_label()
+    }
+
+    pub fn unread_scroll_position_title() -> &'static str {
+        "Scroll position when viewing an unread channel"
     }
 
     pub fn send_on_ctrl_enter_title() -> &'static str {
@@ -639,12 +689,14 @@ impl AdvancedSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvancedSectionDraft {
     SendOnCtrlEnter(SendOnCtrlEnterMode),
+    UnreadScrollPosition(UnreadScrollPosition),
 }
 
 impl AdvancedSectionDraft {
     pub fn section(&self) -> AdvancedSection {
         match self {
             Self::SendOnCtrlEnter(_) => AdvancedSection::SendOnCtrlEnter,
+            Self::UnreadScrollPosition(_) => AdvancedSection::UnreadScrollPosition,
         }
     }
 
@@ -666,6 +718,14 @@ impl AdvancedSectionDraft {
                         value: code_block_ctrl_enter.to_string(),
                     },
                 ]
+            }
+            Self::UnreadScrollPosition(position) => {
+                vec![Preference {
+                    user_id: user_id.to_string(),
+                    category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                    name: PREF_UNREAD_SCROLL_POSITION.to_string(),
+                    value: position.to_pref_value().to_string(),
+                }]
             }
         }
     }
@@ -1069,6 +1129,9 @@ impl UserSettingsModalState {
         let draft = match section {
             AdvancedSection::SendOnCtrlEnter => {
                 AdvancedSectionDraft::SendOnCtrlEnter(resolved.send_on_ctrl_enter)
+            }
+            AdvancedSection::UnreadScrollPosition => {
+                AdvancedSectionDraft::UnreadScrollPosition(resolved.unread_scroll_position)
             }
         };
         self.set_advanced_draft(draft);
@@ -1486,6 +1549,7 @@ fn render_advanced_setting_section(
     let is_expanded = modal.expanded_advanced_section == Some(section);
     let key = match section {
         AdvancedSection::SendOnCtrlEnter => "send-on-ctrl-enter",
+        AdvancedSection::UnreadScrollPosition => "unread-scroll-position",
     };
 
     render_setting_section_frame(
@@ -2455,7 +2519,7 @@ pub fn render_user_settings_modal(
                                                     Some(AdvancedSectionDraft::SendOnCtrlEnter(
                                                         mode,
                                                     )) => mode,
-                                                    None => advanced.send_on_ctrl_enter,
+                                                    _ => advanced.send_on_ctrl_enter,
                                                 };
                                                 let ctrl_send_options = [
                                                     (
@@ -2489,15 +2553,66 @@ pub fn render_user_settings_modal(
                                                     )
                                                 })
                                                 .collect();
-                                                vec![render_advanced_setting_section(
-                                                    AdvancedSection::SendOnCtrlEnter,
-                                                    AdvancedSettings::send_on_ctrl_enter_title(),
-                                                    advanced.send_on_ctrl_enter_summary(),
-                                                    AdvancedSettings::send_on_ctrl_enter_help(),
-                                                    modal,
-                                                    ctrl_send_options,
-                                                    cx,
-                                                )]
+
+                                                let selected_unread_scroll = match modal
+                                                    .advanced_draft
+                                                {
+                                                    Some(
+                                                        AdvancedSectionDraft::UnreadScrollPosition(
+                                                            position,
+                                                        ),
+                                                    ) => position,
+                                                    _ => advanced.unread_scroll_position,
+                                                };
+                                                let unread_scroll_options = [
+                                                    (
+                                                        "settings-unread-scroll-left-off",
+                                                        UnreadScrollPosition::StartFromLeftOff,
+                                                    ),
+                                                    (
+                                                        "settings-unread-scroll-newest",
+                                                        UnreadScrollPosition::StartFromNewest,
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, position)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        position.summary_label(),
+                                                        selected_unread_scroll == position,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::UnreadScrollPosition(
+                                                                    position,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
+
+                                                vec![
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::SendOnCtrlEnter,
+                                                        AdvancedSettings::send_on_ctrl_enter_title(),
+                                                        advanced.send_on_ctrl_enter_summary(),
+                                                        AdvancedSettings::send_on_ctrl_enter_help(),
+                                                        modal,
+                                                        ctrl_send_options,
+                                                        cx,
+                                                    ),
+                                                    render_advanced_setting_section(
+                                                        AdvancedSection::UnreadScrollPosition,
+                                                        AdvancedSettings::unread_scroll_position_title(),
+                                                        advanced.unread_scroll_position_summary(),
+                                                        "Choose where to scroll when opening an unread channel.",
+                                                        modal,
+                                                        unread_scroll_options,
+                                                        cx,
+                                                    ),
+                                                ]
                                             }
                                         }),
                                 ),
@@ -3946,6 +4061,116 @@ mod tests {
         assert_eq!(modal.expanded_advanced_section, None);
         assert_eq!(modal.advanced_draft, None);
         assert_eq!(modal.error, None);
+    }
+
+    #[test]
+    fn advanced_settings_resolve_unread_scroll_position_defaults_and_modes() {
+        let default_resolved = AdvancedSettings::resolve(&[]);
+        assert_eq!(
+            default_resolved.unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+        assert_eq!(
+            default_resolved.unread_scroll_position_summary(),
+            "Start me where I left off"
+        );
+
+        let newest_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "start_from_newest",
+        )];
+        let newest_resolved = AdvancedSettings::resolve(&newest_prefs);
+        assert_eq!(
+            newest_resolved.unread_scroll_position,
+            UnreadScrollPosition::StartFromNewest
+        );
+        assert_eq!(
+            newest_resolved.unread_scroll_position_summary(),
+            "Start me at the newest message"
+        );
+
+        let left_off_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "start_from_left_off",
+        )];
+        assert_eq!(
+            AdvancedSettings::resolve(&left_off_prefs).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+
+        let invalid_prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_UNREAD_SCROLL_POSITION,
+            "invalid",
+        )];
+        assert_eq!(
+            AdvancedSettings::resolve(&invalid_prefs).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+    }
+
+    #[test]
+    fn advanced_settings_unread_scroll_position_edit_save_and_rollback() {
+        let mut prefs = vec![pref(
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            "true",
+        )];
+        let resolved_adv = AdvancedSettings::resolve(&prefs);
+        assert_eq!(
+            resolved_adv.unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert!(modal.begin_edit_advanced(AdvancedSection::UnreadScrollPosition, &resolved_adv));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::UnreadScrollPosition)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::UnreadScrollPosition(
+                UnreadScrollPosition::StartFromLeftOff
+            ))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::UnreadScrollPosition(
+            UnreadScrollPosition::StartFromNewest,
+        ));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("expected pending save");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preference save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_UNREAD_SCROLL_POSITION);
+        assert_eq!(pref_pending.payload[0].value, "start_from_newest");
+
+        // Optimistic apply updated prefs immediately while preserving unrelated prefs.
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs).unread_scroll_position,
+            UnreadScrollPosition::StartFromNewest
+        );
+        assert_eq!(
+            find_preference(&prefs, ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER),
+            Some("true")
+        );
+
+        // Simulated save error rolls back prefs and surfaces inline error.
+        let mut tz = UserTimezone::default();
+        modal.finish_save_err("network failure".to_string(), &mut prefs, &mut tz, &pending);
+        assert_eq!(modal.error.as_deref(), Some("network failure"));
+        assert_eq!(modal.expanded_advanced_section, None);
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs).unread_scroll_position,
+            UnreadScrollPosition::StartFromLeftOff
+        );
     }
 
     #[test]
