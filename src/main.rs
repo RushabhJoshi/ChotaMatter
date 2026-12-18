@@ -195,6 +195,14 @@ impl LoginApp {
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
+            cx.observe(&channel_composer.input, |this, _, cx| {
+                let mode = this.advanced_settings().send_on_ctrl_enter;
+                this.channel_composer.sync_submit_on_enter(mode, cx);
+            }),
+            cx.observe(&thread_composer.input, |this, _, cx| {
+                let mode = this.advanced_settings().send_on_ctrl_enter;
+                this.thread_composer.sync_submit_on_enter(mode, cx);
+            }),
         ];
 
         let mut app = Self {
@@ -1240,6 +1248,10 @@ impl LoginApp {
         settings::SidebarSettings::resolve(&self.preferences, &self.server_client_config)
     }
 
+    pub(crate) fn advanced_settings(&self) -> settings::AdvancedSettings {
+        settings::AdvancedSettings::resolve(&self.preferences)
+    }
+
     fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
@@ -1247,6 +1259,9 @@ impl LoginApp {
         if self.sidebar_settings().show_unread_section {
             self.unread_only = false;
         }
+        let send_mode = self.advanced_settings().send_on_ctrl_enter;
+        self.channel_composer.sync_submit_on_enter(send_mode, cx);
+        self.thread_composer.sync_submit_on_enter(send_mode, cx);
         self.rebuild_active_timeline(true, cx);
         cx.notify();
     }
@@ -1721,6 +1736,56 @@ impl LoginApp {
         }
     }
 
+    fn handle_composer_input_event(
+        &mut self,
+        target: composer::ComposerTarget,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self.advanced_settings().send_on_ctrl_enter;
+        match event {
+            InputEvent::PressEnter { secondary, shift } => {
+                let key = if *shift {
+                    composer::ComposerEnterKey::ShiftEnter
+                } else if *secondary {
+                    composer::ComposerEnterKey::CtrlOrCmdEnter
+                } else {
+                    composer::ComposerEnterKey::Enter
+                };
+                let (text, cursor) = {
+                    let state = self.composer_for(&target).input.read(cx);
+                    (state.value().to_string(), state.cursor())
+                };
+                match composer::resolve_composer_key_action(&text, cursor, key, mode) {
+                    composer::ComposerKeyDecision::Submit { updated_text } => {
+                        if let Some(updated) = updated_text {
+                            self.composer_for_mut(&target)
+                                .input
+                                .update(cx, |state, cx| {
+                                    state.set_value(updated, window, cx);
+                                });
+                        }
+                        self.send_composer_message(target, window, cx);
+                    }
+                    composer::ComposerKeyDecision::InsertNewline { continue_list } => {
+                        if continue_list {
+                            self.composer_for_mut(&target)
+                                .handle_shift_enter(window, cx);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            InputEvent::Change => {
+                self.composer_for_mut(&target)
+                    .sync_submit_on_enter(mode, cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     fn on_channel_composer_event(
         &mut self,
         _state: &Entity<gpui_kit::component::input::TextareaState>,
@@ -1728,25 +1793,11 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            InputEvent::PressEnter {
-                secondary: false,
-                shift: false,
-            } => {
-                if let Some(channel_id) = self.selected_channel_id.clone() {
-                    let target = composer::ComposerTarget::Channel { channel_id };
-                    self.send_composer_message(target, window, cx);
-                }
-            }
-            InputEvent::PressEnter {
-                secondary: false,
-                shift: true,
-            } => {
-                self.channel_composer.handle_shift_enter(window, cx);
-                cx.notify();
-            }
-            InputEvent::Change => cx.notify(),
-            _ => {}
+        if let Some(channel_id) = self.selected_channel_id.clone() {
+            let target = composer::ComposerTarget::Channel { channel_id };
+            self.handle_composer_input_event(target, event, window, cx);
+        } else if matches!(event, InputEvent::Change) {
+            cx.notify();
         }
     }
 
@@ -1757,28 +1808,14 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event {
-            InputEvent::PressEnter {
-                secondary: false,
-                shift: false,
-            } => {
-                if let Some(thread) = &self.active_thread {
-                    let target = composer::ComposerTarget::Thread {
-                        channel_id: thread.channel_id.clone(),
-                        root_id: thread.root_post_id.clone(),
-                    };
-                    self.send_composer_message(target, window, cx);
-                }
-            }
-            InputEvent::PressEnter {
-                secondary: false,
-                shift: true,
-            } => {
-                self.thread_composer.handle_shift_enter(window, cx);
-                cx.notify();
-            }
-            InputEvent::Change => cx.notify(),
-            _ => {}
+        if let Some(thread) = &self.active_thread {
+            let target = composer::ComposerTarget::Thread {
+                channel_id: thread.channel_id.clone(),
+                root_id: thread.root_post_id.clone(),
+            };
+            self.handle_composer_input_event(target, event, window, cx);
+        } else if matches!(event, InputEvent::Change) {
+            cx.notify();
         }
     }
 
@@ -3110,7 +3147,11 @@ impl LoginApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.user_settings_modal.is_some() {
+        if self
+            .user_settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.is_saving)
+        {
             self.user_settings_modal = None;
             self.clear_timezone_search(window, cx);
             cx.notify();
@@ -3161,6 +3202,21 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn edit_advanced_settings_section(
+        &mut self,
+        section: settings::AdvancedSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.advanced_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit_advanced(section, &resolved)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn update_display_settings_draft(
         &mut self,
         draft: settings::DisplaySectionDraft,
@@ -3179,6 +3235,17 @@ impl LoginApp {
     ) {
         if let Some(modal) = self.user_settings_modal.as_mut() {
             modal.set_sidebar_draft(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_advanced_settings_draft(
+        &mut self,
+        draft: settings::AdvancedSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_advanced_draft(draft);
             cx.notify();
         }
     }
@@ -3234,6 +3301,25 @@ impl LoginApp {
             .user_settings_modal
             .as_mut()
             .and_then(|modal| modal.prepare_sidebar_save(&session.user.id, &mut self.preferences))
+        else {
+            return;
+        };
+
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
+    pub(crate) fn save_advanced_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(pending) = self
+            .user_settings_modal
+            .as_mut()
+            .and_then(|modal| modal.prepare_advanced_save(&session.user.id, &mut self.preferences))
         else {
             return;
         };
@@ -3770,7 +3856,9 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.forward_modal.is_some() {
+                    if this.user_settings_modal.is_some() {
+                        this.close_user_settings(Some(window), cx);
+                    } else if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
                     } else if this.post_overlay.is_some() {
                         this.close_post_overlay(cx);
