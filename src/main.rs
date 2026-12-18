@@ -60,6 +60,11 @@ fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_
     }
 }
 
+struct PendingJump {
+    channel_id: String,
+    thread_root_id: Option<String>,
+}
+
 pub(crate) struct LoginApp {
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
@@ -83,6 +88,8 @@ pub(crate) struct LoginApp {
     pub(crate) filter_query: String,
     pub(crate) unread_only: bool,
     pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
+    pub(crate) channels_by_id: HashMap<String, mattermost::Channel>,
+    pub(crate) in_flight_channel_fetches: HashSet<String>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) avatars: HashMap<String, AvatarState>,
     pub(crate) file_previews: HashMap<String, AvatarState>,
@@ -92,6 +99,7 @@ pub(crate) struct LoginApp {
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
     pub(crate) active_thread: Option<chat::ActiveThreadState>,
+    pending_jump: Option<PendingJump>,
     pub(crate) channel_composer: composer::ComposerState,
     pub(crate) thread_composer: composer::ComposerState,
     pub(crate) channel_composer_key: Option<String>,
@@ -276,6 +284,8 @@ impl LoginApp {
             filter_query: String::new(),
             unread_only: false,
             chat_caches: HashMap::new(),
+            channels_by_id: HashMap::new(),
+            in_flight_channel_fetches: HashSet::new(),
             users_by_id: HashMap::new(),
             avatars: HashMap::new(),
             file_previews: HashMap::new(),
@@ -285,6 +295,7 @@ impl LoginApp {
             message_scroller,
             thread_scroller: ScrollHandle::new(),
             active_thread: None,
+            pending_jump: None,
             channel_composer,
             thread_composer,
             channel_composer_key: None,
@@ -443,6 +454,11 @@ impl LoginApp {
                 }
 
                 self.handle_posted_notification(&posted, cx);
+                search::apply_posted_to_rhs_list(
+                    self.search.mode,
+                    &mut self.search.results,
+                    &posted.post,
+                );
                 true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
@@ -457,8 +473,94 @@ impl LoginApp {
                 self.apply_updated_user(user);
                 true
             }
+            websocket::WebSocketEvent::PreferenceChanged(pref) => {
+                self.handle_preference_sync(vec![pref], false)
+            }
+            websocket::WebSocketEvent::PreferencesChanged(prefs) => {
+                self.handle_preference_sync(prefs, false)
+            }
+            websocket::WebSocketEvent::PreferencesDeleted(prefs) => {
+                self.handle_preference_sync(prefs, true)
+            }
+            websocket::WebSocketEvent::PostEdited(edited_post) => self
+                .apply_post_mutation_across_views(
+                    |cache| chat::apply_post_edited_to_cache(cache, &edited_post),
+                    |thread| chat::apply_post_edited_to_thread(thread, &edited_post),
+                    |mode, results| {
+                        search::apply_post_edited_to_rhs_list(mode, results, &edited_post)
+                    },
+                    cx,
+                ),
+            websocket::WebSocketEvent::PostDeleted(deleted_post) => self
+                .apply_post_mutation_across_views(
+                    |cache| chat::apply_post_deleted_to_cache(cache, &deleted_post.id),
+                    |thread| chat::apply_post_deleted_to_thread(thread, &deleted_post.id),
+                    |mode, results| {
+                        search::apply_post_deleted_to_rhs_list(mode, results, &deleted_post.id)
+                    },
+                    cx,
+                ),
             websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
         }
+    }
+
+    fn apply_post_mutation_across_views(
+        &mut self,
+        update_cache: impl Fn(&mut chat::ChannelChatCache) -> bool,
+        update_thread: impl Fn(&mut chat::ActiveThreadState) -> bool,
+        update_rhs: impl Fn(search::RhsMode, &mut Vec<search::SearchResultItem>) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut updated_active_channel = false;
+        let mut changed = false;
+        let active_channel = self.selected_channel_id.clone();
+        for (ch_id, cache) in &mut self.chat_caches {
+            if update_cache(cache) {
+                changed = true;
+                if active_channel.as_deref() == Some(ch_id.as_str()) {
+                    updated_active_channel = true;
+                }
+            }
+        }
+        if let Some(thread) = self.active_thread.as_mut()
+            && update_thread(thread)
+        {
+            changed = true;
+        }
+        if update_rhs(self.search.mode, &mut self.search.results) {
+            changed = true;
+        }
+        if updated_active_channel {
+            self.rebuild_active_timeline(true, cx);
+        }
+        changed
+    }
+
+    fn handle_preference_sync(&mut self, prefs: Vec<Preference>, deleted: bool) -> bool {
+        let mut cached_posts = HashMap::new();
+        if !deleted && self.search.mode == search::RhsMode::SavedMessages {
+            for pref in &prefs {
+                if pref.is_flagged_post_saved()
+                    && let Some(post) = self.find_post(&pref.name).cloned().or_else(|| {
+                        self.search
+                            .results
+                            .iter()
+                            .find(|item| item.post.id == pref.name)
+                            .map(|item| item.post.clone())
+                    })
+                {
+                    cached_posts.insert(pref.name.clone(), post);
+                }
+            }
+        }
+        apply_preference_sync_events(
+            &mut self.preferences,
+            prefs,
+            deleted,
+            self.search.mode,
+            &mut self.search.results,
+            |id| cached_posts.get(id).cloned(),
+        )
     }
 
     fn handle_posted_notification(
@@ -708,16 +810,221 @@ impl LoginApp {
         cx.notify();
     }
 
-    pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
-        if self.search.dropdown_open {
+    fn apply_rhs_transition(
+        &mut self,
+        action: search::RhsAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> search::RhsTransition {
+        let transition = search::transition_rhs(self.search.mode, action);
+        self.search.mode = transition.next_mode;
+        if transition.clear_thread {
+            self.active_thread = None;
+        }
+        if transition.clear_search_query {
+            self.search.query.clear();
+            self.search.last_submitted_query = None;
+            if let Some(window) = window {
+                self.search.input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
+        }
+        transition
+    }
+
+    pub(crate) fn close_rhs(&mut self, cx: &mut Context<Self>) {
+        if self.search.mode != search::RhsMode::Closed
+            || self.search.dropdown_open
+            || self.active_thread.is_some()
+        {
+            self.apply_rhs_transition(search::RhsAction::Close, None, cx);
             self.search.dropdown_open = false;
             cx.notify();
         }
     }
 
-    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
-        if self.search.is_open || self.search.dropdown_open {
-            self.search.is_open = false;
+    pub(crate) fn toggle_recent_mentions(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.dropdown_open = false;
+        let transition =
+            self.apply_rhs_transition(search::RhsAction::ToggleRecentMentions, window, cx);
+        if transition.should_fetch {
+            self.fetch_recent_mentions(0, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fetch_recent_mentions(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(terms) = search::build_recent_mentions_query(&session.user) else {
+            self.search.request_seq = self.search.request_seq.wrapping_add(1);
+            self.search.is_loading = false;
+            self.search.error = None;
+            self.search.results.clear();
+            self.search.has_searched = true;
+            self.search.has_more = false;
+            self.search.page = 0;
+            cx.notify();
+            return;
+        };
+
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
+        self.search.is_loading = true;
+        self.search.error = None;
+        self.search.has_searched = true;
+        self.search.page = page;
+        if page == 0 {
+            self.search.results.clear();
+            self.search.has_more = false;
+        }
+        cx.notify();
+
+        let tz_offset = search::time_zone_offset_seconds(&self.display_settings().timezone);
+        let request = mattermost::PostSearchRequest::recent_mentions(terms, tz_offset, page);
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::search_posts(&session, None, &request, &known_user_ids)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::RecentMentions,
+                    None,
+                    page,
+                    Some(mattermost::PostSearchRequest::RECENT_MENTIONS_PER_PAGE),
+                    result,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_saved_messages(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.dropdown_open = false;
+        let transition =
+            self.apply_rhs_transition(search::RhsAction::ToggleSavedMessages, window, cx);
+        if transition.should_fetch {
+            self.fetch_saved_messages(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fetch_saved_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
+        self.search.is_loading = true;
+        self.search.error = None;
+        self.search.has_searched = true;
+        self.search.page = 0;
+        self.search.has_more = false;
+        self.search.results.clear();
+        cx.notify();
+
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_flagged_posts(&session, &known_user_ids) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::SavedMessages,
+                    None,
+                    0,
+                    None,
+                    result,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn apply_rhs_post_list_payload(
+        &mut self,
+        req_seq: u64,
+        expected_mode: search::RhsMode,
+        expected_query: Option<&str>,
+        page: usize,
+        page_size: Option<usize>,
+        result: Result<mattermost::PostSearchPayload, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search.request_seq != req_seq || self.search.mode != expected_mode {
+            return;
+        }
+        if let Some(query) = expected_query
+            && self.search.last_submitted_query.as_deref() != Some(query)
+        {
+            return;
+        }
+        self.search.is_loading = false;
+        match result {
+            Ok(mut payload) => {
+                let users = std::mem::take(&mut payload.users);
+                self.merge_users(users, cx);
+                self.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                let post_list = payload.post_list;
+                let returned_count = post_list.order.len();
+                let mut new_items = Vec::with_capacity(returned_count);
+                for post_id in &post_list.order {
+                    if let Some(post) = post_list.posts.get(post_id) {
+                        let matches = post_list.matches.get(post_id).cloned().unwrap_or_default();
+                        new_items.push(search::SearchResultItem {
+                            post: post.clone(),
+                            matches,
+                        });
+                    }
+                }
+                let missing_channels: Vec<String> = new_items
+                    .iter()
+                    .map(|item| item.post.channel_id.clone())
+                    .collect();
+                if page == 0 {
+                    self.search.results = new_items;
+                } else {
+                    self.search.results.extend(new_items);
+                }
+                self.search.has_more = page_size.is_some_and(|size| returned_count >= size);
+                self.search.error = None;
+                self.ensure_channels_loaded(missing_channels, cx);
+            }
+            Err(err) => {
+                self.search.error = Some(err.into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_search_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.search.dropdown_open {
             self.search.dropdown_open = false;
             cx.notify();
         }
@@ -824,8 +1131,10 @@ impl LoginApp {
             return;
         }
 
-        self.search.is_open = true;
+        self.apply_rhs_transition(search::RhsAction::OpenSearchResults, None, cx);
         self.search.dropdown_open = false;
+        self.search.request_seq = self.search.request_seq.wrapping_add(1);
+        let req_seq = self.search.request_seq;
         self.search.is_loading = true;
         self.search.error = None;
         self.search.has_searched = true;
@@ -863,41 +1172,101 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                if this.search.last_submitted_query.as_deref() != Some(terms.as_str()) {
-                    return;
-                }
-                this.search.is_loading = false;
-                match result {
-                    Ok(mut payload) => {
-                        let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
-                        let post_list = payload.post_list;
-                        let returned_count = post_list.order.len();
-                        let mut new_items = Vec::with_capacity(returned_count);
-                        for post_id in &post_list.order {
-                            if let Some(post) = post_list.posts.get(post_id) {
-                                let matches =
-                                    post_list.matches.get(post_id).cloned().unwrap_or_default();
-                                new_items.push(search::SearchResultItem {
-                                    post: post.clone(),
-                                    matches,
-                                });
+                this.apply_rhs_post_list_payload(
+                    req_seq,
+                    search::RhsMode::SearchResults,
+                    Some(terms.as_str()),
+                    page,
+                    Some(search::SEARCH_PAGE_SIZE),
+                    result,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn resolve_channel(&self, channel_id: &str) -> Option<&mattermost::Channel> {
+        self.sidebar_data
+            .as_ref()
+            .and_then(|data| data.channels.iter().find(|c| c.id == channel_id))
+            .or_else(|| self.channels_by_id.get(channel_id))
+    }
+
+    pub(crate) fn ensure_channels_loaded(
+        &mut self,
+        channel_ids: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for channel_id in channel_ids {
+            if channel_id.is_empty() || !seen.insert(channel_id.clone()) {
+                continue;
+            }
+            if self.resolve_channel(&channel_id).is_some()
+                || self.in_flight_channel_fetches.contains(&channel_id)
+            {
+                continue;
+            }
+            self.in_flight_channel_fetches.insert(channel_id.clone());
+            missing.push(channel_id);
+        }
+
+        if missing.is_empty() {
+            return;
+        }
+
+        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        cx.spawn(async move |this, cx| {
+            let missing_for_bg = missing.clone();
+            let (fetched_channels, fetched_users) =
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut channels = Vec::new();
+                        let mut dm_user_ids = Vec::new();
+                        for cid in missing_for_bg {
+                            if let Ok(ch) = mattermost::fetch_channel(&session, &cid) {
+                                if ch.channel_type == "D"
+                                    && let Some(teammate_id) =
+                                        mattermost::get_user_id_from_channel_name(
+                                            &session.user.id,
+                                            &ch.name,
+                                        )
+                                    && !known_user_ids.contains(&teammate_id)
+                                {
+                                    dm_user_ids.push(teammate_id);
+                                }
+                                channels.push(ch);
                             }
                         }
-                        if page == 0 {
-                            this.search.results = new_items;
+                        let users = if dm_user_ids.is_empty() {
+                            HashMap::new()
                         } else {
-                            this.search.results.extend(new_items);
-                        }
-                        this.search.has_more = returned_count >= search::SEARCH_PAGE_SIZE;
-                        this.search.error = None;
-                    }
-                    Err(err) => {
-                        this.search.error = Some(err.into());
-                    }
+                            mattermost::fetch_users_by_ids(&session, &dm_user_ids)
+                        };
+                        (channels, users)
+                    })
+                    .await;
+
+            let _ = this.update(cx, |this, cx| {
+                for cid in &missing {
+                    this.in_flight_channel_fetches.remove(cid);
                 }
-                cx.notify();
+                let updated = !fetched_channels.is_empty() || !fetched_users.is_empty();
+                for ch in fetched_channels {
+                    this.channels_by_id.insert(ch.id.clone(), ch);
+                }
+                if !fetched_users.is_empty() {
+                    this.merge_users(fetched_users, cx);
+                }
+                if updated {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -909,17 +1278,44 @@ impl LoginApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let channel_id = post.channel_id.clone();
-        if self.selected_channel_id.as_deref() != Some(channel_id.as_str()) {
-            self.select_channel(channel_id, cx);
-        }
-        if !post.root_id.is_empty() {
-            self.search.is_open = false;
-            self.open_thread(post.root_id, window, cx);
+        let channel_team_id = self
+            .resolve_channel(&post.channel_id)
+            .map(|ch| ch.team_id.clone());
+        let plan = search::plan_rhs_jump(
+            &post,
+            channel_team_id.as_deref(),
+            self.active_team_id.as_deref(),
+            self.selected_channel_id.as_deref(),
+            self.search.mode,
+        );
+
+        if let Some(team_id) = plan.switch_to_team_id {
+            self.switch_team(team_id, cx);
+            self.pending_jump = plan.select_channel_id.map(|channel_id| PendingJump {
+                channel_id,
+                thread_root_id: plan.open_thread_root_id,
+            });
         } else {
-            self.show_toast("Jumped to channel", false, cx);
+            if let Some(channel_id) = plan.select_channel_id {
+                self.select_channel(channel_id, cx);
+            }
+            if let Some(root_id) = plan.open_thread_root_id {
+                self.open_thread_in_channel(post.channel_id, root_id, window, cx);
+            } else {
+                self.show_toast("Jumped to channel", false, cx);
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn reply_to_search_result(
+        &mut self,
+        post: mattermost::Post,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let plan = search::plan_rhs_reply(&post, self.search.mode);
+        self.open_thread_in_channel(plan.thread_channel_id, plan.thread_root_post_id, window, cx);
     }
 
     fn submit_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1071,7 +1467,8 @@ impl LoginApp {
         }
         self.active_team_id = Some(team_id);
         self.selected_channel_id = None;
-        self.active_thread = None;
+        self.pending_jump = None;
+        self.apply_rhs_transition(search::RhsAction::SwitchTeam, None, cx);
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.refresh_sidebar(cx);
@@ -1111,22 +1508,35 @@ impl LoginApp {
                                 .map(|(k, v)| (k.clone(), v.clone())),
                             cx,
                         );
-                        let keep_selected = this
-                            .selected_channel_id
-                            .as_ref()
-                            .is_some_and(|id| sidebar.channels.iter().any(|c| &c.id == id));
-                        let display = this.display_settings();
-                        let picked = if !keep_selected && let Some(session) = &this.session {
-                            Self::pick_initial_channel(&sidebar, session, &display)
+                        for ch in &sidebar.channels {
+                            this.channels_by_id.insert(ch.id.clone(), ch.clone());
+                        }
+                        if let Some(pending) = this.pending_jump.take() {
+                            this.sidebar_data = Some(sidebar);
+                            this.select_channel(pending.channel_id.clone(), cx);
+                            if let Some(root_id) = pending.thread_root_id {
+                                this.open_thread_in_channel(pending.channel_id, root_id, None, cx);
+                            } else {
+                                this.show_toast("Jumped to channel", false, cx);
+                            }
                         } else {
-                            None
-                        };
-                        this.sidebar_data = Some(sidebar);
-                        if let Some(ch_id) = picked {
-                            this.select_channel(ch_id, cx);
-                        } else if !keep_selected {
-                            this.selected_channel_id = None;
-                            this.rebuild_active_timeline(false, cx);
+                            let keep_selected = this
+                                .selected_channel_id
+                                .as_ref()
+                                .is_some_and(|id| sidebar.channels.iter().any(|c| &c.id == id));
+                            let display = this.display_settings();
+                            let picked = if !keep_selected && let Some(session) = &this.session {
+                                Self::pick_initial_channel(&sidebar, session, &display)
+                            } else {
+                                None
+                            };
+                            this.sidebar_data = Some(sidebar);
+                            if let Some(ch_id) = picked {
+                                this.select_channel(ch_id, cx);
+                            } else if !keep_selected {
+                                this.selected_channel_id = None;
+                                this.rebuild_active_timeline(false, cx);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1707,7 +2117,7 @@ impl LoginApp {
     pub(crate) fn select_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
         let prev_channel_id = self.selected_channel_id.clone();
         self.selected_channel_id = Some(channel_id.clone());
-        self.active_thread = None;
+        self.apply_rhs_transition(search::RhsAction::SwitchChannel, None, cx);
 
         // Capture last_viewed_at before optimistically clearing unread counts so the
         // "New Messages" separator can be placed at the right boundary.
@@ -1935,6 +2345,16 @@ impl LoginApp {
         let Some(channel_id) = self.selected_channel_id.clone() else {
             return;
         };
+        self.open_thread_in_channel(channel_id, root_post_id, window, cx);
+    }
+
+    pub(crate) fn open_thread_in_channel(
+        &mut self,
+        channel_id: String,
+        root_post_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -1948,6 +2368,8 @@ impl LoginApp {
             initial_order.push(root.id.clone());
         }
 
+        self.apply_rhs_transition(search::RhsAction::OpenThread, None, cx);
+        self.search.dropdown_open = false;
         self.active_thread = Some(chat::ActiveThreadState {
             channel_id: channel_id.clone(),
             root_post_id: root_post_id.clone(),
@@ -2027,7 +2449,7 @@ impl LoginApp {
     }
 
     pub(crate) fn close_thread(&mut self, cx: &mut Context<Self>) {
-        self.active_thread = None;
+        self.apply_rhs_transition(search::RhsAction::Close, None, cx);
         cx.notify();
     }
 
@@ -2827,6 +3249,8 @@ impl LoginApp {
         self.sidebar_error = None;
         self.selected_channel_id = None;
         self.chat_caches.clear();
+        self.channels_by_id.clear();
+        self.in_flight_channel_fetches.clear();
         self.users_by_id.clear();
         self.avatars.clear();
         self.file_previews.clear();
@@ -2835,6 +3259,9 @@ impl LoginApp {
         self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.active_thread = None;
+        self.pending_jump = None;
+        self.search.mode = search::RhsMode::Closed;
+        self.search.dropdown_open = false;
         self.channel_composer_key = None;
         self.thread_composer_key = None;
         self.composer_drafts.clear();
@@ -3106,17 +3533,39 @@ impl LoginApp {
             return;
         };
         let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
-        if was_saved {
+        let removed_from_rhs = if was_saved {
             self.preferences
-                .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                .retain(|p| !(p.is_flagged_post() && p.name == post_id));
+            search::apply_saved_post_to_rhs_list(
+                self.search.mode,
+                &mut self.search.results,
+                None,
+                &post_id,
+                false,
+                None,
+            )
         } else {
-            self.preferences.push(Preference {
-                user_id: session.user.id.clone(),
-                category: "flagged_post".to_string(),
-                name: post_id.clone(),
-                value: "true".to_string(),
-            });
-        }
+            self.preferences
+                .push(Preference::flagged_post(&session.user.id, &post_id));
+            let post_for_rhs = self
+                .find_post(&post_id)
+                .or_else(|| {
+                    self.search
+                        .results
+                        .iter()
+                        .find(|item| item.post.id == post_id)
+                        .map(|item| &item.post)
+                })
+                .cloned();
+            search::apply_saved_post_to_rhs_list(
+                self.search.mode,
+                &mut self.search.results,
+                post_for_rhs,
+                &post_id,
+                true,
+                None,
+            )
+        };
         cx.notify();
 
         let pid = post_id.clone();
@@ -3146,19 +3595,34 @@ impl LoginApp {
                 }
                 Err(err) => {
                     if was_saved {
-                        this.preferences.push(Preference {
-                            user_id: this
-                                .session
+                        this.preferences.push(Preference::flagged_post(
+                            this.session
                                 .as_ref()
-                                .map(|s| s.user.id.clone())
+                                .map(|s| s.user.id.as_str())
                                 .unwrap_or_default(),
-                            category: "flagged_post".to_string(),
-                            name: post_id,
-                            value: "true".to_string(),
-                        });
+                            &post_id,
+                        ));
+                        if let Some((idx, item)) = removed_from_rhs {
+                            search::apply_saved_post_to_rhs_list(
+                                this.search.mode,
+                                &mut this.search.results,
+                                Some(item.post),
+                                &post_id,
+                                true,
+                                Some(idx),
+                            );
+                        }
                     } else {
                         this.preferences
-                            .retain(|p| !(p.category == "flagged_post" && p.name == post_id));
+                            .retain(|p| !(p.is_flagged_post() && p.name == post_id));
+                        search::apply_saved_post_to_rhs_list(
+                            this.search.mode,
+                            &mut this.search.results,
+                            None,
+                            &post_id,
+                            false,
+                            None,
+                        );
                     }
                     this.show_toast(err, true, cx);
                 }
@@ -4524,10 +4988,12 @@ impl Render for LoginApp {
                     this.open_search(Some(window), cx);
                     return;
                 }
-                if ks.modifiers.control && ks.modifiers.shift && ks.key == "m" {
-                    this.channel_composer
-                        .input
-                        .update(cx, |state, cx| state.focus(window, cx));
+                if ks.modifiers.secondary(cx)
+                    && ks.modifiers.shift
+                    && !ks.modifiers.alt
+                    && ks.key.eq_ignore_ascii_case("m")
+                {
+                    this.toggle_recent_mentions(Some(window), cx);
                     return;
                 }
                 if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
@@ -4559,10 +5025,10 @@ impl Render for LoginApp {
                         cx.notify();
                     } else if this.search.dropdown_open {
                         this.close_search_dropdown(cx);
-                    } else if this.search.is_open {
-                        this.close_search(cx);
-                    } else if this.active_thread.is_some() {
-                        this.close_thread(cx);
+                    } else if this.search.mode != search::RhsMode::Closed
+                        || this.active_thread.is_some()
+                    {
+                        this.close_rhs(cx);
                     }
                 } else if !this.is_any_input_focused(window, cx)
                     && this.forward_modal.is_none()
@@ -4738,6 +5204,75 @@ fn apply_status_change(
     changed
 }
 
+fn apply_preference_sync_events(
+    preferences: &mut Vec<Preference>,
+    prefs: Vec<Preference>,
+    deleted: bool,
+    rhs_mode: search::RhsMode,
+    rhs_results: &mut Vec<search::SearchResultItem>,
+    lookup_cached_post: impl Fn(&str) -> Option<mattermost::Post>,
+) -> bool {
+    let mut changed = false;
+    for pref in prefs {
+        if deleted {
+            let before_prefs = preferences.len();
+            preferences.retain(|p| !(p.category == pref.category && p.name == pref.name));
+            if preferences.len() != before_prefs {
+                changed = true;
+            }
+            if pref.is_flagged_post()
+                && search::apply_saved_post_to_rhs_list(
+                    rhs_mode,
+                    rhs_results,
+                    None,
+                    &pref.name,
+                    false,
+                    None,
+                )
+                .is_some()
+            {
+                changed = true;
+            }
+        } else {
+            if let Some(existing) = preferences
+                .iter_mut()
+                .find(|p| p.category == pref.category && p.name == pref.name)
+            {
+                if existing.value != pref.value || existing.user_id != pref.user_id {
+                    existing.value = pref.value.clone();
+                    existing.user_id = pref.user_id.clone();
+                    changed = true;
+                }
+            } else {
+                preferences.push(pref.clone());
+                changed = true;
+            }
+
+            if pref.is_flagged_post() {
+                let is_saved = pref.is_flagged_post_saved();
+                let cached_post = if is_saved {
+                    lookup_cached_post(&pref.name)
+                } else {
+                    None
+                };
+                let before_len = rhs_results.len();
+                search::apply_saved_post_to_rhs_list(
+                    rhs_mode,
+                    rhs_results,
+                    cached_post,
+                    &pref.name,
+                    is_saved,
+                    None,
+                );
+                if rhs_results.len() != before_len {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::detect_image_format;
@@ -4814,5 +5349,120 @@ mod tests {
             "u2".to_string(),
             "dnd".to_string(),
         ));
+    }
+
+    #[test]
+    fn apply_preference_sync_events_updates_preferences_and_cached_only_saved_messages() {
+        use crate::{Preference, mattermost, search};
+        use std::collections::HashMap;
+
+        let cached_post = mattermost::Post {
+            id: "p-cached".to_string(),
+            channel_id: "c1".to_string(),
+            message: "cached msg".to_string(),
+            ..Default::default()
+        };
+        let cache = HashMap::from([("p-cached".to_string(), cached_post)]);
+
+        let mut preferences = vec![Preference {
+            user_id: "u1".to_string(),
+            category: "flagged_post".to_string(),
+            name: "p-existing".to_string(),
+            value: "true".to_string(),
+        }];
+        let mut rhs_results = vec![search::SearchResultItem {
+            post: mattermost::Post {
+                id: "p-existing".to_string(),
+                channel_id: "c1".to_string(),
+                message: "existing".to_string(),
+                ..Default::default()
+            },
+            matches: Vec::new(),
+        }];
+
+        // Remote save of a locally cached post updates preferences AND prepends to Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-cached".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(mattermost::is_post_saved(&preferences, "p-cached"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached", "p-existing"]
+        );
+
+        // Remote save of an uncached post updates preferences but does NOT insert into Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-uncached".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(mattermost::is_post_saved(&preferences, "p-uncached"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached", "p-existing"]
+        );
+
+        // Remote preferences_deleted removes preference AND removes from Saved Messages
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "flagged_post".to_string(),
+                name: "p-existing".to_string(),
+                value: "true".to_string(),
+            }],
+            true,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert!(!mattermost::is_post_saved(&preferences, "p-existing"));
+        assert_eq!(
+            rhs_results
+                .iter()
+                .map(|i| i.post.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-cached"]
+        );
+
+        // Non-flagged preference upsert updates preferences without touching RHS results
+        assert!(super::apply_preference_sync_events(
+            &mut preferences,
+            vec![Preference {
+                user_id: "u1".to_string(),
+                category: "display_settings".to_string(),
+                name: "use_military_time".to_string(),
+                value: "true".to_string(),
+            }],
+            false,
+            search::RhsMode::SavedMessages,
+            &mut rhs_results,
+            |id| cache.get(id).cloned(),
+        ));
+        assert_eq!(rhs_results.len(), 1);
     }
 }

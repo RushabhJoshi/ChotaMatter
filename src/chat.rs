@@ -291,6 +291,59 @@ pub fn append_realtime_post_to_thread(thread: &mut ActiveThreadState, post: Post
     upsert_sorted_post(&mut thread.posts_by_id, &mut thread.chronological_ids, post)
 }
 
+fn apply_post_edited_in_map(posts_by_id: &mut HashMap<String, Post>, edited_post: &Post) -> bool {
+    let Some(existing) = posts_by_id.get_mut(&edited_post.id) else {
+        return false;
+    };
+    crate::mattermost::merge_edited_post(existing, edited_post);
+    true
+}
+
+fn apply_post_deleted_in_store(
+    posts_by_id: &mut HashMap<String, Post>,
+    chronological_ids: &mut Vec<String>,
+    post_id: &str,
+) -> bool {
+    let Some(removed) = posts_by_id.remove(post_id) else {
+        return false;
+    };
+    chronological_ids.retain(|id| id != post_id);
+    if !removed.root_id.is_empty()
+        && let Some(root) = posts_by_id.get_mut(&removed.root_id)
+    {
+        root.reply_count = (root.reply_count - 1).max(0);
+    }
+    true
+}
+
+pub fn apply_post_edited_to_cache(cache: &mut ChannelChatCache, edited_post: &Post) -> bool {
+    apply_post_edited_in_map(&mut cache.posts_by_id, edited_post)
+}
+
+pub fn apply_post_deleted_to_cache(cache: &mut ChannelChatCache, post_id: &str) -> bool {
+    if !apply_post_deleted_in_store(
+        &mut cache.posts_by_id,
+        &mut cache.chronological_ids,
+        post_id,
+    ) {
+        return false;
+    }
+    cache.oldest_post_id = cache.chronological_ids.first().cloned();
+    true
+}
+
+pub fn apply_post_edited_to_thread(thread: &mut ActiveThreadState, edited_post: &Post) -> bool {
+    apply_post_edited_in_map(&mut thread.posts_by_id, edited_post)
+}
+
+pub fn apply_post_deleted_to_thread(thread: &mut ActiveThreadState, post_id: &str) -> bool {
+    apply_post_deleted_in_store(
+        &mut thread.posts_by_id,
+        &mut thread.chronological_ids,
+        post_id,
+    )
+}
+
 pub fn format_date_separator(date: jiff::civil::Date, today: jiff::civil::Date) -> String {
     if date == today {
         "Today".to_string()
@@ -3705,9 +3758,15 @@ pub fn render_chat_session(
             .min_w_0()
             .h_full()
             .child(welcome)
-            .when(app.search.is_open, |this| {
-                this.child(crate::search::render_search_panel(app, session, cx))
-            })
+            .when(
+                matches!(
+                    app.search.mode,
+                    crate::search::RhsMode::SearchResults
+                        | crate::search::RhsMode::RecentMentions
+                        | crate::search::RhsMode::SavedMessages
+                ),
+                |this| this.child(crate::search::render_search_panel(app, session, cx)),
+            )
             .into_any_element();
     };
 
@@ -3914,24 +3973,32 @@ pub fn render_chat_session(
         .min_w_0()
         .h_full()
         .child(main_pane)
-        .map(|this| {
-            if app.search.is_open {
+        .map(|this| match app.search.mode {
+            crate::search::RhsMode::SearchResults
+            | crate::search::RhsMode::RecentMentions
+            | crate::search::RhsMode::SavedMessages => {
                 this.child(crate::search::render_search_panel(app, session, cx))
-            } else if let Some(thread) = app
-                .active_thread
-                .as_ref()
-                .filter(|t| t.channel_id == channel_id)
-            {
-                this.child(render_thread_panel(
-                    app,
-                    session,
-                    thread,
-                    &item.display_name,
-                    cx,
-                ))
-            } else {
-                this
             }
+            crate::search::RhsMode::Thread => {
+                if let Some(thread) = app.active_thread.as_ref() {
+                    let thread_channel_title = if thread.channel_id == channel_id {
+                        item.display_name.clone()
+                    } else {
+                        crate::search::channel_label_for_post(app, session, &thread.channel_id)
+                            .channel_name
+                    };
+                    this.child(render_thread_panel(
+                        app,
+                        session,
+                        thread,
+                        &thread_channel_title,
+                        cx,
+                    ))
+                } else {
+                    this
+                }
+            }
+            crate::search::RhsMode::Closed => this,
         })
         .into_any_element()
 }
@@ -5972,5 +6039,52 @@ mod tests {
         assert!(append_realtime_post_to_thread(&mut thread, reply.clone()));
         assert!(!append_realtime_post_to_thread(&mut thread, reply));
         assert_eq!(thread.chronological_ids, vec!["root-1", "reply-1"]);
+    }
+
+    #[test]
+    fn apply_post_edited_and_deleted_updates_cache_and_thread_live() {
+        let mut cache = ChannelChatCache::default();
+        let mut root = sample_post("root-1", "u1", 1_000, "initial root");
+        root.channel_id = "ch-1".into();
+        let mut reply = sample_post("reply-1", "u2", 2_000, "initial reply");
+        reply.channel_id = "ch-1".into();
+        reply.root_id = "root-1".into();
+        assert!(append_realtime_post_to_cache(&mut cache, root.clone()));
+        assert!(append_realtime_post_to_cache(&mut cache, reply.clone()));
+        assert_eq!(cache.posts_by_id["root-1"].reply_count, 1);
+
+        let mut thread = ActiveThreadState {
+            channel_id: "ch-1".into(),
+            root_post_id: "root-1".into(),
+            posts_by_id: cache.posts_by_id.clone(),
+            chronological_ids: cache.chronological_ids.clone(),
+            is_loading: false,
+            error: None,
+        };
+
+        let mut edited_reply = reply.clone();
+        edited_reply.message = "edited reply".into();
+        edited_reply.edit_at = 2_500;
+        assert!(super::apply_post_edited_to_cache(&mut cache, &edited_reply));
+        assert!(super::apply_post_edited_to_thread(
+            &mut thread,
+            &edited_reply
+        ));
+        assert_eq!(cache.posts_by_id["reply-1"].message, "edited reply");
+        assert_eq!(thread.posts_by_id["reply-1"].message, "edited reply");
+
+        assert!(super::apply_post_deleted_to_cache(&mut cache, "reply-1"));
+        assert!(!cache.posts_by_id.contains_key("reply-1"));
+        assert_eq!(cache.chronological_ids, vec!["root-1"]);
+        assert_eq!(cache.posts_by_id["root-1"].reply_count, 0);
+
+        assert!(super::apply_post_deleted_to_thread(&mut thread, "reply-1"));
+        assert!(!thread.posts_by_id.contains_key("reply-1"));
+        assert_eq!(thread.chronological_ids, vec!["root-1"]);
+        assert_eq!(thread.posts_by_id["root-1"].reply_count, 0);
+
+        // Deleting missing post returns false
+        assert!(!super::apply_post_deleted_to_cache(&mut cache, "reply-1"));
+        assert!(!super::apply_post_deleted_to_thread(&mut thread, "reply-1"));
     }
 }

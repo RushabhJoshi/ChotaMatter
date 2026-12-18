@@ -188,7 +188,7 @@ struct ApiErrorBody {
     message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Team {
     pub id: String,
     #[serde(default)]
@@ -230,17 +230,21 @@ impl Team {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Channel {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub team_id: String,
-    #[serde(rename = "type", default)]
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub channel_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub header: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub purpose: String,
     #[serde(default)]
     pub create_at: i64,
@@ -332,6 +336,9 @@ pub struct OrderedSidebarCategories {
     pub categories: Vec<SidebarCategory>,
 }
 
+pub const CATEGORY_FLAGGED_POST: &str = "flagged_post";
+pub const PREFERENCE_VALUE_TRUE: &str = "true";
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct Preference {
     #[serde(default)]
@@ -342,6 +349,25 @@ pub struct Preference {
     pub name: String,
     #[serde(default)]
     pub value: String,
+}
+
+impl Preference {
+    pub fn flagged_post(user_id: impl Into<String>, post_id: impl Into<String>) -> Self {
+        Self {
+            user_id: user_id.into(),
+            category: CATEGORY_FLAGGED_POST.to_string(),
+            name: post_id.into(),
+            value: PREFERENCE_VALUE_TRUE.to_string(),
+        }
+    }
+
+    pub fn is_flagged_post(&self) -> bool {
+        self.category == CATEGORY_FLAGGED_POST
+    }
+
+    pub fn is_flagged_post_saved(&self) -> bool {
+        self.is_flagged_post() && self.value == PREFERENCE_VALUE_TRUE
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -751,6 +777,16 @@ impl Post {
     }
 }
 
+/// Merges an edited post payload into `target`, preserving existing `metadata`
+/// when `edited.metadata` is `None`.
+pub fn merge_edited_post(target: &mut Post, edited: &Post) {
+    let preserved_metadata = target.metadata.take();
+    *target = edited.clone();
+    if target.metadata.is_none() {
+        target.metadata = preserved_metadata;
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PostList {
     #[serde(default, deserialize_with = "deserialize_vec_skip_nulls")]
@@ -775,6 +811,22 @@ pub struct PostSearchRequest {
     pub include_deleted_channels: bool,
     pub page: usize,
     pub per_page: usize,
+}
+
+impl PostSearchRequest {
+    pub const RECENT_MENTIONS_PER_PAGE: usize = 20;
+
+    /// Builds a cross-team Recent Mentions search request.
+    pub fn recent_mentions(terms: impl Into<String>, time_zone_offset: i32, page: usize) -> Self {
+        Self {
+            terms: terms.into(),
+            is_or_search: true,
+            time_zone_offset,
+            include_deleted_channels: true,
+            page,
+            per_page: Self::RECENT_MENTIONS_PER_PAGE,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1385,6 +1437,14 @@ pub fn fetch_users_by_usernames(
     users
 }
 
+pub fn channel_path(channel_id: &str) -> String {
+    format!("/api/v4/channels/{channel_id}")
+}
+
+pub fn fetch_channel(session: &LoginSuccess, channel_id: &str) -> Result<Channel, String> {
+    auth_get_json(session, &channel_path(channel_id))
+}
+
 pub fn fetch_channel_stats(
     session: &LoginSuccess,
     channel_id: &str,
@@ -1487,22 +1547,24 @@ pub fn fetch_post_thread(
     })
 }
 
-pub fn search_posts(
-    session: &LoginSuccess,
-    team_id: Option<&str>,
-    request: &PostSearchRequest,
-    known_user_ids: &HashSet<String>,
-) -> Result<PostSearchPayload, String> {
-    if request.terms.trim().is_empty() {
-        return Err("Enter a search query or filter.".to_string());
-    }
+pub const FLAGGED_POSTS_PER_PAGE: usize = 60;
 
-    let path = match team_id.map(str::trim).filter(|id| !id.is_empty()) {
+pub fn search_posts_path(team_id: Option<&str>) -> String {
+    match team_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(tid) => format!("/api/v4/teams/{tid}/posts/search"),
         None => "/api/v4/posts/search".to_string(),
-    };
+    }
+}
 
-    let post_list: PostList = auth_post_json(session, &path, request)?;
+pub fn flagged_posts_path(user_id: &str, page: usize, per_page: usize) -> String {
+    format!("/api/v4/users/{user_id}/posts/flagged?page={page}&per_page={per_page}")
+}
+
+fn hydrate_post_list_users(
+    session: &LoginSuccess,
+    post_list: &PostList,
+    known_user_ids: &HashSet<String>,
+) -> HashMap<String, MattermostUser> {
     let mut users = HashMap::new();
 
     for post in post_list.posts.values() {
@@ -1527,6 +1589,34 @@ pub fn search_posts(
         users.extend(fetch_users_by_ids(session, &missing_ids));
     }
 
+    users
+}
+
+pub fn search_posts(
+    session: &LoginSuccess,
+    team_id: Option<&str>,
+    request: &PostSearchRequest,
+    known_user_ids: &HashSet<String>,
+) -> Result<PostSearchPayload, String> {
+    if request.terms.trim().is_empty() {
+        return Err("Enter a search query or filter.".to_string());
+    }
+
+    let path = search_posts_path(team_id);
+
+    let post_list: PostList = auth_post_json(session, &path, request)?;
+    let users = hydrate_post_list_users(session, &post_list, known_user_ids);
+
+    Ok(PostSearchPayload { post_list, users })
+}
+
+pub fn fetch_flagged_posts(
+    session: &LoginSuccess,
+    known_user_ids: &HashSet<String>,
+) -> Result<PostSearchPayload, String> {
+    let path = flagged_posts_path(&session.user.id, 0, FLAGGED_POSTS_PER_PAGE);
+    let post_list: PostList = auth_get_json(session, &path)?;
+    let users = hydrate_post_list_users(session, &post_list, known_user_ids);
     Ok(PostSearchPayload { post_list, users })
 }
 
@@ -1694,27 +1784,17 @@ pub fn remove_reaction(
 pub fn is_post_saved(preferences: &[Preference], post_id: &str) -> bool {
     preferences
         .iter()
-        .any(|p| p.category == "flagged_post" && p.name == post_id && p.value == "true")
+        .any(|p| p.is_flagged_post_saved() && p.name == post_id)
 }
 
 pub fn save_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
-    let body = vec![Preference {
-        user_id: session.user.id.clone(),
-        category: "flagged_post".to_string(),
-        name: post_id.to_string(),
-        value: "true".to_string(),
-    }];
+    let body = vec![Preference::flagged_post(&session.user.id, post_id)];
     let _: serde_json::Value = auth_put_json(session, "/api/v4/users/me/preferences", &body)?;
     Ok(())
 }
 
 pub fn unsave_post(session: &LoginSuccess, post_id: &str) -> Result<(), String> {
-    let body = vec![Preference {
-        user_id: session.user.id.clone(),
-        category: "flagged_post".to_string(),
-        name: post_id.to_string(),
-        value: "true".to_string(),
-    }];
+    let body = vec![Preference::flagged_post(&session.user.id, post_id)];
     let _: serde_json::Value =
         auth_post_json(session, "/api/v4/users/me/preferences/delete", &body)?;
     Ok(())
@@ -4954,5 +5034,125 @@ mod tests {
             calculate_unread(&data.channels[0], Some(member), false, false);
         assert!(!unread_no_crt);
         assert_eq!(mentions_no_crt, 0);
+    }
+
+    #[test]
+    fn cross_team_mention_search_request_and_response_handling() {
+        assert_eq!(search_posts_path(None), "/api/v4/posts/search");
+        assert_eq!(search_posts_path(Some("  ")), "/api/v4/posts/search");
+        assert_eq!(
+            search_posts_path(Some("team-1")),
+            "/api/v4/teams/team-1/posts/search"
+        );
+
+        let req = PostSearchRequest::recent_mentions("\"@alice\" \"deploy\"", -18_000, 1);
+        assert_eq!(req.terms, "\"@alice\" \"deploy\"");
+        assert!(req.is_or_search);
+        assert!(req.include_deleted_channels);
+        assert_eq!(req.time_zone_offset, -18_000);
+        assert_eq!(req.page, 1);
+        assert_eq!(req.per_page, 20);
+
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(serialized["is_or_search"], true);
+        assert_eq!(serialized["include_deleted_channels"], true);
+        assert_eq!(serialized["per_page"], 20);
+        assert_eq!(serialized["page"], 1);
+
+        let payload_json = r#"{
+            "order": ["p1"],
+            "posts": {
+                "p1": {
+                    "id": "p1",
+                    "channel_id": "ch-other-team",
+                    "user_id": "u2",
+                    "message": "Hey @alice please deploy",
+                    "create_at": 1700000000000
+                }
+            },
+            "matches": {
+                "p1": ["@alice", "deploy"]
+            }
+        }"#;
+        let post_list: PostList = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(post_list.order, vec!["p1"]);
+        assert_eq!(
+            post_list.matches.get("p1"),
+            Some(&vec!["@alice".to_string(), "deploy".to_string()])
+        );
+    }
+
+    #[test]
+    fn on_demand_channel_metadata_endpoint_and_json_parsing() {
+        assert_eq!(
+            channel_path("ch-other-team"),
+            "/api/v4/channels/ch-other-team"
+        );
+
+        let channel_json = r#"{
+            "id": "ch-other-team",
+            "team_id": "team-2",
+            "type": "P",
+            "display_name": "Release Ops",
+            "name": "release-ops",
+            "header": null,
+            "purpose": null,
+            "create_at": 1700000000000,
+            "last_post_at": 1700000001000,
+            "delete_at": 0
+        }"#;
+        let ch: Channel = serde_json::from_str(channel_json).unwrap();
+        assert_eq!(ch.id, "ch-other-team");
+        assert_eq!(ch.team_id, "team-2");
+        assert_eq!(ch.channel_type, "P");
+        assert_eq!(ch.display_name, "Release Ops");
+        assert_eq!(ch.name, "release-ops");
+
+        let dm_json = r#"{
+            "id": "dm-1",
+            "team_id": null,
+            "type": "D",
+            "display_name": "",
+            "name": "u1__u2"
+        }"#;
+        let dm: Channel = serde_json::from_str(dm_json).unwrap();
+        assert_eq!(dm.id, "dm-1");
+        assert_eq!(dm.team_id, "");
+        assert_eq!(dm.channel_type, "D");
+        assert_eq!(dm.name, "u1__u2");
+    }
+
+    #[test]
+    fn flagged_posts_request_path_and_newest_first_order_parsing() {
+        assert_eq!(FLAGGED_POSTS_PER_PAGE, 60);
+        assert_eq!(
+            flagged_posts_path("user-42", 0, FLAGGED_POSTS_PER_PAGE),
+            "/api/v4/users/user-42/posts/flagged?page=0&per_page=60"
+        );
+
+        let payload_json = r#"{
+            "order": ["p-newest", "p-older"],
+            "posts": {
+                "p-older": {
+                    "id": "p-older",
+                    "channel_id": "ch-team-a",
+                    "user_id": "u1",
+                    "message": "Older saved note",
+                    "create_at": 1700000001000
+                },
+                "p-newest": {
+                    "id": "p-newest",
+                    "channel_id": "ch-team-b",
+                    "user_id": "u2",
+                    "message": "Newest saved note",
+                    "create_at": 1700000009000
+                }
+            }
+        }"#;
+        let post_list: PostList = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(post_list.order, vec!["p-newest", "p-older"]);
+        assert_eq!(post_list.posts["p-newest"].message, "Newest saved note");
+        assert_eq!(post_list.posts["p-older"].message, "Older saved note");
+        assert!(post_list.matches.is_empty());
     }
 }
