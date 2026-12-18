@@ -3705,9 +3705,15 @@ pub fn render_chat_session(
             .min_w_0()
             .h_full()
             .child(welcome)
-            .when(app.search.is_open, |this| {
-                this.child(crate::search::render_search_panel(app, session, cx))
-            })
+            .when(
+                matches!(
+                    app.search.mode,
+                    crate::search::RhsMode::SearchResults
+                        | crate::search::RhsMode::RecentMentions
+                        | crate::search::RhsMode::SavedMessages
+                ),
+                |this| this.child(crate::search::render_search_panel(app, session, cx)),
+            )
             .into_any_element();
     };
 
@@ -3914,24 +3920,30 @@ pub fn render_chat_session(
         .min_w_0()
         .h_full()
         .child(main_pane)
-        .map(|this| {
-            if app.search.is_open {
+        .map(|this| match app.search.mode {
+            crate::search::RhsMode::SearchResults
+            | crate::search::RhsMode::RecentMentions
+            | crate::search::RhsMode::SavedMessages => {
                 this.child(crate::search::render_search_panel(app, session, cx))
-            } else if let Some(thread) = app
-                .active_thread
-                .as_ref()
-                .filter(|t| t.channel_id == channel_id)
-            {
-                this.child(render_thread_panel(
-                    app,
-                    session,
-                    thread,
-                    &item.display_name,
-                    cx,
-                ))
-            } else {
-                this
             }
+            crate::search::RhsMode::Thread => {
+                if let Some(thread) = app
+                    .active_thread
+                    .as_ref()
+                    .filter(|t| t.channel_id == channel_id)
+                {
+                    this.child(render_thread_panel(
+                        app,
+                        session,
+                        thread,
+                        &item.display_name,
+                        cx,
+                    ))
+                } else {
+                    this
+                }
+            }
+            crate::search::RhsMode::Closed => this,
         })
         .into_any_element()
 }

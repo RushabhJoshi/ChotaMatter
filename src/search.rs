@@ -21,6 +21,180 @@ use crate::mattermost::{
 pub const SEARCH_PAGE_SIZE: usize = 20;
 const MAX_RECENT_QUERIES: usize = 6;
 
+/// Mutually exclusive contextual views displayed in the Right-Hand Sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RhsMode {
+    #[default]
+    Closed,
+    SearchResults,
+    RecentMentions,
+    SavedMessages,
+    Thread,
+}
+
+/// User or navigation actions that drive Right-Hand Sidebar state transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RhsAction {
+    ToggleRecentMentions,
+    #[allow(dead_code)] // Wired in Saved Messages (#28).
+    ToggleSavedMessages,
+    OpenSearchResults,
+    OpenThread,
+    Close,
+    SwitchChannel,
+    SwitchTeam,
+}
+
+/// Outcome of a Right-Hand Sidebar state transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RhsTransition {
+    pub next_mode: RhsMode,
+    pub clear_thread: bool,
+    pub clear_search_query: bool,
+    pub should_fetch: bool,
+}
+
+/// Computes the next Right-Hand Sidebar state from `current` and `action`.
+pub fn transition_rhs(current: RhsMode, action: RhsAction) -> RhsTransition {
+    match action {
+        RhsAction::ToggleRecentMentions => {
+            if current == RhsMode::RecentMentions {
+                RhsTransition {
+                    next_mode: RhsMode::Closed,
+                    clear_thread: true,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            } else {
+                RhsTransition {
+                    next_mode: RhsMode::RecentMentions,
+                    clear_thread: true,
+                    clear_search_query: true,
+                    should_fetch: true,
+                }
+            }
+        }
+        RhsAction::ToggleSavedMessages => {
+            if current == RhsMode::SavedMessages {
+                RhsTransition {
+                    next_mode: RhsMode::Closed,
+                    clear_thread: true,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            } else {
+                RhsTransition {
+                    next_mode: RhsMode::SavedMessages,
+                    clear_thread: true,
+                    clear_search_query: true,
+                    should_fetch: true,
+                }
+            }
+        }
+        RhsAction::OpenSearchResults => RhsTransition {
+            next_mode: RhsMode::SearchResults,
+            clear_thread: true,
+            clear_search_query: false,
+            should_fetch: true,
+        },
+        RhsAction::OpenThread => RhsTransition {
+            next_mode: RhsMode::Thread,
+            clear_thread: false,
+            clear_search_query: false,
+            should_fetch: true,
+        },
+        RhsAction::Close => RhsTransition {
+            next_mode: RhsMode::Closed,
+            clear_thread: true,
+            clear_search_query: false,
+            should_fetch: false,
+        },
+        RhsAction::SwitchChannel | RhsAction::SwitchTeam => {
+            if current == RhsMode::Thread {
+                RhsTransition {
+                    next_mode: RhsMode::Closed,
+                    clear_thread: true,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            } else {
+                RhsTransition {
+                    next_mode: current,
+                    clear_thread: false,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            }
+        }
+    }
+}
+
+fn is_channel_wide_mention(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "@channel" | "@all" | "@here"
+    )
+}
+
+/// Collects deduplicated mention patterns for Recent Mentions, explicitly
+/// excluding `@channel`, `@all`, and `@here`.
+pub fn recent_mentions_keys(user: &MattermostUser) -> Vec<crate::keywords::KeywordPattern> {
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for kp in crate::keywords::build_mention_keys_for_channel(user, true) {
+        let trimmed = kp.pattern.trim();
+        if trimmed.is_empty() || is_channel_wide_mention(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            keys.push(crate::keywords::KeywordPattern::new(
+                trimmed,
+                kp.case_sensitive,
+            ));
+        }
+    }
+    keys
+}
+
+/// Builds the quoted OR search query for Recent Mentions (`"k1" "k2" ...`).
+///
+/// Returns `None` when the user has no eligible mention keys, allowing callers
+/// to short-circuit without issuing an HTTP search request.
+pub fn build_recent_mentions_query(user: &MattermostUser) -> Option<String> {
+    let keys = recent_mentions_keys(user);
+    if keys.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = keys
+        .into_iter()
+        .map(|kp| format!("\"{}\"", kp.pattern.replace('"', "\\\"")))
+        .collect();
+    Some(quoted.join(" "))
+}
+
+/// Returns highlight patterns for a Recent Mentions result card, preferring
+/// server-reported `matches` and falling back to the user's mention keys.
+pub fn mention_highlight_patterns(
+    user: &MattermostUser,
+    matches: &[String],
+) -> Vec<crate::keywords::KeywordPattern> {
+    let mut patterns = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in matches {
+        let trimmed = m.trim();
+        if !trimmed.is_empty()
+            && !is_channel_wide_mention(trimmed)
+            && seen.insert(trimmed.to_string())
+        {
+            patterns.push(crate::keywords::KeywordPattern::new(trimmed, false));
+        }
+    }
+    if patterns.is_empty() {
+        return recent_mentions_keys(user);
+    }
+    patterns
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchResultItem {
     pub post: Post,
@@ -28,7 +202,7 @@ pub struct SearchResultItem {
 }
 
 pub struct SearchState {
-    pub is_open: bool,
+    pub mode: RhsMode,
     pub dropdown_open: bool,
     pub input: Entity<InputState>,
     pub query: String,
@@ -41,6 +215,7 @@ pub struct SearchState {
     pub has_searched: bool,
     pub page: usize,
     pub has_more: bool,
+    pub request_seq: u64,
     pub scroller: ScrollHandle,
     pub recent_queries: Vec<String>,
 }
@@ -52,7 +227,7 @@ impl SearchState {
                 .placeholder("Search messages (from:, in:, on:, before:, after:)")
         });
         Self {
-            is_open: false,
+            mode: RhsMode::Closed,
             dropdown_open: false,
             input,
             query: String::new(),
@@ -65,6 +240,7 @@ impl SearchState {
             has_searched: false,
             page: 0,
             has_more: false,
+            request_seq: 0,
             scroller: ScrollHandle::new(),
             recent_queries: Vec::new(),
         }
@@ -1103,6 +1279,17 @@ fn render_search_result_card(
     } else {
         post.message.clone()
     };
+    let highlight_patterns = if app.search.mode == RhsMode::RecentMentions {
+        mention_highlight_patterns(&session.user, &item.matches)
+    } else {
+        item.matches
+            .iter()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| crate::keywords::KeywordPattern::new(m.trim(), false))
+            .collect()
+    };
+    let highlight_ranges =
+        crate::keywords::find_highlight_ranges(&message_preview, &highlight_patterns);
 
     div()
         .id(("search-result-card", idx))
@@ -1218,7 +1405,22 @@ fn render_search_result_card(
                 .w_full()
                 .text_xs()
                 .text_color(cx.theme().foreground)
-                .child(message_preview),
+                .child(if highlight_ranges.is_empty() {
+                    message_preview.into_any_element()
+                } else {
+                    let highlight_style = HighlightStyle {
+                        background_color: Some(cx.theme().warning.opacity(0.28)),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    };
+                    StyledText::new(message_preview)
+                        .with_highlights(
+                            highlight_ranges
+                                .into_iter()
+                                .map(move |range| (range, highlight_style)),
+                        )
+                        .into_any_element()
+                }),
         )
         .when(
             is_reply || file_count > 0 || !item.matches.is_empty(),
@@ -1443,24 +1645,40 @@ pub fn render_top_nav_bar(
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .when(app.search.has_searched, |this| {
-                    let count = app.search.results.len();
-                    let label = if app.search.is_loading {
-                        "Searching...".to_string()
-                    } else if app.search.has_more {
-                        format!("{count}+ results")
+                .child({
+                    let mentions_active = app.search.mode == RhsMode::RecentMentions;
+                    let tooltip_text = if cfg!(target_os = "macos") {
+                        "Recent mentions (⌘+Shift+M)"
                     } else {
-                        format!("{count} results")
+                        "Recent mentions (Ctrl+Shift+M)"
                     };
-                    this.child(
-                        Button::new("topnav-toggle-results-btn")
-                            .xsmall()
-                            .label(label)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.search.is_open = !this.search.is_open;
-                                cx.notify();
-                            })),
-                    )
+                    div()
+                        .id("topnav-recent-mentions-btn")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(mentions_active, |s| s.bg(cx.theme().accent))
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tooltip_text)
+                                .build(window, cx)
+                        })
+                        .child(icon(
+                            AssetIconName::AtSign,
+                            15.,
+                            if mentions_active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                            cx,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_recent_mentions(Some(window), cx);
+                        }))
                 })
                 .child(
                     div()
@@ -1649,6 +1867,19 @@ pub fn render_search_panel(
     let name_format = display.teammate_name_display.as_str();
     let military_time = display.use_military_time;
 
+    let is_recent_mentions = app.search.mode == RhsMode::RecentMentions;
+    let is_search_results = app.search.mode == RhsMode::SearchResults;
+    let header_icon = if is_recent_mentions {
+        AssetIconName::AtSign
+    } else {
+        AssetIconName::Search
+    };
+    let header_title = if is_recent_mentions {
+        "Recent Mentions"
+    } else {
+        "Search Results"
+    };
+
     div()
         .v_flex()
         .w(px(390.))
@@ -1674,13 +1905,13 @@ pub fn render_search_panel(
                         .items_center()
                         .gap_2()
                         .child(icon(
-                            AssetIconName::Search,
+                            header_icon,
                             15.,
                             cx.theme().foreground,
                             cx,
                         ))
                         .child(
-                            Label::new("Search Results")
+                            Label::new(header_title)
                                 .text_base()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground),
@@ -1691,14 +1922,16 @@ pub fn render_search_panel(
                         .h_flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            Button::new("rhs-edit-search-btn")
-                                .xsmall()
-                                .label("Edit")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_search(Some(window), cx);
-                                })),
-                        )
+                        .when(is_search_results, |this| {
+                            this.child(
+                                Button::new("rhs-edit-search-btn")
+                                    .xsmall()
+                                    .label("Edit")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_search(Some(window), cx);
+                                    })),
+                            )
+                        })
                         .child(
                             div()
                                 .id("close-search-btn")
@@ -1716,13 +1949,14 @@ pub fn render_search_panel(
                                     cx,
                                 ))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_search(cx);
+                                    this.close_rhs(cx);
                                 })),
                         ),
                 ),
         )
         .when(
-            app.search.last_submitted_query.is_some() || !active_filters.is_empty(),
+            is_search_results
+                && (app.search.last_submitted_query.is_some() || !active_filters.is_empty()),
             |this| {
                 this.child(
                     div()
@@ -1831,32 +2065,49 @@ pub fn render_search_panel(
                                     Button::new("retry-search-btn")
                                         .xsmall()
                                         .label("Retry")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_search(0, Some(window), cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if is_recent_mentions {
+                                                this.fetch_recent_mentions(0, cx);
+                                            } else {
+                                                this.submit_search(0, Some(window), cx);
+                                            }
                                         })),
                                 ),
                         )
-                    } else if !app.search.has_searched {
+                    } else if is_search_results && !app.search.has_searched {
                         this.child(render_search_help(app, cx))
                     } else if app.search.results.is_empty() {
+                        let (empty_icon, empty_title, empty_subtitle) = if is_recent_mentions {
+                            (
+                                AssetIconName::AtSign,
+                                "No mentions yet",
+                                "Messages where someone mentions you or includes your trigger words are saved here.",
+                            )
+                        } else {
+                            (
+                                AssetIconName::Search,
+                                "No results found",
+                                "Try different keywords or adjust your from:, in:, or date filters.",
+                            )
+                        };
                         this.items_center()
                             .justify_center()
                             .p_6()
                             .gap_2()
                             .child(icon(
-                                AssetIconName::Search,
+                                empty_icon,
                                 22.,
                                 cx.theme().muted_foreground,
                                 cx,
                             ))
                             .child(
-                                Label::new("No results found")
+                                Label::new(empty_title)
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground),
                             )
                             .child(
-                                Label::new("Try different keywords or adjust your from:, in:, or date filters.")
+                                Label::new(empty_subtitle)
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground),
                             )
@@ -1912,7 +2163,15 @@ pub fn render_search_panel(
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if !this.search.is_loading {
-                                                    this.submit_search(next_page, Some(window), cx);
+                                                    if is_recent_mentions {
+                                                        this.fetch_recent_mentions(next_page, cx);
+                                                    } else {
+                                                        this.submit_search(
+                                                            next_page,
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    }
                                                 }
                                             })),
                                     ),
@@ -2184,5 +2443,185 @@ mod tests {
 
         assert_eq!(super::time_zone_offset_seconds(&ny_tz), -18_000);
         assert_eq!(super::time_zone_offset_seconds(&tokyo_tz), 32_400);
+    }
+
+    #[test]
+    fn rhs_state_machine_enforces_mutual_exclusion_and_switch_persistence() {
+        use super::{RhsAction, RhsMode, RhsTransition, transition_rhs};
+
+        // Closed -> ToggleRecentMentions opens RecentMentions, clears search bar, triggers fetch
+        assert_eq!(
+            transition_rhs(RhsMode::Closed, RhsAction::ToggleRecentMentions),
+            RhsTransition {
+                next_mode: RhsMode::RecentMentions,
+                clear_thread: true,
+                clear_search_query: true,
+                should_fetch: true,
+            }
+        );
+
+        // RecentMentions -> ToggleRecentMentions closes RHS
+        assert_eq!(
+            transition_rhs(RhsMode::RecentMentions, RhsAction::ToggleRecentMentions),
+            RhsTransition {
+                next_mode: RhsMode::Closed,
+                clear_thread: true,
+                clear_search_query: false,
+                should_fetch: false,
+            }
+        );
+
+        // Thread -> ToggleRecentMentions switches to RecentMentions and clears open thread
+        assert_eq!(
+            transition_rhs(RhsMode::Thread, RhsAction::ToggleRecentMentions),
+            RhsTransition {
+                next_mode: RhsMode::RecentMentions,
+                clear_thread: true,
+                clear_search_query: true,
+                should_fetch: true,
+            }
+        );
+
+        // SearchResults -> ToggleSavedMessages switches directly to SavedMessages
+        assert_eq!(
+            transition_rhs(RhsMode::SearchResults, RhsAction::ToggleSavedMessages),
+            RhsTransition {
+                next_mode: RhsMode::SavedMessages,
+                clear_thread: true,
+                clear_search_query: true,
+                should_fetch: true,
+            }
+        );
+
+        // SavedMessages -> ToggleSavedMessages closes RHS
+        assert_eq!(
+            transition_rhs(RhsMode::SavedMessages, RhsAction::ToggleSavedMessages),
+            RhsTransition {
+                next_mode: RhsMode::Closed,
+                clear_thread: true,
+                clear_search_query: false,
+                should_fetch: false,
+            }
+        );
+
+        // OpenSearchResults from RecentMentions switches to SearchResults
+        assert_eq!(
+            transition_rhs(RhsMode::RecentMentions, RhsAction::OpenSearchResults),
+            RhsTransition {
+                next_mode: RhsMode::SearchResults,
+                clear_thread: true,
+                clear_search_query: false,
+                should_fetch: true,
+            }
+        );
+
+        // OpenThread switches to Thread without clearing thread
+        assert_eq!(
+            transition_rhs(RhsMode::RecentMentions, RhsAction::OpenThread),
+            RhsTransition {
+                next_mode: RhsMode::Thread,
+                clear_thread: false,
+                clear_search_query: false,
+                should_fetch: true,
+            }
+        );
+
+        // Close (Escape / X) closes any open mode and clears thread
+        for mode in [
+            RhsMode::Closed,
+            RhsMode::SearchResults,
+            RhsMode::RecentMentions,
+            RhsMode::SavedMessages,
+            RhsMode::Thread,
+        ] {
+            assert_eq!(
+                transition_rhs(mode, RhsAction::Close),
+                RhsTransition {
+                    next_mode: RhsMode::Closed,
+                    clear_thread: true,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            );
+        }
+
+        // Channel and team switches keep RecentMentions, SavedMessages, SearchResults open,
+        // but close an open Thread.
+        for action in [RhsAction::SwitchChannel, RhsAction::SwitchTeam] {
+            for mode in [
+                RhsMode::Closed,
+                RhsMode::SearchResults,
+                RhsMode::RecentMentions,
+                RhsMode::SavedMessages,
+            ] {
+                assert_eq!(
+                    transition_rhs(mode, action),
+                    RhsTransition {
+                        next_mode: mode,
+                        clear_thread: false,
+                        clear_search_query: false,
+                        should_fetch: false,
+                    }
+                );
+            }
+            assert_eq!(
+                transition_rhs(RhsMode::Thread, action),
+                RhsTransition {
+                    next_mode: RhsMode::Closed,
+                    clear_thread: true,
+                    clear_search_query: false,
+                    should_fetch: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn recent_mentions_query_quotes_deduplicates_excludes_channel_mentions_and_short_circuits() {
+        let mut user = sample_user("u1", "alice", "Alice", "Smith");
+        user.notify_props.insert(
+            "mention_keys".to_string(),
+            "deploy, @alice, @channel, @all, @here, deploy, oncall alert".to_string(),
+        );
+        user.notify_props
+            .insert("first_name".to_string(), "true".to_string());
+        user.notify_props
+            .insert("channel".to_string(), "true".to_string());
+
+        let query = super::build_recent_mentions_query(&user)
+            .expect("user with mention keys should produce a query");
+        assert_eq!(query, "\"deploy\" \"@alice\" \"oncall alert\" \"Alice\"");
+
+        // Disabling first_name omits "Alice"
+        user.notify_props
+            .insert("first_name".to_string(), "false".to_string());
+        let without_first_name = super::build_recent_mentions_query(&user).unwrap();
+        assert_eq!(without_first_name, "\"deploy\" \"@alice\" \"oncall alert\"");
+
+        // User with only channel mentions and blank username short-circuits to None
+        let mut empty_user = sample_user("u2", "", "Bob", "Jones");
+        empty_user.notify_props.insert(
+            "mention_keys".to_string(),
+            "@channel, @ALL, @Here".to_string(),
+        );
+        empty_user
+            .notify_props
+            .insert("channel".to_string(), "true".to_string());
+        assert_eq!(super::build_recent_mentions_query(&empty_user), None);
+
+        // Highlight patterns use server matches or fallback to user mention keys
+        let patterns = super::mention_highlight_patterns(&user, &["deploy".to_string()]);
+        let ranges = crate::keywords::find_highlight_ranges("Please deploy now", &patterns);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&"Please deploy now"[ranges[0].clone()], "deploy");
+
+        let fallback_patterns = super::mention_highlight_patterns(&user, &[]);
+        let fallback_ranges =
+            crate::keywords::find_highlight_ranges("Hey @alice check this", &fallback_patterns);
+        assert_eq!(fallback_ranges.len(), 1);
+        assert_eq!(
+            &"Hey @alice check this"[fallback_ranges[0].clone()],
+            "@alice"
+        );
     }
 }

@@ -777,6 +777,22 @@ pub struct PostSearchRequest {
     pub per_page: usize,
 }
 
+impl PostSearchRequest {
+    pub const RECENT_MENTIONS_PER_PAGE: usize = 20;
+
+    /// Builds a cross-team Recent Mentions search request.
+    pub fn recent_mentions(terms: impl Into<String>, time_zone_offset: i32, page: usize) -> Self {
+        Self {
+            terms: terms.into(),
+            is_or_search: true,
+            time_zone_offset,
+            include_deleted_channels: true,
+            page,
+            per_page: Self::RECENT_MENTIONS_PER_PAGE,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PostSearchPayload {
     pub post_list: PostList,
@@ -1487,6 +1503,13 @@ pub fn fetch_post_thread(
     })
 }
 
+pub fn search_posts_path(team_id: Option<&str>) -> String {
+    match team_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(tid) => format!("/api/v4/teams/{tid}/posts/search"),
+        None => "/api/v4/posts/search".to_string(),
+    }
+}
+
 pub fn search_posts(
     session: &LoginSuccess,
     team_id: Option<&str>,
@@ -1497,10 +1520,7 @@ pub fn search_posts(
         return Err("Enter a search query or filter.".to_string());
     }
 
-    let path = match team_id.map(str::trim).filter(|id| !id.is_empty()) {
-        Some(tid) => format!("/api/v4/teams/{tid}/posts/search"),
-        None => "/api/v4/posts/search".to_string(),
-    };
+    let path = search_posts_path(team_id);
 
     let post_list: PostList = auth_post_json(session, &path, request)?;
     let mut users = HashMap::new();
@@ -4954,5 +4974,51 @@ mod tests {
             calculate_unread(&data.channels[0], Some(member), false, false);
         assert!(!unread_no_crt);
         assert_eq!(mentions_no_crt, 0);
+    }
+
+    #[test]
+    fn cross_team_mention_search_request_and_response_handling() {
+        assert_eq!(search_posts_path(None), "/api/v4/posts/search");
+        assert_eq!(search_posts_path(Some("  ")), "/api/v4/posts/search");
+        assert_eq!(
+            search_posts_path(Some("team-1")),
+            "/api/v4/teams/team-1/posts/search"
+        );
+
+        let req = PostSearchRequest::recent_mentions("\"@alice\" \"deploy\"", -18_000, 1);
+        assert_eq!(req.terms, "\"@alice\" \"deploy\"");
+        assert!(req.is_or_search);
+        assert!(req.include_deleted_channels);
+        assert_eq!(req.time_zone_offset, -18_000);
+        assert_eq!(req.page, 1);
+        assert_eq!(req.per_page, 20);
+
+        let serialized = serde_json::to_value(&req).unwrap();
+        assert_eq!(serialized["is_or_search"], true);
+        assert_eq!(serialized["include_deleted_channels"], true);
+        assert_eq!(serialized["per_page"], 20);
+        assert_eq!(serialized["page"], 1);
+
+        let payload_json = r#"{
+            "order": ["p1"],
+            "posts": {
+                "p1": {
+                    "id": "p1",
+                    "channel_id": "ch-other-team",
+                    "user_id": "u2",
+                    "message": "Hey @alice please deploy",
+                    "create_at": 1700000000000
+                }
+            },
+            "matches": {
+                "p1": ["@alice", "deploy"]
+            }
+        }"#;
+        let post_list: PostList = serde_json::from_str(payload_json).unwrap();
+        assert_eq!(post_list.order, vec!["p1"]);
+        assert_eq!(
+            post_list.matches.get("p1"),
+            Some(&vec!["@alice".to_string(), "deploy".to_string()])
+        );
     }
 }
