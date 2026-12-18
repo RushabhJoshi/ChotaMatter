@@ -4145,6 +4145,7 @@ dependencies = [
  "gpui-kit",
  "jiff 1.1.1",
  "keyring",
+ "notify-rust",
  "regex",
  "rodio",
  "serde",

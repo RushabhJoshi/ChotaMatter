@@ -3,6 +3,7 @@ mod composer;
 mod icons;
 mod keywords;
 mod mattermost;
+mod notifications;
 mod search;
 mod session_store;
 mod settings;
@@ -117,6 +118,8 @@ pub(crate) struct LoginApp {
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
     pub(crate) own_status: Option<String>,
+    window_is_active: bool,
+    notification_click_tx: std::sync::mpsc::Sender<notifications::NotificationClickTarget>,
     websocket_handle: Option<websocket::WebSocketClientHandle>,
     websocket_generation: u64,
     _subscriptions: Vec<Subscription>,
@@ -228,6 +231,41 @@ impl LoginApp {
             }),
         ];
 
+        let (notification_click_tx, notification_click_rx) =
+            std::sync::mpsc::channel::<notifications::NotificationClickTarget>();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let mut rx = Some(notification_click_rx);
+            loop {
+                let Some(receiver) = rx.take() else {
+                    break;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let target = receiver.recv().ok()?;
+                        Some((receiver, target))
+                    })
+                    .await;
+                let Some((returned_rx, target)) = result else {
+                    break;
+                };
+                rx = Some(returned_rx);
+
+                let entity = this.clone();
+                let _ = cx.update(|cx| {
+                    cx.activate(true);
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        let _ = entity.update(cx, |app, cx| {
+                            app.navigate_to_notification(target, Some(window), cx);
+                        });
+                    });
+                });
+            }
+        })
+        .detach();
+
         let mut app = Self {
             server_input,
             login_id_input,
@@ -291,6 +329,8 @@ impl LoginApp {
             toast_message: None,
             toast_seq: 0,
             own_status: None,
+            window_is_active: window.is_window_active(),
+            notification_click_tx,
             websocket_handle: None,
             websocket_generation: 0,
             _subscriptions: subscriptions,
@@ -454,10 +494,115 @@ impl LoginApp {
     fn handle_posted_notification(
         &mut self,
         posted: &websocket::PostedEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let current_user = &session.user;
+        let member = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
+
+        let decision =
+            notifications::should_skip_notification(&notifications::NotificationContext {
+                post: &posted.post,
+                current_user,
+                member,
+                channel_type: &posted.channel_type,
+                own_status: self.own_status.as_deref(),
+                mentions: &posted.mentions,
+                followers: &posted.followers,
+                crt_enabled,
+                window_is_active: self.window_is_active,
+                active_channel_id: self.selected_channel_id.as_deref(),
+                active_thread_root_id,
+            });
+        if decision != notifications::NotificationDecision::Notify {
+            return;
+        }
+
+        let server_name = session
+            .server_url
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Mattermost");
+        let channel_display_name = if !posted.channel_display_name.trim().is_empty() {
+            posted.channel_display_name.as_str()
+        } else {
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
+                .map(|c| c.display_name.as_str())
+                .unwrap_or("")
+        };
+        let sender_name = if !posted.sender_name.trim().is_empty() {
+            posted.sender_name.as_str()
+        } else {
+            self.users_by_id
+                .get(&posted.post.user_id)
+                .map(|u| u.username.as_str())
+                .unwrap_or("")
+        };
+
+        let formatted = notifications::format_notification(
+            server_name,
+            channel_display_name,
+            &posted.channel_type,
+            sender_name,
+            &posted.post,
+        );
+        let sound_enabled = notifications::is_desktop_sound_enabled(member, current_user);
+        let sound = notifications::get_desktop_notification_sound(member, current_user);
+        let root_post_id = if crt_enabled && !posted.post.root_id.is_empty() {
+            Some(posted.post.root_id.clone())
+        } else {
+            None
+        };
+
+        notifications::send_desktop_notification(
+            formatted,
+            sound_enabled,
+            sound,
+            notifications::NotificationClickTarget {
+                team_id: posted.team_id.clone(),
+                channel_id: posted.post.channel_id.clone(),
+                root_post_id,
+            },
+            self.notification_click_tx.clone(),
+        );
+    }
+
+    fn navigate_to_notification(
+        &mut self,
+        target: notifications::NotificationClickTarget,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        // Hook for Ticket #25: runtime desktop notifications and sound playback.
-        let _ = (posted, cx);
+        if self.session.is_none() {
+            return;
+        }
+        if !target.team_id.is_empty()
+            && self.active_team_id.as_deref() != Some(target.team_id.as_str())
+        {
+            self.switch_team(target.team_id, cx);
+        }
+        if self.selected_channel_id.as_deref() != Some(target.channel_id.as_str()) {
+            self.select_channel(target.channel_id, cx);
+        }
+        if let Some(root_post_id) = target.root_post_id
+            && !root_post_id.is_empty()
+        {
+            self.open_thread(root_post_id, window, cx);
+        }
+        cx.notify();
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4386,6 +4531,7 @@ impl LoginApp {
 
 impl Render for LoginApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_is_active = window.is_window_active();
         if self.session.is_some() {
             self.sync_composer_drafts(window, cx);
         }
