@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use gpui_kit::assets::IconName as AssetIconName;
@@ -20,6 +21,7 @@ use crate::mattermost::{
     ClientLicense, MattermostUser, Preference, ServerClientConfig, UserTimezone, find_preference,
     resolve_group_unread_channels, visible_dm_limit,
 };
+use crate::sound::{NotificationSound, preview_notification_sound};
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
@@ -103,6 +105,361 @@ pub enum AdvancedSection {
     JoinLeave,
     UnreadScrollPosition,
     DeactivateAccount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationSection {
+    DesktopAndMobile,
+    DesktopSounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopNotifyLevel {
+    All,
+    Mention,
+    None,
+}
+
+impl DesktopNotifyLevel {
+    pub const ALL_OPTIONS: [Self; 3] = [Self::All, Self::Mention, Self::None];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "mention" => Some(Self::Mention),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mention => "mention",
+            Self::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All new messages",
+            Self::Mention => "Mentions, direct messages, and group messages",
+            Self::None => "Nothing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadNotifyLevel {
+    All,
+    Mention,
+}
+
+impl ThreadNotifyLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "mention" => Some(Self::Mention),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mention => "mention",
+        }
+    }
+
+    pub fn is_all(self) -> bool {
+        self == Self::All
+    }
+
+    pub fn from_bool(all: bool) -> Self {
+        if all { Self::All } else { Self::Mention }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushStatusLevel {
+    Online,
+    Away,
+    Offline,
+}
+
+impl PushStatusLevel {
+    pub const ALL_OPTIONS: [Self; 3] = [Self::Online, Self::Away, Self::Offline];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "online" => Some(Self::Online),
+            "away" => Some(Self::Away),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online, away, or offline",
+            Self::Away => "Away or offline",
+            Self::Offline => "Offline",
+        }
+    }
+}
+
+pub fn are_desktop_and_mobile_settings_different(
+    notify_props: &HashMap<String, String>,
+    crt_enabled: bool,
+) -> bool {
+    let desktop = notify_props
+        .get("desktop")
+        .and_then(|v| DesktopNotifyLevel::parse(v));
+    let push = notify_props
+        .get("push")
+        .and_then(|v| DesktopNotifyLevel::parse(v));
+    let desktop_threads = notify_props
+        .get("desktop_threads")
+        .and_then(|v| ThreadNotifyLevel::parse(v));
+    let push_threads = notify_props
+        .get("push_threads")
+        .and_then(|v| ThreadNotifyLevel::parse(v));
+
+    match (desktop, push, desktop_threads, push_threads) {
+        (Some(d), Some(p), Some(dt), Some(pt)) => d != p || (crt_enabled && dt != pt),
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationSettings {
+    pub desktop: DesktopNotifyLevel,
+    pub desktop_threads: ThreadNotifyLevel,
+    pub push: DesktopNotifyLevel,
+    pub push_threads: ThreadNotifyLevel,
+    pub push_status: PushStatusLevel,
+    pub different_mobile: bool,
+    pub send_push_notifications: bool,
+    pub crt_enabled: bool,
+    pub desktop_sound: bool,
+    pub desktop_notification_sound: NotificationSound,
+}
+
+impl NotificationSettings {
+    pub fn resolve(
+        notify_props: &HashMap<String, String>,
+        server_config: &ServerClientConfig,
+        crt_enabled: bool,
+    ) -> Self {
+        let desktop = notify_props
+            .get("desktop")
+            .and_then(|v| DesktopNotifyLevel::parse(v))
+            .unwrap_or(DesktopNotifyLevel::Mention);
+        let desktop_threads = notify_props
+            .get("desktop_threads")
+            .and_then(|v| ThreadNotifyLevel::parse(v))
+            .unwrap_or(ThreadNotifyLevel::All);
+        let push = notify_props
+            .get("push")
+            .and_then(|v| DesktopNotifyLevel::parse(v))
+            .unwrap_or(DesktopNotifyLevel::Mention);
+        let push_threads = notify_props
+            .get("push_threads")
+            .and_then(|v| ThreadNotifyLevel::parse(v))
+            .unwrap_or(ThreadNotifyLevel::All);
+        let push_status = notify_props
+            .get("push_status")
+            .and_then(|v| PushStatusLevel::parse(v))
+            .unwrap_or(PushStatusLevel::Away);
+        let different_mobile = are_desktop_and_mobile_settings_different(notify_props, crt_enabled);
+        let send_push_notifications = server_config
+            .send_push_notifications
+            .trim()
+            .eq_ignore_ascii_case("true");
+        let desktop_sound = notify_props
+            .get("desktop_sound")
+            .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let desktop_notification_sound = NotificationSound::from_str_or_default(
+            notify_props
+                .get("desktop_notification_sound")
+                .map(String::as_str)
+                .unwrap_or("default"),
+        );
+
+        Self {
+            desktop,
+            desktop_threads,
+            push,
+            push_threads,
+            push_status,
+            different_mobile,
+            send_push_notifications,
+            crt_enabled,
+            desktop_sound,
+            desktop_notification_sound,
+        }
+    }
+
+    pub fn desktop_and_mobile_summary(&self) -> String {
+        if !self.send_push_notifications {
+            return self.desktop.label().to_string();
+        }
+
+        match (self.desktop, self.push) {
+            (DesktopNotifyLevel::All, DesktopNotifyLevel::All) => "All new messages".to_string(),
+            (DesktopNotifyLevel::Mention, DesktopNotifyLevel::Mention) => {
+                "Mentions, direct messages, and group messages".to_string()
+            }
+            (DesktopNotifyLevel::None, DesktopNotifyLevel::None) => "Nothing".to_string(),
+            (DesktopNotifyLevel::All, DesktopNotifyLevel::Mention) => {
+                "All new messages on desktop; mentions, direct messages, and group messages on mobile"
+                    .to_string()
+            }
+            (DesktopNotifyLevel::All, DesktopNotifyLevel::None) => {
+                "All new messages on desktop; nothing on mobile".to_string()
+            }
+            (DesktopNotifyLevel::Mention, DesktopNotifyLevel::All) => {
+                "Mentions, direct messages, and group messages on desktop; all new messages on mobile"
+                    .to_string()
+            }
+            (DesktopNotifyLevel::Mention, DesktopNotifyLevel::None) => {
+                "Mentions, direct messages, and group messages on desktop; nothing on mobile"
+                    .to_string()
+            }
+            (DesktopNotifyLevel::None, DesktopNotifyLevel::All) => {
+                "Nothing on desktop; all new messages on mobile".to_string()
+            }
+            (DesktopNotifyLevel::None, DesktopNotifyLevel::Mention) => {
+                "Nothing on desktop; mentions, direct messages, and group messages on mobile"
+                    .to_string()
+            }
+        }
+    }
+
+    pub fn desktop_sounds_summary(&self) -> String {
+        if self.desktop_sound {
+            format!(
+                "\"{}\" for messages",
+                self.desktop_notification_sound.as_str()
+            )
+        } else {
+            "No sound".to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopAndMobileDraft {
+    pub desktop: DesktopNotifyLevel,
+    pub desktop_threads: ThreadNotifyLevel,
+    pub different_mobile: bool,
+    pub push: DesktopNotifyLevel,
+    pub push_threads: ThreadNotifyLevel,
+    pub push_status: PushStatusLevel,
+}
+
+impl DesktopAndMobileDraft {
+    pub fn from_resolved(resolved: &NotificationSettings) -> Self {
+        Self {
+            desktop: resolved.desktop,
+            desktop_threads: resolved.desktop_threads,
+            different_mobile: resolved.different_mobile,
+            push: resolved.push,
+            push_threads: resolved.push_threads,
+            push_status: resolved.push_status,
+        }
+    }
+
+    pub fn effective_push(&self) -> DesktopNotifyLevel {
+        if self.different_mobile {
+            self.push
+        } else {
+            self.desktop
+        }
+    }
+
+    pub fn to_notify_props_updates(&self) -> Vec<(String, String)> {
+        let (push, push_threads) = if self.different_mobile {
+            (self.push, self.push_threads)
+        } else {
+            (self.desktop, self.desktop_threads)
+        };
+        vec![
+            ("desktop".to_string(), self.desktop.as_str().to_string()),
+            (
+                "desktop_threads".to_string(),
+                self.desktop_threads.as_str().to_string(),
+            ),
+            ("push".to_string(), push.as_str().to_string()),
+            (
+                "push_threads".to_string(),
+                push_threads.as_str().to_string(),
+            ),
+            (
+                "push_status".to_string(),
+                self.push_status.as_str().to_string(),
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopSoundsDraft {
+    pub desktop_sound: bool,
+    pub desktop_notification_sound: NotificationSound,
+}
+
+impl DesktopSoundsDraft {
+    pub fn from_resolved(resolved: &NotificationSettings) -> Self {
+        Self {
+            desktop_sound: resolved.desktop_sound,
+            desktop_notification_sound: resolved.desktop_notification_sound,
+        }
+    }
+
+    pub fn to_notify_props_updates(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "desktop_sound".to_string(),
+                if self.desktop_sound { "true" } else { "false" }.to_string(),
+            ),
+            (
+                "desktop_notification_sound".to_string(),
+                self.desktop_notification_sound.as_str().to_string(),
+            ),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationSectionDraft {
+    DesktopAndMobile(DesktopAndMobileDraft),
+    DesktopSounds(DesktopSoundsDraft),
+}
+
+impl NotificationSectionDraft {
+    pub fn section(&self) -> NotificationSection {
+        match self {
+            Self::DesktopAndMobile(_) => NotificationSection::DesktopAndMobile,
+            Self::DesktopSounds(_) => NotificationSection::DesktopSounds,
+        }
+    }
+
+    pub fn to_notify_props_updates(&self) -> Vec<(String, String)> {
+        match self {
+            Self::DesktopAndMobile(d) => d.to_notify_props_updates(),
+            Self::DesktopSounds(d) => d.to_notify_props_updates(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1094,6 +1451,8 @@ pub fn rollback_timezone(user_timezone: &mut UserTimezone, pending: &PendingTime
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSettingsModalState {
     pub active_tab: UserSettingsTab,
+    pub expanded_notification_section: Option<NotificationSection>,
+    pub notification_draft: Option<NotificationSectionDraft>,
     pub expanded_section: Option<DisplaySection>,
     pub draft: Option<DisplaySectionDraft>,
     pub expanded_sidebar_section: Option<SidebarSection>,
@@ -1111,6 +1470,8 @@ impl UserSettingsModalState {
     pub fn open() -> Self {
         Self {
             active_tab: UserSettingsTab::Notifications,
+            expanded_notification_section: None,
+            notification_draft: None,
             expanded_section: None,
             draft: None,
             expanded_sidebar_section: None,
@@ -1281,11 +1642,44 @@ impl UserSettingsModalState {
         self.advanced_draft = Some(draft);
     }
 
+    pub fn begin_edit_notification(
+        &mut self,
+        section: NotificationSection,
+        resolved: &NotificationSettings,
+    ) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let draft = match section {
+            NotificationSection::DesktopAndMobile => NotificationSectionDraft::DesktopAndMobile(
+                DesktopAndMobileDraft::from_resolved(resolved),
+            ),
+            NotificationSection::DesktopSounds => {
+                NotificationSectionDraft::DesktopSounds(DesktopSoundsDraft::from_resolved(resolved))
+            }
+        };
+        self.error = None;
+        self.confirm_deactivate_account = false;
+        self.expanded_notification_section = Some(section);
+        self.notification_draft = Some(draft);
+        true
+    }
+
+    pub fn set_notification_draft(&mut self, draft: NotificationSectionDraft) {
+        if self.is_busy() {
+            return;
+        }
+        self.expanded_notification_section = Some(draft.section());
+        self.notification_draft = Some(draft);
+    }
+
     pub fn cancel_edit(&mut self) {
         if self.is_busy() {
             return;
         }
         self.error = None;
+        self.expanded_notification_section = None;
+        self.notification_draft = None;
         self.expanded_section = None;
         self.draft = None;
         self.expanded_sidebar_section = None;
@@ -1402,6 +1796,18 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_notification_save(
+        &mut self,
+        user_notify_props: &mut std::collections::HashMap<String, String>,
+    ) -> Option<PendingSettingsSave> {
+        if self.is_busy() {
+            return None;
+        }
+        let draft = self.notification_draft.take()?;
+        let updates = draft.to_notify_props_updates();
+        Some(self.prepare_notify_props_save(user_notify_props, updates))
+    }
+
     pub fn prepare_notify_props_save(
         &mut self,
         user_notify_props: &mut std::collections::HashMap<String, String>,
@@ -1419,6 +1825,7 @@ impl UserSettingsModalState {
     }
 
     fn start_saving(&mut self) {
+        self.expanded_notification_section = None;
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
         self.expanded_advanced_section = None;
@@ -1476,6 +1883,84 @@ fn render_advanced_bool_radio_options(
             )
         })
         .collect()
+}
+
+fn render_checkbox_option(
+    id: impl Into<SharedString>,
+    label: &str,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut LoginApp, &mut Context<LoginApp>) + 'static,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .h_flex()
+        .w_full()
+        .items_center()
+        .gap_2p5()
+        .px_2p5()
+        .py_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if checked && !disabled {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
+        .bg(if disabled {
+            cx.theme().muted
+        } else if checked {
+            cx.theme().accent
+        } else {
+            cx.theme().background
+        })
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_toggle(this, cx);
+                }))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(16.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if disabled {
+                    cx.theme().border
+                } else if checked {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .when(checked, |this| {
+                    this.bg(if disabled {
+                        cx.theme().muted_foreground
+                    } else {
+                        cx.theme().primary
+                    })
+                    .child(icon(
+                        AssetIconName::Check,
+                        10.,
+                        cx.theme().primary_foreground,
+                        cx,
+                    ))
+                }),
+        )
+        .child(
+            Label::new(label.to_string())
+                .text_sm()
+                .text_color(if disabled {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                }),
+        )
+        .into_any_element()
 }
 
 fn render_radio_option(
@@ -1723,6 +2208,333 @@ fn render_setting_section(
         },
         cx,
     )
+}
+
+fn render_notification_setting_section(
+    section: NotificationSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_notification_section == Some(section);
+    let key = match section {
+        NotificationSection::DesktopAndMobile => "desktop-and-mobile-notifications",
+        NotificationSection::DesktopSounds => "desktop-notification-sounds",
+    };
+
+    render_setting_section_frame(
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice: None,
+            is_saving: modal.is_saving,
+        },
+        options,
+        move |this, window, cx| {
+            this.edit_notification_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_notification_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_notifications_tab_sections(
+    app: &LoginApp,
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> Vec<AnyElement> {
+    let resolved = app.notification_settings();
+
+    let desktop_mobile_draft = match &modal.notification_draft {
+        Some(NotificationSectionDraft::DesktopAndMobile(d)) => d.clone(),
+        _ => DesktopAndMobileDraft::from_resolved(&resolved),
+    };
+    let mut desktop_mobile_options: Vec<AnyElement> = vec![
+        Label::new("Send notifications for:")
+            .text_xs()
+            .font_semibold()
+            .text_color(cx.theme().foreground)
+            .into_any_element(),
+    ];
+    for level in DesktopNotifyLevel::ALL_OPTIONS {
+        let draft_next = {
+            let mut d = desktop_mobile_draft.clone();
+            d.desktop = level;
+            d
+        };
+        desktop_mobile_options.push(render_radio_option(
+            format!("settings-notif-desktop-{}", level.as_str()),
+            level.label(),
+            desktop_mobile_draft.desktop == level,
+            move |this, cx| {
+                this.update_notification_settings_draft(
+                    NotificationSectionDraft::DesktopAndMobile(draft_next.clone()),
+                    cx,
+                );
+            },
+            cx,
+        ));
+    }
+
+    if resolved.crt_enabled && desktop_mobile_draft.desktop == DesktopNotifyLevel::Mention {
+        let draft_next = {
+            let mut d = desktop_mobile_draft.clone();
+            d.desktop_threads = ThreadNotifyLevel::from_bool(!d.desktop_threads.is_all());
+            d
+        };
+        desktop_mobile_options.push(render_checkbox_option(
+            "settings-notif-desktop-threads",
+            "Notify me about replies to threads I'm following",
+            desktop_mobile_draft.desktop_threads.is_all(),
+            false,
+            move |this, cx| {
+                this.update_notification_settings_draft(
+                    NotificationSectionDraft::DesktopAndMobile(draft_next.clone()),
+                    cx,
+                );
+            },
+            cx,
+        ));
+    }
+
+    if resolved.send_push_notifications {
+        let draft_diff_toggle = {
+            let mut d = desktop_mobile_draft.clone();
+            d.different_mobile = !d.different_mobile;
+            d
+        };
+        desktop_mobile_options.push(render_checkbox_option(
+            "settings-notif-different-mobile",
+            "Use different settings for my mobile devices",
+            desktop_mobile_draft.different_mobile,
+            false,
+            move |this, cx| {
+                this.update_notification_settings_draft(
+                    NotificationSectionDraft::DesktopAndMobile(draft_diff_toggle.clone()),
+                    cx,
+                );
+            },
+            cx,
+        ));
+
+        if desktop_mobile_draft.different_mobile {
+            desktop_mobile_options.push(
+                Label::new("Send mobile notifications for:")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .into_any_element(),
+            );
+            for level in DesktopNotifyLevel::ALL_OPTIONS {
+                let draft_next = {
+                    let mut d = desktop_mobile_draft.clone();
+                    d.push = level;
+                    d
+                };
+                desktop_mobile_options.push(render_radio_option(
+                    format!("settings-notif-push-{}", level.as_str()),
+                    level.label(),
+                    desktop_mobile_draft.push == level,
+                    move |this, cx| {
+                        this.update_notification_settings_draft(
+                            NotificationSectionDraft::DesktopAndMobile(draft_next.clone()),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+            if resolved.crt_enabled && desktop_mobile_draft.push == DesktopNotifyLevel::Mention {
+                let draft_next = {
+                    let mut d = desktop_mobile_draft.clone();
+                    d.push_threads = ThreadNotifyLevel::from_bool(!d.push_threads.is_all());
+                    d
+                };
+                desktop_mobile_options.push(render_checkbox_option(
+                    "settings-notif-push-threads",
+                    "Notify me on mobile about replies to threads I'm following",
+                    desktop_mobile_draft.push_threads.is_all(),
+                    false,
+                    move |this, cx| {
+                        this.update_notification_settings_draft(
+                            NotificationSectionDraft::DesktopAndMobile(draft_next.clone()),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+        }
+
+        if desktop_mobile_draft.effective_push() != DesktopNotifyLevel::None {
+            desktop_mobile_options.push(
+                Label::new("Trigger mobile notifications when I am:")
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .into_any_element(),
+            );
+            for status in PushStatusLevel::ALL_OPTIONS {
+                let draft_next = {
+                    let mut d = desktop_mobile_draft.clone();
+                    d.push_status = status;
+                    d
+                };
+                desktop_mobile_options.push(render_radio_option(
+                    format!("settings-notif-push-status-{}", status.as_str()),
+                    status.label(),
+                    desktop_mobile_draft.push_status == status,
+                    move |this, cx| {
+                        this.update_notification_settings_draft(
+                            NotificationSectionDraft::DesktopAndMobile(draft_next.clone()),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
+        }
+    } else {
+        desktop_mobile_options.push(
+            Label::new(
+                "Mobile push notifications haven't been enabled by your system administrator.",
+            )
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element(),
+        );
+    }
+
+    let sounds_draft = match &modal.notification_draft {
+        Some(NotificationSectionDraft::DesktopSounds(d)) => d.clone(),
+        _ => DesktopSoundsDraft::from_resolved(&resolved),
+    };
+    let toggle_sound_draft = DesktopSoundsDraft {
+        desktop_sound: !sounds_draft.desktop_sound,
+        desktop_notification_sound: sounds_draft.desktop_notification_sound,
+    };
+    let mut sound_options: Vec<AnyElement> = vec![
+        render_checkbox_option(
+            "settings-notif-desktop-sound-toggle",
+            "Message notification sound",
+            sounds_draft.desktop_sound,
+            false,
+            move |this, cx| {
+                this.update_notification_settings_draft(
+                    NotificationSectionDraft::DesktopSounds(toggle_sound_draft.clone()),
+                    cx,
+                );
+            },
+            cx,
+        ),
+        Label::new("Select a sound")
+            .text_xs()
+            .font_semibold()
+            .text_color(if sounds_draft.desktop_sound {
+                cx.theme().foreground
+            } else {
+                cx.theme().muted_foreground
+            })
+            .into_any_element(),
+    ];
+
+    for sound in NotificationSound::ALL {
+        let selected = sounds_draft.desktop_notification_sound == sound;
+        let disabled = !sounds_draft.desktop_sound;
+        let next_draft = DesktopSoundsDraft {
+            desktop_sound: sounds_draft.desktop_sound,
+            desktop_notification_sound: sound,
+        };
+        sound_options.push(
+            div()
+                .id(SharedString::from(format!(
+                    "settings-notif-sound-{}",
+                    sound.as_str().to_ascii_lowercase()
+                )))
+                .h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px_2p5()
+                .py_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if selected && !disabled {
+                    cx.theme().primary
+                } else {
+                    cx.theme().border
+                })
+                .bg(if disabled {
+                    cx.theme().muted
+                } else if selected {
+                    cx.theme().accent
+                } else {
+                    cx.theme().background
+                })
+                .when(!disabled, |this| {
+                    this.cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            preview_notification_sound(sound);
+                            this.update_notification_settings_draft(
+                                NotificationSectionDraft::DesktopSounds(next_draft.clone()),
+                                cx,
+                            );
+                        }))
+                })
+                .child(
+                    Label::new(sound.as_str())
+                        .text_sm()
+                        .text_color(if disabled {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        }),
+                )
+                .when(selected, |this| {
+                    this.child(icon(
+                        AssetIconName::Check,
+                        14.,
+                        if disabled {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().primary
+                        },
+                        cx,
+                    ))
+                })
+                .into_any_element(),
+        );
+    }
+
+    vec![
+        render_notification_setting_section(
+            NotificationSection::DesktopAndMobile,
+            "Desktop and mobile notifications",
+            &resolved.desktop_and_mobile_summary(),
+            "",
+            modal,
+            desktop_mobile_options,
+            cx,
+        ),
+        render_notification_setting_section(
+            NotificationSection::DesktopSounds,
+            "Desktop notification sounds",
+            &resolved.desktop_sounds_summary(),
+            "",
+            modal,
+            sound_options,
+            cx,
+        ),
+    ]
 }
 
 fn render_sidebar_setting_section(
@@ -2858,17 +3670,9 @@ pub fn render_user_settings_modal(
                                             }
                                         })
                                         .children(match modal.active_tab {
-                                            UserSettingsTab::Notifications => vec![
-                                                div()
-                                                    .px_4()
-                                                    .py_3()
-                                                    .child(
-                                                        Label::new("Configure how and when Mattermost notifies you.")
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground),
-                                                    )
-                                                    .into_any_element(),
-                                            ],
+                                            UserSettingsTab::Notifications => {
+                                                render_notifications_tab_sections(app, modal, cx)
+                                            }
                                             UserSettingsTab::Display => sections,
                                             UserSettingsTab::Sidebar => {
                                                 let sidebar = app.sidebar_settings();
@@ -5134,6 +5938,131 @@ mod tests {
         assert_eq!(
             notify_props.get("calls_mobile_sound").map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn are_desktop_and_mobile_settings_different_checks_missing_invalid_and_crt_mismatch() {
+        let mut props = std::collections::HashMap::new();
+        assert!(are_desktop_and_mobile_settings_different(&props, false));
+
+        props.insert("desktop".to_string(), "mention".to_string());
+        props.insert("push".to_string(), "mention".to_string());
+        props.insert("desktop_threads".to_string(), "all".to_string());
+        props.insert("push_threads".to_string(), "all".to_string());
+        assert!(!are_desktop_and_mobile_settings_different(&props, false));
+        assert!(!are_desktop_and_mobile_settings_different(&props, true));
+
+        props.insert("push".to_string(), "all".to_string());
+        assert!(are_desktop_and_mobile_settings_different(&props, false));
+
+        props.insert("push".to_string(), "mention".to_string());
+        props.insert("push_threads".to_string(), "mention".to_string());
+        assert!(!are_desktop_and_mobile_settings_different(&props, false));
+        assert!(are_desktop_and_mobile_settings_different(&props, true));
+
+        props.insert("push".to_string(), "bogus".to_string());
+        props.insert("push_threads".to_string(), "all".to_string());
+        assert!(are_desktop_and_mobile_settings_different(&props, false));
+    }
+
+    #[test]
+    fn desktop_and_mobile_draft_copies_desktop_to_push_when_unified_and_preserves_calls_keys() {
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("desktop".to_string(), "mention".to_string());
+        notify_props.insert("desktop_threads".to_string(), "all".to_string());
+        notify_props.insert("push".to_string(), "none".to_string());
+        notify_props.insert("push_threads".to_string(), "mention".to_string());
+        notify_props.insert("calls_desktop_sound".to_string(), "true".to_string());
+        notify_props.insert("calls_notification_sound".to_string(), "Calm".to_string());
+
+        let config = ServerClientConfig {
+            send_push_notifications: "true".to_string(),
+            ..Default::default()
+        };
+        let resolved = NotificationSettings::resolve(&notify_props, &config, true);
+        assert!(resolved.different_mobile);
+
+        let mut modal = UserSettingsModalState::open();
+        assert!(modal.begin_edit_notification(NotificationSection::DesktopAndMobile, &resolved));
+        modal.set_notification_draft(NotificationSectionDraft::DesktopAndMobile(
+            DesktopAndMobileDraft {
+                desktop: DesktopNotifyLevel::All,
+                desktop_threads: ThreadNotifyLevel::Mention,
+                different_mobile: false,
+                push: DesktopNotifyLevel::None,
+                push_threads: ThreadNotifyLevel::All,
+                push_status: PushStatusLevel::Offline,
+            },
+        ));
+
+        let pending = modal
+            .prepare_notification_save(&mut notify_props)
+            .expect("pending notification save");
+        assert!(matches!(pending, PendingSettingsSave::NotifyProps(_)));
+        assert_eq!(notify_props.get("desktop").map(String::as_str), Some("all"));
+        assert_eq!(notify_props.get("push").map(String::as_str), Some("all"));
+        assert_eq!(
+            notify_props.get("desktop_threads").map(String::as_str),
+            Some("mention")
+        );
+        assert_eq!(
+            notify_props.get("push_threads").map(String::as_str),
+            Some("mention")
+        );
+        assert_eq!(
+            notify_props.get("push_status").map(String::as_str),
+            Some("offline")
+        );
+        assert_eq!(
+            notify_props.get("calls_desktop_sound").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            notify_props
+                .get("calls_notification_sound")
+                .map(String::as_str),
+            Some("Calm")
+        );
+    }
+
+    #[test]
+    fn desktop_and_mobile_and_sounds_collapsed_summaries_match_upstream_matrix() {
+        let mut notify_props = std::collections::HashMap::new();
+        notify_props.insert("desktop".to_string(), "all".to_string());
+        notify_props.insert("push".to_string(), "none".to_string());
+        notify_props.insert(
+            "desktop_notification_sound".to_string(),
+            "default".to_string(),
+        );
+
+        let push_enabled = ServerClientConfig {
+            send_push_notifications: "true".to_string(),
+            ..Default::default()
+        };
+        let resolved = NotificationSettings::resolve(&notify_props, &push_enabled, false);
+        assert_eq!(
+            resolved.desktop_and_mobile_summary(),
+            "All new messages on desktop; nothing on mobile"
+        );
+        assert_eq!(resolved.desktop_sounds_summary(), "\"Bing\" for messages");
+
+        notify_props.insert("push".to_string(), "all".to_string());
+        notify_props.insert("desktop_sound".to_string(), "false".to_string());
+        let resolved_same = NotificationSettings::resolve(&notify_props, &push_enabled, false);
+        assert_eq!(
+            resolved_same.desktop_and_mobile_summary(),
+            "All new messages"
+        );
+        assert_eq!(resolved_same.desktop_sounds_summary(), "No sound");
+
+        let push_disabled = ServerClientConfig::default();
+        notify_props.insert("desktop".to_string(), "mention".to_string());
+        notify_props.insert("push".to_string(), "none".to_string());
+        let resolved_no_push = NotificationSettings::resolve(&notify_props, &push_disabled, false);
+        assert_eq!(
+            resolved_no_push.desktop_and_mobile_summary(),
+            "Mentions, direct messages, and group messages"
         );
     }
 }
