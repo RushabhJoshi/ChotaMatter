@@ -187,6 +187,7 @@ pub struct EmojiEntry {
 
 pub struct ComposerState {
     pub input: Entity<TextareaState>,
+    pub submit_on_enter: bool,
     pub show_formatting: bool,
     pub priority: MessagePriorityState,
     pub attachments: Vec<PendingAttachment>,
@@ -229,6 +230,7 @@ impl ComposerState {
 
         Self {
             input,
+            submit_on_enter: true,
             show_formatting: true,
             priority: MessagePriorityState::default(),
             attachments: Vec::new(),
@@ -346,6 +348,100 @@ impl ComposerState {
                 state.set_selected_range(new_sel, cx);
             }
         });
+    }
+
+    pub fn sync_submit_on_enter(
+        &mut self,
+        mode: crate::settings::SendOnCtrlEnterMode,
+        cx: &mut App,
+    ) {
+        let should_submit = {
+            let state = self.input.read(cx);
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            should_submit_on_plain_enter(&text, cursor, mode)
+        };
+        if self.submit_on_enter != should_submit {
+            self.submit_on_enter = should_submit;
+            self.input.update(cx, |state, cx| {
+                state.set_submit_on_enter(should_submit, cx);
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerEnterKey {
+    Enter,
+    ShiftEnter,
+    CtrlOrCmdEnter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerKeyDecision {
+    Submit { updated_text: Option<String> },
+    InsertNewline { continue_list: bool },
+}
+
+pub fn is_caret_in_code_block(text: &str, cursor: usize) -> bool {
+    let cursor = clamp_range_to_char_bounds(text, cursor..cursor).start;
+    text[..cursor].matches("```").count() % 2 == 1
+}
+
+pub fn should_submit_on_plain_enter(
+    text: &str,
+    cursor: usize,
+    mode: crate::settings::SendOnCtrlEnterMode,
+) -> bool {
+    match mode {
+        crate::settings::SendOnCtrlEnterMode::On => false,
+        crate::settings::SendOnCtrlEnterMode::CodeBlocksOnly => {
+            !is_caret_in_code_block(text, cursor)
+        }
+        crate::settings::SendOnCtrlEnterMode::Off => true,
+    }
+}
+
+pub fn resolve_composer_key_action(
+    text: &str,
+    cursor: usize,
+    key: ComposerEnterKey,
+    mode: crate::settings::SendOnCtrlEnterMode,
+) -> ComposerKeyDecision {
+    match key {
+        ComposerEnterKey::ShiftEnter => ComposerKeyDecision::InsertNewline {
+            continue_list: true,
+        },
+        ComposerEnterKey::Enter => {
+            if should_submit_on_plain_enter(text, cursor, mode) {
+                ComposerKeyDecision::Submit { updated_text: None }
+            } else {
+                ComposerKeyDecision::InsertNewline {
+                    continue_list: false,
+                }
+            }
+        }
+        ComposerEnterKey::CtrlOrCmdEnter => {
+            let updated_text = if mode == crate::settings::SendOnCtrlEnterMode::CodeBlocksOnly
+                && is_caret_in_code_block(text, cursor)
+                && text.matches("```").count() % 2 == 1
+                && text.contains('\n')
+                && text
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .is_some_and(|last| !last.contains("```"))
+            {
+                if text.ends_with('\n') {
+                    Some(format!("{text}```"))
+                } else {
+                    Some(format!("{text}\n```"))
+                }
+            } else {
+                None
+            };
+            ComposerKeyDecision::Submit { updated_text }
+        }
     }
 }
 
@@ -1983,5 +2079,148 @@ mod tests {
         assert_eq!(sel, 9..9);
 
         assert_eq!(continue_list_on_shift_enter("plain text\n", 11), None);
+    }
+
+    #[test]
+    fn composer_key_handling_enforces_all_three_send_modes_and_code_blocks() {
+        use crate::settings::SendOnCtrlEnterMode;
+
+        // 1. On for all messages: Enter inserts plain newline, Ctrl/Cmd+Enter submits, Shift+Enter continues list.
+        assert_eq!(
+            resolve_composer_key_action(
+                "- item",
+                6,
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::On
+            ),
+            ComposerKeyDecision::InsertNewline {
+                continue_list: false
+            }
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "hello",
+                5,
+                ComposerEnterKey::CtrlOrCmdEnter,
+                SendOnCtrlEnterMode::On
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "- item",
+                6,
+                ComposerEnterKey::ShiftEnter,
+                SendOnCtrlEnterMode::On
+            ),
+            ComposerKeyDecision::InsertNewline {
+                continue_list: true
+            }
+        );
+
+        // 2. CodeBlocksOnly: outside code block Enter submits; inside unclosed code block Enter inserts plain newline.
+        assert_eq!(
+            resolve_composer_key_action(
+                "hello",
+                5,
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+        let unclosed = "```rust\nlet x = 1;";
+        assert_eq!(
+            resolve_composer_key_action(
+                unclosed,
+                unclosed.len(),
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::InsertNewline {
+                continue_list: false
+            }
+        );
+
+        // Caret-aware: closed code block with caret inside vs after closing fence.
+        let closed = "```\nlet x = 1;\n```\nafter";
+        // Caret at "let x = 1;" (inside)
+        let inside_pos = "```\nlet x".len();
+        assert_eq!(
+            resolve_composer_key_action(
+                closed,
+                inside_pos,
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::InsertNewline {
+                continue_list: false
+            }
+        );
+        // Caret at end (outside)
+        assert_eq!(
+            resolve_composer_key_action(
+                closed,
+                closed.len(),
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+
+        // Ctrl/Cmd+Enter inside unclosed multi-line code block auto-closes ``` when last non-empty line lacks ```.
+        assert_eq!(
+            resolve_composer_key_action(
+                unclosed,
+                unclosed.len(),
+                ComposerEnterKey::CtrlOrCmdEnter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::Submit {
+                updated_text: Some("```rust\nlet x = 1;\n```".to_string())
+            }
+        );
+        // Does NOT auto-close single-line code block or when last non-empty line already contains ```.
+        let single_line = "```hello";
+        assert_eq!(
+            resolve_composer_key_action(
+                single_line,
+                single_line.len(),
+                ComposerEnterKey::CtrlOrCmdEnter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+        let fence_only = "```\n";
+        assert_eq!(
+            resolve_composer_key_action(
+                fence_only,
+                fence_only.len(),
+                ComposerEnterKey::CtrlOrCmdEnter,
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+
+        // 3. Off: Enter submits even inside a fenced code block; Shift+Enter still continues list.
+        assert_eq!(
+            resolve_composer_key_action(
+                unclosed,
+                unclosed.len(),
+                ComposerEnterKey::Enter,
+                SendOnCtrlEnterMode::Off
+            ),
+            ComposerKeyDecision::Submit { updated_text: None }
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "- item",
+                6,
+                ComposerEnterKey::ShiftEnter,
+                SendOnCtrlEnterMode::Off
+            ),
+            ComposerKeyDecision::InsertNewline {
+                continue_list: true
+            }
+        );
     }
 }

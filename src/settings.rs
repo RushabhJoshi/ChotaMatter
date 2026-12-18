@@ -41,10 +41,15 @@ pub const PREF_LIMIT_VISIBLE_DMS_GMS: &str = "limit_visible_dms_gms";
 pub const STANDARD_DM_LIMITS: [usize; 4] = [10, 15, 20, 40];
 pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
 
+pub const ADVANCED_SETTINGS_CATEGORY: &str = "advanced_settings";
+pub const PREF_SEND_ON_CTRL_ENTER: &str = "send_on_ctrl_enter";
+pub const PREF_CODE_BLOCK_CTRL_ENTER: &str = "code_block_ctrl_enter";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
     Display,
     Sidebar,
+    Advanced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,11 @@ pub enum DisplaySection {
 pub enum SidebarSection {
     GroupUnreadChannels,
     LimitVisibleDmsGms,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvancedSection {
+    SendOnCtrlEnter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,12 +282,21 @@ pub fn filter_iana_timezones(query: &str, limit: usize) -> Vec<&'static str> {
     prefix_matches
 }
 
-fn pref_bool(preferences: &[Preference], key: &str, default: bool) -> bool {
-    match find_preference(preferences, DISPLAY_SETTINGS_CATEGORY, key) {
+fn pref_bool_in_category(
+    preferences: &[Preference],
+    category: &str,
+    key: &str,
+    default: bool,
+) -> bool {
+    match find_preference(preferences, category, key) {
         Some("true") => true,
         Some("false") => false,
         _ => default,
     }
+}
+
+fn pref_bool(preferences: &[Preference], key: &str, default: bool) -> bool {
+    pref_bool_in_category(preferences, DISPLAY_SETTINGS_CATEGORY, key, default)
 }
 
 fn bool_str(enabled: bool) -> &'static str {
@@ -542,6 +561,116 @@ impl SidebarSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOnCtrlEnterMode {
+    On,
+    CodeBlocksOnly,
+    Off,
+}
+
+impl SendOnCtrlEnterMode {
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::On => "On for all messages",
+            Self::CodeBlocksOnly => "On only for code blocks starting with ```",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn to_pref_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::On => ("true", "true"),
+            Self::CodeBlocksOnly => ("false", "true"),
+            Self::Off => ("false", "false"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdvancedSettings {
+    pub send_on_ctrl_enter: SendOnCtrlEnterMode,
+}
+
+impl AdvancedSettings {
+    pub fn resolve(preferences: &[Preference]) -> Self {
+        let send_all = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_SEND_ON_CTRL_ENTER,
+            false,
+        );
+        let code_blocks = pref_bool_in_category(
+            preferences,
+            ADVANCED_SETTINGS_CATEGORY,
+            PREF_CODE_BLOCK_CTRL_ENTER,
+            true,
+        );
+        let send_on_ctrl_enter = if send_all {
+            SendOnCtrlEnterMode::On
+        } else if code_blocks {
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        } else {
+            SendOnCtrlEnterMode::Off
+        };
+        Self { send_on_ctrl_enter }
+    }
+
+    pub fn send_on_ctrl_enter_summary(&self) -> &'static str {
+        self.send_on_ctrl_enter.summary_label()
+    }
+
+    pub fn send_on_ctrl_enter_title() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Send Messages on ⌘+ENTER"
+        } else {
+            "Send Messages on CTRL+ENTER"
+        }
+    }
+
+    pub fn send_on_ctrl_enter_help() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "When enabled, ⌘ + ENTER will send the message and ENTER inserts a new line."
+        } else {
+            "When enabled, CTRL + ENTER will send the message and ENTER inserts a new line."
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvancedSectionDraft {
+    SendOnCtrlEnter(SendOnCtrlEnterMode),
+}
+
+impl AdvancedSectionDraft {
+    pub fn section(&self) -> AdvancedSection {
+        match self {
+            Self::SendOnCtrlEnter(_) => AdvancedSection::SendOnCtrlEnter,
+        }
+    }
+
+    pub fn to_preferences(&self, user_id: &str) -> Vec<Preference> {
+        match self {
+            Self::SendOnCtrlEnter(mode) => {
+                let (send_on_ctrl_enter, code_block_ctrl_enter) = mode.to_pref_values();
+                vec![
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_SEND_ON_CTRL_ENTER.to_string(),
+                        value: send_on_ctrl_enter.to_string(),
+                    },
+                    Preference {
+                        user_id: user_id.to_string(),
+                        category: ADVANCED_SETTINGS_CATEGORY.to_string(),
+                        name: PREF_CODE_BLOCK_CTRL_ENTER.to_string(),
+                        value: code_block_ctrl_enter.to_string(),
+                    },
+                ]
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimezoneDraft {
     pub use_automatic: bool,
@@ -798,6 +927,8 @@ pub struct UserSettingsModalState {
     pub draft: Option<DisplaySectionDraft>,
     pub expanded_sidebar_section: Option<SidebarSection>,
     pub sidebar_draft: Option<SidebarSectionDraft>,
+    pub expanded_advanced_section: Option<AdvancedSection>,
+    pub advanced_draft: Option<AdvancedSectionDraft>,
     pub is_refreshing: bool,
     pub is_saving: bool,
     pub error: Option<String>,
@@ -811,6 +942,8 @@ impl UserSettingsModalState {
             draft: None,
             expanded_sidebar_section: None,
             sidebar_draft: None,
+            expanded_advanced_section: None,
+            advanced_draft: None,
             is_refreshing: true,
             is_saving: false,
             error: None,
@@ -925,12 +1058,37 @@ impl UserSettingsModalState {
         self.sidebar_draft = Some(draft);
     }
 
+    pub fn begin_edit_advanced(
+        &mut self,
+        section: AdvancedSection,
+        resolved: &AdvancedSettings,
+    ) -> bool {
+        if self.is_saving {
+            return false;
+        }
+        let draft = match section {
+            AdvancedSection::SendOnCtrlEnter => {
+                AdvancedSectionDraft::SendOnCtrlEnter(resolved.send_on_ctrl_enter)
+            }
+        };
+        self.set_advanced_draft(draft);
+        true
+    }
+
+    pub fn set_advanced_draft(&mut self, draft: AdvancedSectionDraft) {
+        self.cancel_edit();
+        self.expanded_advanced_section = Some(draft.section());
+        self.advanced_draft = Some(draft);
+    }
+
     pub fn cancel_edit(&mut self) {
         self.error = None;
         self.expanded_section = None;
         self.draft = None;
         self.expanded_sidebar_section = None;
         self.sidebar_draft = None;
+        self.expanded_advanced_section = None;
+        self.advanced_draft = None;
     }
 
     pub fn switch_tab(&mut self, tab: UserSettingsTab) -> bool {
@@ -992,9 +1150,26 @@ impl UserSettingsModalState {
         Some(pending)
     }
 
+    pub fn prepare_advanced_save(
+        &mut self,
+        user_id: &str,
+        preferences: &mut Vec<Preference>,
+    ) -> Option<PendingSettingsSave> {
+        if self.is_saving {
+            return None;
+        }
+        let draft = self.advanced_draft.take()?;
+        let payload = draft.to_preferences(user_id);
+        let pending =
+            PendingSettingsSave::Preferences(apply_optimistic_preferences(preferences, payload));
+        self.start_saving();
+        Some(pending)
+    }
+
     fn start_saving(&mut self) {
         self.expanded_section = None;
         self.expanded_sidebar_section = None;
+        self.expanded_advanced_section = None;
         self.is_saving = true;
         self.error = None;
     }
@@ -1294,6 +1469,41 @@ fn render_sidebar_setting_section(
         },
         |this, window, cx| {
             this.save_sidebar_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_advanced_setting_section(
+    section: AdvancedSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_advanced_section == Some(section);
+    let key = match section {
+        AdvancedSection::SendOnCtrlEnter => "send-on-ctrl-enter",
+    };
+
+    render_setting_section_frame(
+        SettingSectionFrame {
+            key,
+            is_expanded,
+            title,
+            summary,
+            description,
+            locked_notice: None,
+            is_saving: modal.is_saving,
+        },
+        options,
+        move |this, window, cx| {
+            this.edit_advanced_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_advanced_settings_section(Some(window), cx);
         },
         cx,
     )
@@ -2080,6 +2290,14 @@ pub fn render_user_settings_modal(
                                     "Sidebar",
                                     modal,
                                     cx,
+                                ))
+                                .child(render_settings_tab_button(
+                                    "user-settings-tab-advanced",
+                                    UserSettingsTab::Advanced,
+                                    AssetIconName::Settings,
+                                    "Advanced",
+                                    modal,
+                                    cx,
                                 )),
                         )
                         .child(
@@ -2098,6 +2316,7 @@ pub fn render_user_settings_modal(
                                             Label::new(match modal.active_tab {
                                                 UserSettingsTab::Display => "Display Settings",
                                                 UserSettingsTab::Sidebar => "Sidebar Settings",
+                                                UserSettingsTab::Advanced => "Advanced Settings",
                                             })
                                             .text_sm()
                                             .font_semibold()
@@ -2144,6 +2363,9 @@ pub fn render_user_settings_modal(
                                             }
                                             UserSettingsTab::Sidebar => {
                                                 "user-settings-sidebar-scroll"
+                                            }
+                                            UserSettingsTab::Advanced => {
+                                                "user-settings-advanced-scroll"
                                             }
                                         })
                                         .children(match modal.active_tab {
@@ -2226,6 +2448,56 @@ pub fn render_user_settings_modal(
                                                         cx,
                                                     ),
                                                 ]
+                                            }
+                                            UserSettingsTab::Advanced => {
+                                                let advanced = app.advanced_settings();
+                                                let selected_send_mode = match modal.advanced_draft {
+                                                    Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                                                        mode,
+                                                    )) => mode,
+                                                    None => advanced.send_on_ctrl_enter,
+                                                };
+                                                let ctrl_send_options = [
+                                                    (
+                                                        "settings-ctrl-send-on",
+                                                        SendOnCtrlEnterMode::On,
+                                                    ),
+                                                    (
+                                                        "settings-ctrl-send-code-blocks",
+                                                        SendOnCtrlEnterMode::CodeBlocksOnly,
+                                                    ),
+                                                    (
+                                                        "settings-ctrl-send-off",
+                                                        SendOnCtrlEnterMode::Off,
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(id, mode)| {
+                                                    render_radio_option(
+                                                        id,
+                                                        mode.summary_label(),
+                                                        selected_send_mode == mode,
+                                                        move |this, cx| {
+                                                            this.update_advanced_settings_draft(
+                                                                AdvancedSectionDraft::SendOnCtrlEnter(
+                                                                    mode,
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        },
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect();
+                                                vec![render_advanced_setting_section(
+                                                    AdvancedSection::SendOnCtrlEnter,
+                                                    AdvancedSettings::send_on_ctrl_enter_title(),
+                                                    advanced.send_on_ctrl_enter_summary(),
+                                                    AdvancedSettings::send_on_ctrl_enter_help(),
+                                                    modal,
+                                                    ctrl_send_options,
+                                                    cx,
+                                                )]
                                             }
                                         }),
                                 ),
@@ -3505,6 +3777,175 @@ mod tests {
         assert!(modal.switch_tab(UserSettingsTab::Display));
         assert_eq!(modal.expanded_sidebar_section, None);
         assert_eq!(modal.sidebar_draft, None);
+    }
+
+    #[test]
+    fn advanced_settings_resolve_send_on_ctrl_enter_defaults_and_modes() {
+        let default_resolved = AdvancedSettings::resolve(&[]);
+        assert_eq!(
+            default_resolved.send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+        assert_eq!(
+            default_resolved.send_on_ctrl_enter_summary(),
+            "On only for code blocks starting with ```"
+        );
+
+        let on_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "true"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "false",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&on_prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::On
+        );
+        assert_eq!(
+            AdvancedSettings::resolve(&on_prefs).send_on_ctrl_enter_summary(),
+            "On for all messages"
+        );
+
+        let code_only_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "false"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "true",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&code_only_prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        let off_prefs = vec![
+            pref(ADVANCED_SETTINGS_CATEGORY, PREF_SEND_ON_CTRL_ENTER, "false"),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "false",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&off_prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::Off
+        );
+        assert_eq!(
+            AdvancedSettings::resolve(&off_prefs).send_on_ctrl_enter_summary(),
+            "Off"
+        );
+
+        let invalid_prefs = vec![
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_SEND_ON_CTRL_ENTER,
+                "invalid",
+            ),
+            pref(
+                ADVANCED_SETTINGS_CATEGORY,
+                PREF_CODE_BLOCK_CTRL_ENTER,
+                "invalid",
+            ),
+        ];
+        assert_eq!(
+            AdvancedSettings::resolve(&invalid_prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+    }
+
+    #[test]
+    fn advanced_settings_send_on_ctrl_enter_edit_save_rollback_and_3_tab_lifecycle() {
+        let mut prefs = vec![pref(
+            DISPLAY_SETTINGS_CATEGORY,
+            PREF_USE_MILITARY_TIME,
+            "true",
+        )];
+        let mut user_tz = UserTimezone::default();
+        let resolved_adv = AdvancedSettings::resolve(&prefs);
+        assert_eq!(
+            resolved_adv.send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Advanced));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+
+        assert!(modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &resolved_adv));
+        assert_eq!(
+            modal.expanded_advanced_section,
+            Some(AdvancedSection::SendOnCtrlEnter)
+        );
+        assert_eq!(
+            modal.advanced_draft,
+            Some(AdvancedSectionDraft::SendOnCtrlEnter(
+                SendOnCtrlEnterMode::CodeBlocksOnly
+            ))
+        );
+
+        modal.set_advanced_draft(AdvancedSectionDraft::SendOnCtrlEnter(
+            SendOnCtrlEnterMode::On,
+        ));
+        let pending = modal
+            .prepare_advanced_save("u1", &mut prefs)
+            .expect("advanced save should produce paired preference payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 2);
+        assert_eq!(pref_pending.payload[0].user_id, "u1");
+        assert_eq!(pref_pending.payload[0].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_SEND_ON_CTRL_ENTER);
+        assert_eq!(pref_pending.payload[0].value, "true");
+        assert_eq!(pref_pending.payload[1].user_id, "u1");
+        assert_eq!(pref_pending.payload[1].category, ADVANCED_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[1].name, PREF_CODE_BLOCK_CTRL_ENTER);
+        assert_eq!(pref_pending.payload[1].value, "true");
+        assert!(modal.is_saving);
+        assert_eq!(modal.expanded_advanced_section, None);
+
+        // In-flight save blocks tab switching and editing.
+        assert!(!modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Advanced);
+        assert!(!modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &resolved_adv));
+
+        // Optimistic apply is immediately visible while unrelated prefs remain untouched.
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::On
+        );
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME),
+            Some("true")
+        );
+
+        // Server error rolls back both paired preferences and surfaces inline error.
+        modal.finish_save_err(
+            "Server rejected".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Server rejected"));
+        assert_eq!(
+            AdvancedSettings::resolve(&prefs).send_on_ctrl_enter,
+            SendOnCtrlEnterMode::CodeBlocksOnly
+        );
+
+        // Switching across tabs discards active advanced draft and clears error.
+        let rolled_back = AdvancedSettings::resolve(&prefs);
+        assert!(modal.begin_edit_advanced(AdvancedSection::SendOnCtrlEnter, &rolled_back));
+        modal.error = Some("Stale".to_string());
+        assert!(modal.switch_tab(UserSettingsTab::Sidebar));
+        assert_eq!(modal.active_tab, UserSettingsTab::Sidebar);
+        assert_eq!(modal.expanded_advanced_section, None);
+        assert_eq!(modal.advanced_draft, None);
+        assert_eq!(modal.error, None);
     }
 
     #[test]
