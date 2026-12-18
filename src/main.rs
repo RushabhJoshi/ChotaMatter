@@ -6,6 +6,7 @@ mod search;
 mod session_store;
 mod settings;
 mod sidebar;
+mod sound;
 mod websocket;
 
 use std::collections::{HashMap, HashSet};
@@ -1415,6 +1416,21 @@ impl LoginApp {
             &self.preferences,
             &self.server_client_config,
             self.session.as_ref().map(|s| &s.user),
+        )
+    }
+
+    pub(crate) fn notification_settings(&self) -> settings::NotificationSettings {
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let default_props = HashMap::new();
+        let notify_props = self
+            .session
+            .as_ref()
+            .map(|s| &s.user.notify_props)
+            .unwrap_or(&default_props);
+        settings::NotificationSettings::resolve(
+            notify_props,
+            &self.server_client_config,
+            crt_enabled,
         )
     }
 
@@ -3505,6 +3521,32 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn edit_notification_settings_section(
+        &mut self,
+        section: settings::NotificationSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.notification_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit_notification(section, &resolved)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_notification_settings_draft(
+        &mut self,
+        draft: settings::NotificationSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_notification_draft(draft);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn edit_advanced_settings_section(
         &mut self,
         section: settings::AdvancedSection,
@@ -3608,6 +3650,27 @@ impl LoginApp {
             return;
         };
 
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
+    pub(crate) fn save_notification_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let mut notify_props = session.user.notify_props.clone();
+        let Some(pending) = self
+            .user_settings_modal
+            .as_mut()
+            .and_then(|modal| modal.prepare_notification_save(&mut notify_props))
+        else {
+            return;
+        };
+
+        self.apply_user_notify_props(&session.user.id, notify_props);
         self.finalize_settings_save(session, pending, window, cx);
     }
 
