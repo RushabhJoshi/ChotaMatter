@@ -17,7 +17,7 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::{
-    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference,
+    ClientLicense, Preference, ServerClientConfig, UserTimezone, find_preference, visible_dm_limit,
 };
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
@@ -34,9 +34,15 @@ pub const PREF_CLICK_TO_REPLY: &str = "click_to_reply";
 pub const PREF_ONE_CLICK_REACTIONS_ENABLED: &str = "one_click_reactions_enabled";
 pub const PREF_RENDER_EMOTICONS_AS_EMOJI: &str = "render_emoticons_as_emoji";
 
+pub const SIDEBAR_SETTINGS_CATEGORY: &str = "sidebar_settings";
+pub const PREF_LIMIT_VISIBLE_DMS_GMS: &str = "limit_visible_dms_gms";
+pub const STANDARD_DM_LIMITS: [usize; 4] = [10, 15, 20, 40];
+pub const HIGHEST_DM_SHOW_COUNT: usize = 10_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserSettingsTab {
     Display,
+    Sidebar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +59,11 @@ pub enum DisplaySection {
     ClickToOpenThreads,
     QuickReactions,
     RenderEmoticonsAsEmoji,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSection {
+    LimitVisibleDmsGms,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,6 +491,45 @@ impl DisplaySettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarSettings {
+    pub limit_visible_dms_gms: usize,
+}
+
+impl SidebarSettings {
+    pub fn resolve(preferences: &[Preference]) -> Self {
+        Self {
+            limit_visible_dms_gms: visible_dm_limit(preferences),
+        }
+    }
+
+    pub fn format_dm_limit_label(limit: usize) -> String {
+        if limit == HIGHEST_DM_SHOW_COUNT {
+            "All".to_string()
+        } else {
+            limit.to_string()
+        }
+    }
+
+    pub fn limit_visible_dms_gms_summary(&self) -> String {
+        Self::format_dm_limit_label(self.limit_visible_dms_gms)
+    }
+
+    pub fn limit_visible_dms_gms_options(&self) -> Vec<(usize, String)> {
+        let mut options: Vec<(usize, String)> = STANDARD_DM_LIMITS
+            .iter()
+            .map(|&v| (v, Self::format_dm_limit_label(v)))
+            .collect();
+        if !STANDARD_DM_LIMITS.contains(&self.limit_visible_dms_gms) {
+            options.push((
+                self.limit_visible_dms_gms,
+                Self::format_dm_limit_label(self.limit_visible_dms_gms),
+            ));
+        }
+        options
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimezoneDraft {
     pub use_automatic: bool,
     pub automatic_timezone: String,
@@ -608,6 +658,30 @@ impl DisplaySectionDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarSectionDraft {
+    LimitVisibleDmsGms(usize),
+}
+
+impl SidebarSectionDraft {
+    pub fn section(&self) -> SidebarSection {
+        match self {
+            Self::LimitVisibleDmsGms(_) => SidebarSection::LimitVisibleDmsGms,
+        }
+    }
+
+    pub fn to_preferences(&self, user_id: &str) -> Vec<Preference> {
+        match self {
+            Self::LimitVisibleDmsGms(limit) => vec![Preference {
+                user_id: user_id.to_string(),
+                category: SIDEBAR_SETTINGS_CATEGORY.to_string(),
+                name: PREF_LIMIT_VISIBLE_DMS_GMS.to_string(),
+                value: limit.to_string(),
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreferenceBackupEntry {
     pub category: String,
     pub name: String,
@@ -701,6 +775,8 @@ pub struct UserSettingsModalState {
     pub active_tab: UserSettingsTab,
     pub expanded_section: Option<DisplaySection>,
     pub draft: Option<DisplaySectionDraft>,
+    pub expanded_sidebar_section: Option<SidebarSection>,
+    pub sidebar_draft: Option<SidebarSectionDraft>,
     pub is_refreshing: bool,
     pub is_saving: bool,
     pub error: Option<String>,
@@ -712,6 +788,8 @@ impl UserSettingsModalState {
             active_tab: UserSettingsTab::Display,
             expanded_section: None,
             draft: None,
+            expanded_sidebar_section: None,
+            sidebar_draft: None,
             is_refreshing: true,
             is_saving: false,
             error: None,
@@ -793,6 +871,29 @@ impl UserSettingsModalState {
         self.error = None;
         self.expanded_section = Some(section);
         self.draft = Some(draft);
+        self.expanded_sidebar_section = None;
+        self.sidebar_draft = None;
+        true
+    }
+
+    pub fn begin_edit_sidebar(
+        &mut self,
+        section: SidebarSection,
+        resolved: &SidebarSettings,
+    ) -> bool {
+        if self.is_saving {
+            return false;
+        }
+        let draft = match section {
+            SidebarSection::LimitVisibleDmsGms => {
+                SidebarSectionDraft::LimitVisibleDmsGms(resolved.limit_visible_dms_gms)
+            }
+        };
+        self.error = None;
+        self.expanded_section = None;
+        self.draft = None;
+        self.expanded_sidebar_section = Some(section);
+        self.sidebar_draft = Some(draft);
         true
     }
 
@@ -800,12 +901,33 @@ impl UserSettingsModalState {
         self.error = None;
         self.expanded_section = Some(draft.section());
         self.draft = Some(draft);
+        self.expanded_sidebar_section = None;
+        self.sidebar_draft = None;
+    }
+
+    pub fn set_sidebar_draft(&mut self, draft: SidebarSectionDraft) {
+        self.error = None;
+        self.expanded_section = None;
+        self.draft = None;
+        self.expanded_sidebar_section = Some(draft.section());
+        self.sidebar_draft = Some(draft);
     }
 
     pub fn cancel_edit(&mut self) {
         self.error = None;
         self.expanded_section = None;
         self.draft = None;
+        self.expanded_sidebar_section = None;
+        self.sidebar_draft = None;
+    }
+
+    pub fn switch_tab(&mut self, tab: UserSettingsTab) -> bool {
+        if self.is_saving {
+            return false;
+        }
+        self.active_tab = tab;
+        self.cancel_edit();
+        true
     }
 
     pub fn prepare_save(
@@ -839,6 +961,26 @@ impl UserSettingsModalState {
         };
 
         self.expanded_section = None;
+        self.expanded_sidebar_section = None;
+        self.is_saving = true;
+        self.error = None;
+        Some(pending)
+    }
+
+    pub fn prepare_sidebar_save(
+        &mut self,
+        user_id: &str,
+        preferences: &mut Vec<Preference>,
+    ) -> Option<PendingSettingsSave> {
+        if self.is_saving {
+            return None;
+        }
+        let draft = self.sidebar_draft.take()?;
+        let payload = draft.to_preferences(user_id);
+        let pending =
+            PendingSettingsSave::Preferences(apply_optimistic_preferences(preferences, payload));
+        self.expanded_section = None;
+        self.expanded_sidebar_section = None;
         self.is_saving = true;
         self.error = None;
         Some(pending)
@@ -918,32 +1060,19 @@ fn render_radio_option(
         .into_any_element()
 }
 
-fn render_setting_section(
-    section: DisplaySection,
+fn render_setting_section_frame(
+    key: &str,
+    is_expanded: bool,
     title: &str,
     summary: &str,
     description: &str,
     locked_notice: Option<&str>,
-    modal: &UserSettingsModalState,
+    is_saving: bool,
     options: Vec<AnyElement>,
+    on_edit: impl Fn(&mut LoginApp, &mut gpui_kit::Window, &mut Context<LoginApp>) + 'static,
+    on_save: impl Fn(&mut LoginApp, &mut gpui_kit::Window, &mut Context<LoginApp>) + 'static,
     cx: &mut Context<LoginApp>,
 ) -> AnyElement {
-    let is_expanded = modal.expanded_section == Some(section);
-    let key = match section {
-        DisplaySection::ThreadedDiscussions => "crt",
-        DisplaySection::ClockDisplay => "clock",
-        DisplaySection::TeammateNameDisplay => "name",
-        DisplaySection::Timezone => "timezone",
-        DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
-        DisplaySection::MessageDisplay => "message-display",
-        DisplaySection::ChannelDisplay => "channel-display",
-        DisplaySection::CollapsePreviews => "collapse-previews",
-        DisplaySection::AvailabilityStatusOnPosts => "availability",
-        DisplaySection::ClickToOpenThreads => "click-to-reply",
-        DisplaySection::QuickReactions => "quick-reactions",
-        DisplaySection::RenderEmoticonsAsEmoji => "emoticons",
-    };
-
     if !is_expanded {
         return div()
             .id(SharedString::from(format!("settings-row-{key}")))
@@ -1001,7 +1130,7 @@ fn render_setting_section(
                         .ghost()
                         .label("Edit")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.edit_display_settings_section(section, Some(window), cx);
+                            on_edit(this, window, cx);
                         })),
                 )
             })
@@ -1024,11 +1153,13 @@ fn render_setting_section(
                 .text_color(cx.theme().foreground),
         )
         .child(div().v_flex().w_full().gap_2().children(options))
-        .child(
-            Label::new(description.to_string())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground),
-        )
+        .when(!description.is_empty(), |this| {
+            this.child(
+                Label::new(description.to_string())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+        })
         .child(
             div()
                 .h_flex()
@@ -1039,22 +1170,132 @@ fn render_setting_section(
                     Button::new(SharedString::from(format!("settings-save-{key}")))
                         .small()
                         .primary()
-                        .disabled(modal.is_saving)
-                        .label(if modal.is_saving { "Saving..." } else { "Save" })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_display_settings_section(Some(window), cx);
+                        .disabled(is_saving)
+                        .label(if is_saving { "Saving..." } else { "Save" })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_save(this, window, cx);
                         })),
                 )
                 .child(
                     Button::new(SharedString::from(format!("settings-cancel-{key}")))
                         .small()
                         .ghost()
-                        .disabled(modal.is_saving)
+                        .disabled(is_saving)
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cancel_display_settings_edit(Some(window), cx);
                         })),
                 ),
+        )
+        .into_any_element()
+}
+
+fn render_setting_section(
+    section: DisplaySection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    locked_notice: Option<&str>,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_section == Some(section);
+    let key = match section {
+        DisplaySection::ThreadedDiscussions => "crt",
+        DisplaySection::ClockDisplay => "clock",
+        DisplaySection::TeammateNameDisplay => "name",
+        DisplaySection::Timezone => "timezone",
+        DisplaySection::CollapseCategoryWithUnreads => "collapse-category-with-unreads",
+        DisplaySection::MessageDisplay => "message-display",
+        DisplaySection::ChannelDisplay => "channel-display",
+        DisplaySection::CollapsePreviews => "collapse-previews",
+        DisplaySection::AvailabilityStatusOnPosts => "availability",
+        DisplaySection::ClickToOpenThreads => "click-to-reply",
+        DisplaySection::QuickReactions => "quick-reactions",
+        DisplaySection::RenderEmoticonsAsEmoji => "emoticons",
+    };
+
+    render_setting_section_frame(
+        key,
+        is_expanded,
+        title,
+        summary,
+        description,
+        locked_notice,
+        modal.is_saving,
+        options,
+        move |this, window, cx| {
+            this.edit_display_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_display_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_sidebar_setting_section(
+    section: SidebarSection,
+    title: &str,
+    summary: &str,
+    description: &str,
+    modal: &UserSettingsModalState,
+    options: Vec<AnyElement>,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    let is_expanded = modal.expanded_sidebar_section == Some(section);
+    let key = match section {
+        SidebarSection::LimitVisibleDmsGms => "limit-visible-dms-gms",
+    };
+
+    render_setting_section_frame(
+        key,
+        is_expanded,
+        title,
+        summary,
+        description,
+        None,
+        modal.is_saving,
+        options,
+        move |this, window, cx| {
+            this.edit_sidebar_settings_section(section, Some(window), cx);
+        },
+        |this, window, cx| {
+            this.save_sidebar_settings_section(Some(window), cx);
+        },
+        cx,
+    )
+}
+
+fn render_settings_tab_button(
+    id: &'static str,
+    tab: UserSettingsTab,
+    icon_name: AssetIconName,
+    label: &'static str,
+    modal: &UserSettingsModalState,
+    cx: &mut Context<LoginApp>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(modal.active_tab == tab, |s| s.bg(cx.theme().accent))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.switch_user_settings_tab(tab, Some(window), cx);
+        }))
+        .child(icon(icon_name, 15., cx.theme().foreground, cx))
+        .child(
+            Label::new(label)
+                .text_sm()
+                .font_medium()
+                .text_color(cx.theme().foreground),
         )
         .into_any_element()
 }
@@ -1793,33 +2034,22 @@ pub fn render_user_settings_modal(
                                 .bg(cx.theme().secondary)
                                 .border_r_1()
                                 .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .id("user-settings-tab-display")
-                                        .h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .when(modal.active_tab == UserSettingsTab::Display, |s| {
-                                            s.bg(cx.theme().accent)
-                                        })
-                                        .child(icon(
-                                            AssetIconName::Monitor,
-                                            15.,
-                                            cx.theme().foreground,
-                                            cx,
-                                        ))
-                                        .child(
-                                            Label::new("Display")
-                                                .text_sm()
-                                                .font_medium()
-                                                .text_color(cx.theme().foreground),
-                                        ),
-                                ),
+                                .child(render_settings_tab_button(
+                                    "user-settings-tab-display",
+                                    UserSettingsTab::Display,
+                                    AssetIconName::Monitor,
+                                    "Display",
+                                    modal,
+                                    cx,
+                                ))
+                                .child(render_settings_tab_button(
+                                    "user-settings-tab-sidebar",
+                                    UserSettingsTab::Sidebar,
+                                    AssetIconName::List,
+                                    "Sidebar",
+                                    modal,
+                                    cx,
+                                )),
                         )
                         .child(
                             div()
@@ -1834,10 +2064,13 @@ pub fn render_user_settings_modal(
                                         .border_b_1()
                                         .border_color(cx.theme().border)
                                         .child(
-                                            Label::new("Display Settings")
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground),
+                                            Label::new(match modal.active_tab {
+                                                UserSettingsTab::Display => "Display Settings",
+                                                UserSettingsTab::Sidebar => "Sidebar Settings",
+                                            })
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground),
                                         ),
                                 )
                                 .when_some(modal.error.clone(), |this, err| {
@@ -1874,8 +2107,53 @@ pub fn render_user_settings_modal(
                                         .min_h_0()
                                         .w_full()
                                         .overflow_y_scrollbar()
-                                        .id("user-settings-display-scroll")
-                                        .children(sections),
+                                        .id(match modal.active_tab {
+                                            UserSettingsTab::Display => {
+                                                "user-settings-display-scroll"
+                                            }
+                                            UserSettingsTab::Sidebar => {
+                                                "user-settings-sidebar-scroll"
+                                            }
+                                        })
+                                        .children(match modal.active_tab {
+                                            UserSettingsTab::Display => sections,
+                                            UserSettingsTab::Sidebar => {
+                                                let sidebar = app.sidebar_settings();
+                                                let selected_limit = match modal.sidebar_draft {
+                                                    Some(SidebarSectionDraft::LimitVisibleDmsGms(
+                                                        v,
+                                                    )) => v,
+                                                    None => sidebar.limit_visible_dms_gms,
+                                                };
+                                                let dm_limit_options = sidebar
+                                                    .limit_visible_dms_gms_options()
+                                                    .into_iter()
+                                                    .map(|(value, label)| {
+                                                        render_radio_option(
+                                                            format!("settings-dm-limit-{value}"),
+                                                            &label,
+                                                            selected_limit == value,
+                                                            move |this, cx| {
+                                                                this.update_sidebar_settings_draft(
+                                                                    SidebarSectionDraft::LimitVisibleDmsGms(value),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                vec![render_sidebar_setting_section(
+                                                    SidebarSection::LimitVisibleDmsGms,
+                                                    "Number of direct messages to show",
+                                                    &sidebar.limit_visible_dms_gms_summary(),
+                                                    "",
+                                                    modal,
+                                                    dm_limit_options,
+                                                    cx,
+                                                )]
+                                            }
+                                        }),
                                 ),
                         ),
                 ),
@@ -2971,5 +3249,186 @@ mod tests {
         );
         assert!(!resolved_rolled_back.collapse_category_with_unreads);
         assert_eq!(prefs.len(), 1);
+    }
+
+    #[test]
+    fn sidebar_settings_resolve_limit_visible_dms_gms_defaults_40_and_preserves_all_and_custom() {
+        for invalid in [None, Some(""), Some("0"), Some("abc")] {
+            let prefs = invalid
+                .map(|v| {
+                    vec![pref(
+                        SIDEBAR_SETTINGS_CATEGORY,
+                        PREF_LIMIT_VISIBLE_DMS_GMS,
+                        v,
+                    )]
+                })
+                .unwrap_or_default();
+            let resolved = SidebarSettings::resolve(&prefs);
+            assert_eq!(resolved.limit_visible_dms_gms, 40);
+            assert_eq!(resolved.limit_visible_dms_gms_summary(), "40");
+            assert_eq!(
+                resolved.limit_visible_dms_gms_options(),
+                vec![
+                    (10, "10".to_string()),
+                    (15, "15".to_string()),
+                    (20, "20".to_string()),
+                    (40, "40".to_string()),
+                ]
+            );
+        }
+
+        for std_val in [10usize, 15, 20, 40] {
+            let prefs = vec![pref(
+                SIDEBAR_SETTINGS_CATEGORY,
+                PREF_LIMIT_VISIBLE_DMS_GMS,
+                &std_val.to_string(),
+            )];
+            let resolved = SidebarSettings::resolve(&prefs);
+            assert_eq!(resolved.limit_visible_dms_gms, std_val);
+            assert_eq!(
+                resolved.limit_visible_dms_gms_summary(),
+                std_val.to_string()
+            );
+            assert_eq!(resolved.limit_visible_dms_gms_options().len(), 4);
+        }
+
+        let prefs_all = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            PREF_LIMIT_VISIBLE_DMS_GMS,
+            "10000",
+        )];
+        let resolved_all = SidebarSettings::resolve(&prefs_all);
+        assert_eq!(resolved_all.limit_visible_dms_gms, 10000);
+        assert_eq!(resolved_all.limit_visible_dms_gms_summary(), "All");
+        assert_eq!(
+            resolved_all.limit_visible_dms_gms_options(),
+            vec![
+                (10, "10".to_string()),
+                (15, "15".to_string()),
+                (20, "20".to_string()),
+                (40, "40".to_string()),
+                (10000, "All".to_string()),
+            ]
+        );
+
+        let prefs_custom = vec![pref(
+            SIDEBAR_SETTINGS_CATEGORY,
+            PREF_LIMIT_VISIBLE_DMS_GMS,
+            "75",
+        )];
+        let resolved_custom = SidebarSettings::resolve(&prefs_custom);
+        assert_eq!(resolved_custom.limit_visible_dms_gms, 75);
+        assert_eq!(resolved_custom.limit_visible_dms_gms_summary(), "75");
+        assert_eq!(
+            resolved_custom.limit_visible_dms_gms_options(),
+            vec![
+                (10, "10".to_string()),
+                (15, "15".to_string()),
+                (20, "20".to_string()),
+                (40, "40".to_string()),
+                (75, "75".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_settings_modal_switch_tab_discards_draft_clears_error_and_blocks_while_saving() {
+        let resolved = resolve_test_settings(
+            &Vec::new(),
+            &ServerClientConfig::default(),
+            &ClientLicense::default(),
+        );
+        let mut modal = UserSettingsModalState::open();
+        assert_eq!(modal.active_tab, UserSettingsTab::Display);
+        modal.finish_refresh(Some("Refresh failed".to_string()));
+        assert!(modal.begin_edit(DisplaySection::ClockDisplay, &resolved));
+        modal.set_draft(DisplaySectionDraft::ClockDisplay(true));
+        modal.error = Some("Stale error".to_string());
+
+        assert!(modal.switch_tab(UserSettingsTab::Sidebar));
+        assert_eq!(modal.active_tab, UserSettingsTab::Sidebar);
+        assert_eq!(modal.expanded_section, None);
+        assert_eq!(modal.draft, None);
+        assert_eq!(modal.error, None);
+
+        modal.is_saving = true;
+        modal.error = Some("In flight".to_string());
+        assert!(!modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Sidebar);
+        assert_eq!(modal.error.as_deref(), Some("In flight"));
+
+        modal.finish_save_ok();
+        assert!(modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.active_tab, UserSettingsTab::Display);
+        assert_eq!(modal.error, None);
+    }
+
+    #[test]
+    fn sidebar_settings_limit_visible_dms_gms_edit_save_and_rollback_cycle() {
+        let mut prefs = vec![
+            pref(
+                SIDEBAR_SETTINGS_CATEGORY,
+                PREF_LIMIT_VISIBLE_DMS_GMS,
+                "10000",
+            ),
+            pref(DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME, "true"),
+        ];
+        let mut user_tz = UserTimezone::default();
+        let resolved_sidebar = SidebarSettings::resolve(&prefs);
+        assert_eq!(resolved_sidebar.limit_visible_dms_gms, 10000);
+
+        let mut modal = UserSettingsModalState::open();
+        modal.finish_refresh(None);
+        assert!(modal.switch_tab(UserSettingsTab::Sidebar));
+        assert!(modal.begin_edit_sidebar(SidebarSection::LimitVisibleDmsGms, &resolved_sidebar));
+        assert_eq!(
+            modal.expanded_sidebar_section,
+            Some(SidebarSection::LimitVisibleDmsGms)
+        );
+        assert_eq!(
+            modal.sidebar_draft,
+            Some(SidebarSectionDraft::LimitVisibleDmsGms(10000))
+        );
+
+        modal.set_sidebar_draft(SidebarSectionDraft::LimitVisibleDmsGms(15));
+        let pending = modal
+            .prepare_sidebar_save("u1", &mut prefs)
+            .expect("sidebar limit save should produce pending payload");
+        let PendingSettingsSave::Preferences(pref_pending) = &pending else {
+            panic!("expected preferences pending save");
+        };
+        assert_eq!(pref_pending.payload.len(), 1);
+        assert_eq!(pref_pending.payload[0].user_id, "u1");
+        assert_eq!(pref_pending.payload[0].category, SIDEBAR_SETTINGS_CATEGORY);
+        assert_eq!(pref_pending.payload[0].name, PREF_LIMIT_VISIBLE_DMS_GMS);
+        assert_eq!(pref_pending.payload[0].value, "15");
+        assert!(modal.is_saving);
+        assert_eq!(modal.expanded_sidebar_section, None);
+
+        let optimistic_sidebar = SidebarSettings::resolve(&prefs);
+        assert_eq!(optimistic_sidebar.limit_visible_dms_gms, 15);
+        assert_eq!(optimistic_sidebar.limit_visible_dms_gms_summary(), "15");
+        assert_eq!(
+            find_preference(&prefs, DISPLAY_SETTINGS_CATEGORY, PREF_USE_MILITARY_TIME),
+            Some("true")
+        );
+
+        modal.finish_save_err(
+            "Server rejected".to_string(),
+            &mut prefs,
+            &mut user_tz,
+            &pending,
+        );
+        assert!(!modal.is_saving);
+        assert_eq!(modal.error.as_deref(), Some("Server rejected"));
+        let rolled_back = SidebarSettings::resolve(&prefs);
+        assert_eq!(rolled_back.limit_visible_dms_gms, 10000);
+        assert_eq!(rolled_back.limit_visible_dms_gms_summary(), "All");
+
+        // Switching tabs discards any active sidebar draft too.
+        assert!(modal.begin_edit_sidebar(SidebarSection::LimitVisibleDmsGms, &rolled_back));
+        assert!(modal.switch_tab(UserSettingsTab::Display));
+        assert_eq!(modal.expanded_sidebar_section, None);
+        assert_eq!(modal.sidebar_draft, None);
     }
 }
