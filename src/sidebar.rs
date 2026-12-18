@@ -11,8 +11,8 @@ use gpui_kit::*;
 use crate::LoginApp;
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
-    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, UNREADS_CATEGORY_TYPE,
-    build_sidebar_sections_with_settings,
+    LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, SidebarSectionOptions,
+    UNREADS_CATEGORY_TYPE, build_sidebar_sections_with_settings,
 };
 
 // Official Mattermost Denim theme colors
@@ -929,12 +929,14 @@ pub fn render_workspace(
             build_sidebar_sections_with_settings(
                 data,
                 &session.user,
-                app.selected_channel_id.as_deref(),
-                &app.filter_query,
-                app.unread_only,
-                display.collapsed_reply_threads,
-                display.teammate_name_display.as_str(),
-                sidebar_settings.show_unread_section,
+                SidebarSectionOptions {
+                    selected_channel_id: app.selected_channel_id.as_deref(),
+                    filter_query: &app.filter_query,
+                    unread_only: app.unread_only,
+                    crt_enabled: display.collapsed_reply_threads,
+                    name_format: display.teammate_name_display.as_str(),
+                    group_unread_channels: sidebar_settings.show_unread_section,
+                },
             )
         })
         .unwrap_or_default();
