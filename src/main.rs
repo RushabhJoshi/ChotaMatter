@@ -1236,9 +1236,16 @@ impl LoginApp {
         )
     }
 
-    fn sync_display_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sidebar_settings(&self) -> settings::SidebarSettings {
+        settings::SidebarSettings::resolve(&self.preferences, &self.server_client_config)
+    }
+
+    fn sync_preferences_to_workspace(&mut self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.preferences = self.preferences.clone();
+        }
+        if self.sidebar_settings().show_unread_section {
+            self.unread_only = false;
         }
         self.rebuild_active_timeline(true, cx);
         cx.notify();
@@ -1381,18 +1388,8 @@ impl LoginApp {
         }
 
         // Optimistically clear unread/mention badges in the sidebar.
-        if let Some(data) = self.sidebar_data.as_mut()
-            && let Some(channel) = data.channels.iter().find(|c| c.id == channel_id)
-        {
-            let total = channel.total_msg_count;
-            let total_root = channel.total_msg_count_root;
-            if let Some(member) = data.members_by_channel.get_mut(&channel_id) {
-                member.msg_count = total;
-                member.msg_count_root = total_root;
-                member.mention_count = 0;
-                member.mention_count_root = 0;
-                member.urgent_mention_count = 0;
-            }
+        if let Some(data) = self.sidebar_data.as_mut() {
+            mattermost::mark_channels_read_optimistically(data, std::slice::from_ref(&channel_id));
         }
 
         self.rebuild_active_timeline(false, cx);
@@ -1410,6 +1407,50 @@ impl LoginApp {
                 .detach();
         }
         cx.notify();
+    }
+
+    /// Optimistically marks all channels in the Unreads Category as read and dispatches
+    /// `POST /api/v4/channels/members/me/view` for each in the background, refreshing
+    /// the sidebar from the server if any request fails.
+    pub(crate) fn mark_all_unreads_read(
+        &mut self,
+        channel_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if channel_ids.is_empty() || !self.filter_query.trim().is_empty() {
+            return;
+        }
+
+        if let Some(data) = self.sidebar_data.as_mut() {
+            mattermost::mark_channels_read_optimistically(data, &channel_ids);
+        }
+        cx.notify();
+
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let any_failed = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut failed = false;
+                    for channel_id in &channel_ids {
+                        if mattermost::mark_channel_viewed(&session, channel_id, None).is_err() {
+                            failed = true;
+                        }
+                    }
+                    failed
+                })
+                .await;
+
+            if any_failed {
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh_sidebar(cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_channel_posts(
@@ -2994,7 +3035,7 @@ impl LoginApp {
                             .is_some_and(|m| m.is_saving);
                         if !is_saving {
                             this.preferences = prefs;
-                            this.sync_display_preferences_to_workspace(cx);
+                            this.sync_preferences_to_workspace(cx);
                         }
                     }
                     Err(err) => {
@@ -3076,6 +3117,20 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn switch_user_settings_tab(
+        &mut self,
+        tab: settings::UserSettingsTab,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.switch_tab(tab)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn edit_display_settings_section(
         &mut self,
         section: settings::DisplaySection,
@@ -3085,6 +3140,21 @@ impl LoginApp {
         let resolved = self.display_settings();
         if let Some(modal) = self.user_settings_modal.as_mut()
             && modal.begin_edit(section, &resolved)
+        {
+            self.clear_timezone_search(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn edit_sidebar_settings_section(
+        &mut self,
+        section: settings::SidebarSection,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = self.sidebar_settings();
+        if let Some(modal) = self.user_settings_modal.as_mut()
+            && modal.begin_edit_sidebar(section, &resolved)
         {
             self.clear_timezone_search(window, cx);
             cx.notify();
@@ -3102,7 +3172,18 @@ impl LoginApp {
         }
     }
 
-    pub(crate) fn cancel_display_settings_edit(
+    pub(crate) fn update_sidebar_settings_draft(
+        &mut self,
+        draft: settings::SidebarSectionDraft,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.user_settings_modal.as_mut() {
+            modal.set_sidebar_draft(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_settings_edit(
         &mut self,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -3135,19 +3216,56 @@ impl LoginApp {
             return;
         };
 
-        self.clear_timezone_search(window, cx);
         if let settings::PendingSettingsSave::Timezone(_) = &pending {
             self.apply_user_timezone(&session.user.id, user_timezone);
         }
-        if pending.clears_image_preview_overrides() {
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
+    pub(crate) fn save_sidebar_settings_section(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(pending) = self
+            .user_settings_modal
+            .as_mut()
+            .and_then(|modal| modal.prepare_sidebar_save(&session.user.id, &mut self.preferences))
+        else {
+            return;
+        };
+
+        self.finalize_settings_save(session, pending, window, cx);
+    }
+
+    fn finalize_settings_save(
+        &mut self,
+        session: mattermost::LoginSuccess,
+        pending: settings::PendingSettingsSave,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_timezone_search(window, cx);
+        let clears_previews = pending.clears_image_preview_overrides();
+        if clears_previews {
             self.image_preview_overrides.clear();
         }
-
-        self.sync_display_preferences_to_workspace(cx);
-        if pending.clears_image_preview_overrides() {
+        self.sync_preferences_to_workspace(cx);
+        if clears_previews {
             self.ensure_active_thread_image_previews(cx);
         }
+        self.spawn_pending_settings_save(session, pending, cx);
+    }
 
+    fn spawn_pending_settings_save(
+        &mut self,
+        session: mattermost::LoginSuccess,
+        pending: settings::PendingSettingsSave,
+        cx: &mut Context<Self>,
+    ) {
         let expected_user_id = session.user.id.clone();
         let pending_for_task = pending.clone();
         cx.spawn(async move |this, cx| {
@@ -3218,7 +3336,7 @@ impl LoginApp {
                         if let settings::PendingSettingsSave::Timezone(_) = &pending {
                             this.apply_user_timezone(&expected_user_id, rolled_back_tz);
                         }
-                        this.sync_display_preferences_to_workspace(cx);
+                        this.sync_preferences_to_workspace(cx);
                         this.show_toast(format!("Failed to save setting: {err}"), true, cx);
                     }
                 }

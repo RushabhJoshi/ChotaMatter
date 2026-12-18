@@ -348,6 +348,12 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub enable_emoji_picker: String,
+    #[serde(
+        rename = "ExperimentalGroupUnreadChannels",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub experimental_group_unread_channels: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -1381,6 +1387,24 @@ pub fn mark_channel_viewed(
     Ok(())
 }
 
+/// Optimistically clears local unread, mention, and urgent mention counts for the given channels.
+pub fn mark_channels_read_optimistically(data: &mut TeamSidebarData, channel_ids: &[String]) {
+    for channel_id in channel_ids {
+        let Some(channel) = data.channels.iter().find(|c| &c.id == channel_id) else {
+            continue;
+        };
+        let total = channel.total_msg_count;
+        let total_root = channel.total_msg_count_root;
+        if let Some(member) = data.members_by_channel.get_mut(channel_id) {
+            member.msg_count = total;
+            member.msg_count_root = total_root;
+            member.mention_count = 0;
+            member.mention_count_root = 0;
+            member.urgent_mention_count = 0;
+        }
+    }
+}
+
 pub fn update_sidebar_category(
     session: &LoginSuccess,
     team_id: &str,
@@ -1662,11 +1686,38 @@ pub fn use_military_time(preferences: &[Preference]) -> bool {
         .unwrap_or(false)
 }
 
-fn visible_dm_limit(preferences: &[Preference]) -> usize {
+pub fn visible_dm_limit(preferences: &[Preference]) -> usize {
     find_preference(preferences, "sidebar_settings", "limit_visible_dms_gms")
-        .and_then(|v| v.parse::<usize>().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(20)
+        .unwrap_or(40)
+}
+
+pub fn resolve_group_unread_channels(
+    preferences: &[Preference],
+    config: &ServerClientConfig,
+) -> bool {
+    if let Some(value) = find_preference(preferences, "sidebar_settings", "show_unread_section") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed == "true";
+        }
+    }
+
+    if let Some(legacy_raw) = find_preference(preferences, "sidebar_settings", "") {
+        let trimmed = legacy_raw.trim();
+        if !trimmed.is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(unreads_at_top) = parsed.get("unreads_at_top").and_then(|v| v.as_str())
+        {
+            return unreads_at_top == "true";
+        }
+    }
+
+    config
+        .experimental_group_unread_channels
+        .trim()
+        .eq_ignore_ascii_case("default_on")
 }
 
 fn calculate_unread(
@@ -1892,6 +1943,27 @@ pub fn build_sidebar_sections(
     )
 }
 
+pub const UNREADS_CATEGORY_TYPE: &str = "unreads";
+
+fn channel_activity_timestamp(channel: &Channel, crt_enabled: bool) -> i64 {
+    if crt_enabled && channel.last_root_post_at > 0 {
+        channel.last_root_post_at
+    } else {
+        channel.last_post_at
+    }
+    .max(channel.create_at)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarSectionOptions<'a> {
+    pub selected_channel_id: Option<&'a str>,
+    pub filter_query: &'a str,
+    pub unread_only: bool,
+    pub crt_enabled: bool,
+    pub name_format: &'a str,
+    pub group_unread_channels: bool,
+}
+
 pub fn build_sidebar_sections_with_display(
     data: &TeamSidebarData,
     current_user: &MattermostUser,
@@ -1901,6 +1973,38 @@ pub fn build_sidebar_sections_with_display(
     crt_enabled: bool,
     name_format: &str,
 ) -> Vec<SidebarSection> {
+    build_sidebar_sections_with_settings(
+        data,
+        current_user,
+        SidebarSectionOptions {
+            selected_channel_id,
+            filter_query,
+            unread_only,
+            crt_enabled,
+            name_format,
+            group_unread_channels: false,
+        },
+    )
+}
+
+pub fn build_sidebar_sections_with_settings(
+    data: &TeamSidebarData,
+    current_user: &MattermostUser,
+    options: SidebarSectionOptions<'_>,
+) -> Vec<SidebarSection> {
+    let SidebarSectionOptions {
+        selected_channel_id,
+        filter_query,
+        unread_only,
+        crt_enabled,
+        name_format,
+        group_unread_channels,
+    } = options;
+    let effective_unread_only = if group_unread_channels {
+        false
+    } else {
+        unread_only
+    };
     let dm_limit = visible_dm_limit(&data.preferences);
     let query = filter_query.trim().to_lowercase();
 
@@ -2026,7 +2130,7 @@ pub fn build_sidebar_sections_with_display(
         }
     }
 
-    ordered_categories
+    let mut sections: Vec<SidebarSection> = ordered_categories
         .into_iter()
         .map(|mut category| {
             if category.category_type == "channels" && !orphan_regular_ids.is_empty() {
@@ -2091,9 +2195,9 @@ pub fn build_sidebar_sections_with_display(
                     resolved_items.sort_by(|a, b| {
                         let a_sel = selected_channel_id == Some(a.channel.id.as_str());
                         let b_sel = selected_channel_id == Some(b.channel.id.as_str());
-                        b_sel
-                            .cmp(&a_sel)
-                            .then_with(|| b.is_unread.cmp(&a.is_unread))
+                        b.is_unread
+                            .cmp(&a.is_unread)
+                            .then_with(|| b_sel.cmp(&a_sel))
                             .then_with(|| {
                                 let a_lv = dm_last_viewed_at(
                                     &a.channel.id,
@@ -2116,18 +2220,8 @@ pub fn build_sidebar_sections_with_display(
             match category.sorting.as_str() {
                 "recent" => {
                     resolved_items.sort_by(|a, b| {
-                        let a_ts = if crt_enabled && a.channel.last_root_post_at > 0 {
-                            a.channel.last_root_post_at
-                        } else {
-                            a.channel.last_post_at
-                        }
-                        .max(a.channel.create_at);
-                        let b_ts = if crt_enabled && b.channel.last_root_post_at > 0 {
-                            b.channel.last_root_post_at
-                        } else {
-                            b.channel.last_post_at
-                        }
-                        .max(b.channel.create_at);
+                        let a_ts = channel_activity_timestamp(&a.channel, crt_enabled);
+                        let b_ts = channel_activity_timestamp(&b.channel, crt_enabled);
                         b_ts.cmp(&a_ts)
                     });
                 }
@@ -2150,9 +2244,9 @@ pub fn build_sidebar_sections_with_display(
             }
 
             // Apply search query and unread-only filter.
-            if !query.is_empty() || unread_only {
+            if !query.is_empty() || effective_unread_only {
                 resolved_items.retain(|item| {
-                    if unread_only && !item.is_unread {
+                    if effective_unread_only && !item.is_unread {
                         return false;
                     }
                     if !query.is_empty() {
@@ -2175,7 +2269,58 @@ pub fn build_sidebar_sections_with_display(
                 items: resolved_items,
             }
         })
-        .collect()
+        .collect();
+
+    if group_unread_channels {
+        let mut unread_items: Vec<SidebarChannelItem> = Vec::new();
+        let mut seen_unread_ids: HashSet<String> = HashSet::new();
+
+        for section in &mut sections {
+            let mut kept = Vec::with_capacity(section.items.len());
+            for item in section.items.drain(..) {
+                if item.is_unread {
+                    if seen_unread_ids.insert(item.channel.id.clone()) {
+                        unread_items.push(item);
+                    }
+                } else {
+                    kept.push(item);
+                }
+            }
+            section.items = kept;
+        }
+
+        if !unread_items.is_empty() {
+            unread_items.sort_by(|a, b| {
+                b.has_urgent
+                    .cmp(&a.has_urgent)
+                    .then_with(|| (b.mentions > 0).cmp(&(a.mentions > 0)))
+                    .then_with(|| {
+                        channel_activity_timestamp(&b.channel, crt_enabled)
+                            .cmp(&channel_activity_timestamp(&a.channel, crt_enabled))
+                    })
+                    .then_with(|| {
+                        a.display_name
+                            .to_lowercase()
+                            .cmp(&b.display_name.to_lowercase())
+                    })
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
+
+            sections.insert(
+                0,
+                SidebarSection {
+                    category_id: "unreads".to_string(),
+                    category_type: UNREADS_CATEGORY_TYPE.to_string(),
+                    title: "Unreads".to_string(),
+                    collapsed: false,
+                    muted: false,
+                    items: unread_items,
+                },
+            );
+        }
+    }
+
+    sections
 }
 
 #[derive(Debug, Clone)]
@@ -3009,6 +3154,24 @@ mod tests {
     }
 
     #[test]
+    fn server_client_config_experimental_group_unread_channels_deserializes() {
+        let on: ServerClientConfig =
+            serde_json::from_str(r#"{"ExperimentalGroupUnreadChannels": "default_on"}"#).unwrap();
+        assert_eq!(on.experimental_group_unread_channels, "default_on");
+
+        let off: ServerClientConfig =
+            serde_json::from_str(r#"{"ExperimentalGroupUnreadChannels": "default_off"}"#).unwrap();
+        assert_eq!(off.experimental_group_unread_channels, "default_off");
+
+        let null_val: ServerClientConfig =
+            serde_json::from_str(r#"{"ExperimentalGroupUnreadChannels": null}"#).unwrap();
+        assert_eq!(null_val.experimental_group_unread_channels, "");
+
+        let missing: ServerClientConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.experimental_group_unread_channels, "");
+    }
+
+    #[test]
     fn server_client_config_and_license_deserialize_strings_nulls_and_missing_fields() {
         let config_raw = r#"{
             "CollapsedThreads": "default_on",
@@ -3171,5 +3334,844 @@ mod tests {
             &in_flight,
         );
         assert_eq!(missing, vec!["u3".to_string(), "u4".to_string()]);
+    }
+
+    #[test]
+    fn dm_limit_defaults_to_40_and_leaves_favorites_and_custom_categories_unaffected() {
+        let current_user = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&current_user);
+        data.channels.clear();
+        data.members_by_channel.clear();
+        data.categories.categories.clear();
+        data.categories.order.clear();
+
+        let mut push_dm = |idx: usize, last_post_at: Option<i64>, last_viewed_at: i64| {
+            let other_id = format!("u_dm_{idx:02}");
+            data.users_by_id.insert(
+                other_id.clone(),
+                sample_user(
+                    &other_id,
+                    &format!("user{idx:02}"),
+                    "User",
+                    &format!("{idx:02}"),
+                ),
+            );
+            let ch_id = format!("dm_{idx:02}");
+            let mut ch = sample_channel(&ch_id, "D", &format!("u_me__{other_id}"), "");
+            if let Some(ts) = last_post_at {
+                ch.last_post_at = ts;
+            }
+            data.channels.push(ch);
+            data.members_by_channel.insert(
+                ch_id.clone(),
+                ChannelMember {
+                    channel_id: ch_id.clone(),
+                    user_id: "u_me".to_string(),
+                    msg_count: 10,
+                    msg_count_root: 5,
+                    mention_count: 0,
+                    mention_count_root: 0,
+                    urgent_mention_count: 0,
+                    last_viewed_at,
+                    notify_props: ChannelNotifyProps::default(),
+                },
+            );
+            data.preferences.push(Preference {
+                user_id: "u_me".to_string(),
+                category: "direct_channel_show".to_string(),
+                name: other_id,
+                value: "true".to_string(),
+            });
+            ch_id
+        };
+
+        let mut dm_ids = Vec::new();
+        for idx in 0..45 {
+            let ts = 1_000 + idx as i64;
+            dm_ids.push(push_dm(idx, Some(ts), ts));
+        }
+
+        // Put 2 additional DMs in Favorites and 2 in a custom category.
+        let mut fav_ids = Vec::new();
+        let mut custom_ids = Vec::new();
+        for idx in 45..=48 {
+            let ch_id = push_dm(idx, None, 500);
+            if idx <= 46 {
+                fav_ids.push(ch_id);
+            } else {
+                custom_ids.push(ch_id);
+            }
+        }
+
+        data.categories.categories = vec![
+            SidebarCategory {
+                id: "cat_fav".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "favorites".to_string(),
+                display_name: "Favorites".to_string(),
+                sorting: "manual".to_string(),
+                sort_order: 0,
+                channel_ids: fav_ids.clone(),
+                muted: false,
+                collapsed: false,
+            },
+            SidebarCategory {
+                id: "cat_custom".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "custom".to_string(),
+                display_name: "VIP DMs".to_string(),
+                sorting: "manual".to_string(),
+                sort_order: 10,
+                channel_ids: custom_ids.clone(),
+                muted: false,
+                collapsed: false,
+            },
+            SidebarCategory {
+                id: "cat_dm".to_string(),
+                team_id: "team1".to_string(),
+                user_id: "u_me".to_string(),
+                category_type: "direct_messages".to_string(),
+                display_name: "Direct Messages".to_string(),
+                sorting: "recent".to_string(),
+                sort_order: 20,
+                channel_ids: dm_ids,
+                muted: false,
+                collapsed: false,
+            },
+        ];
+        data.categories.order = vec![
+            "cat_fav".to_string(),
+            "cat_custom".to_string(),
+            "cat_dm".to_string(),
+        ];
+
+        for invalid_pref in [None, Some(""), Some("0"), Some("not-a-number")] {
+            let mut test_data = data.clone();
+            if let Some(val) = invalid_pref {
+                test_data.preferences.push(Preference {
+                    user_id: "u_me".to_string(),
+                    category: "sidebar_settings".to_string(),
+                    name: "limit_visible_dms_gms".to_string(),
+                    value: val.to_string(),
+                });
+            }
+            let sections = build_sidebar_sections_with_display(
+                &test_data,
+                &current_user,
+                None,
+                "",
+                false,
+                false,
+                "username",
+            );
+            let fav = sections
+                .iter()
+                .find(|s| s.category_id == "cat_fav")
+                .unwrap();
+            let custom = sections
+                .iter()
+                .find(|s| s.category_id == "cat_custom")
+                .unwrap();
+            let dms = sections.iter().find(|s| s.category_id == "cat_dm").unwrap();
+            assert_eq!(fav.items.len(), 2);
+            assert_eq!(custom.items.len(), 2);
+            assert_eq!(
+                dms.items.len(),
+                40,
+                "expected 40 DMs for pref {invalid_pref:?}"
+            );
+        }
+
+        let mut all_data = data.clone();
+        all_data.preferences.push(Preference {
+            user_id: "u_me".to_string(),
+            category: "sidebar_settings".to_string(),
+            name: "limit_visible_dms_gms".to_string(),
+            value: "10000".to_string(),
+        });
+        let sections_all = build_sidebar_sections_with_display(
+            &all_data,
+            &current_user,
+            None,
+            "",
+            false,
+            false,
+            "username",
+        );
+        let dms_all = sections_all
+            .iter()
+            .find(|s| s.category_id == "cat_dm")
+            .unwrap();
+        assert_eq!(dms_all.items.len(), 45);
+    }
+
+    #[test]
+    fn unreads_category_extracts_deduplicates_respects_muted_and_omits_when_empty() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+
+        // Add a muted channel with a mention (should appear in UNREADS)
+        // and a muted channel without mentions (should stay in home category).
+        let mut c_muted_mention =
+            sample_channel("c_muted_mention", "O", "muted-mention", "Muted Mention");
+        c_muted_mention.total_msg_count = 10;
+        let mut c_muted_plain = sample_channel("c_muted_plain", "O", "muted-plain", "Muted Plain");
+        c_muted_plain.total_msg_count = 10;
+        data.channels.push(c_muted_mention);
+        data.channels.push(c_muted_plain);
+
+        // Add a custom category containing c_town (unread) to verify zero duplicates.
+        data.categories.categories.push(SidebarCategory {
+            id: "cat_custom".to_string(),
+            user_id: "u_me".to_string(),
+            team_id: "team1".to_string(),
+            sort_order: 15,
+            sorting: "alpha".to_string(),
+            category_type: "custom".to_string(),
+            display_name: "Custom".to_string(),
+            muted: false,
+            collapsed: false,
+            channel_ids: vec!["c_town".to_string()],
+        });
+        data.categories.order.push("cat_custom".to_string());
+        if let Some(cat_ch) = data
+            .categories
+            .categories
+            .iter_mut()
+            .find(|c| c.category_type == "channels")
+        {
+            cat_ch.channel_ids.push("c_muted_mention".to_string());
+            cat_ch.channel_ids.push("c_muted_plain".to_string());
+        }
+
+        // Make c_fav, c_priv, c_dm_alice, c_gm unread; c_town read.
+        data.members_by_channel.insert(
+            "c_fav".to_string(),
+            ChannelMember {
+                channel_id: "c_fav".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 8,
+                msg_count_root: 5,
+                mention_count: 0,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 100,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_dm_alice".to_string(),
+            ChannelMember {
+                channel_id: "c_dm_alice".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 9,
+                msg_count_root: 5,
+                mention_count: 1,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 100,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_gm".to_string(),
+            ChannelMember {
+                channel_id: "c_gm".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 9,
+                msg_count_root: 5,
+                mention_count: 0,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 100,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_muted_mention".to_string(),
+            ChannelMember {
+                channel_id: "c_muted_mention".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 5,
+                msg_count_root: 5,
+                mention_count: 1,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 100,
+                notify_props: ChannelNotifyProps {
+                    mark_unread: "mention".to_string(),
+                    ..ChannelNotifyProps::default()
+                },
+            },
+        );
+        data.members_by_channel.insert(
+            "c_muted_plain".to_string(),
+            ChannelMember {
+                channel_id: "c_muted_plain".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 5,
+                msg_count_root: 5,
+                mention_count: 0,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 100,
+                notify_props: ChannelNotifyProps {
+                    mark_unread: "mention".to_string(),
+                    ..ChannelNotifyProps::default()
+                },
+            },
+        );
+
+        let sections = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(sections[0].category_type, UNREADS_CATEGORY_TYPE);
+        assert_eq!(sections[0].title, "Unreads");
+        assert!(!sections[0].collapsed);
+
+        let unread_ids: HashSet<&str> = sections[0]
+            .items
+            .iter()
+            .map(|i| i.channel.id.as_str())
+            .collect();
+        assert_eq!(
+            unread_ids,
+            HashSet::from(["c_fav", "c_town", "c_dm_alice", "c_gm", "c_muted_mention"])
+        );
+        assert_eq!(sections[0].items.len(), 5, "no duplicates in UNREADS");
+
+        // Home categories must not contain any of the unread channels.
+        for home in &sections[1..] {
+            for item in &home.items {
+                assert!(
+                    !unread_ids.contains(item.channel.id.as_str()),
+                    "unread channel {} leaked into home category {}",
+                    item.channel.id,
+                    home.category_id
+                );
+            }
+        }
+        // Muted plain channel stays in its home category.
+        let channels_sec = sections
+            .iter()
+            .find(|s| s.category_type == "channels")
+            .unwrap();
+        assert!(
+            channels_sec
+                .items
+                .iter()
+                .any(|i| i.channel.id == "c_muted_plain")
+        );
+
+        // When all channels are read, UNREADS is omitted completely.
+        for member in data.members_by_channel.values_mut() {
+            member.msg_count = 10;
+            member.msg_count_root = 5;
+            member.mention_count = 0;
+            member.mention_count_root = 0;
+            member.urgent_mention_count = 0;
+        }
+        let empty_unreads_sections = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert!(
+            empty_unreads_sections
+                .iter()
+                .all(|s| s.category_type != UNREADS_CATEGORY_TYPE)
+        );
+    }
+
+    #[test]
+    fn unreads_category_sorts_urgent_then_mentions_then_recency_respecting_crt() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+
+        // Configure 4 unread channels:
+        // - c_fav: urgent mention, older post (last_post_at = 100)
+        // - c_town: regular mention, older post (last_post_at = 200)
+        // - c_priv: plain unread, newer root post (last_post_at = 300, last_root_post_at = 900)
+        // - c_gm: plain unread, newer non-root post (last_post_at = 500, last_root_post_at = 400)
+        for ch in &mut data.channels {
+            match ch.id.as_str() {
+                "c_fav" => {
+                    ch.last_post_at = 100;
+                    ch.last_root_post_at = 100;
+                }
+                "c_town" => {
+                    ch.last_post_at = 200;
+                    ch.last_root_post_at = 200;
+                }
+                "c_priv" => {
+                    ch.last_post_at = 300;
+                    ch.last_root_post_at = 900;
+                }
+                "c_gm" => {
+                    ch.last_post_at = 500;
+                    ch.last_root_post_at = 400;
+                }
+                _ => {}
+            }
+        }
+        data.members_by_channel.insert(
+            "c_fav".to_string(),
+            ChannelMember {
+                channel_id: "c_fav".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 8,
+                msg_count_root: 4,
+                mention_count: 1,
+                mention_count_root: 1,
+                urgent_mention_count: 1,
+                last_viewed_at: 50,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_town".to_string(),
+            ChannelMember {
+                channel_id: "c_town".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 8,
+                msg_count_root: 4,
+                mention_count: 2,
+                mention_count_root: 2,
+                urgent_mention_count: 0,
+                last_viewed_at: 50,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_priv".to_string(),
+            ChannelMember {
+                channel_id: "c_priv".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 8,
+                msg_count_root: 4,
+                mention_count: 0,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 50,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+        data.members_by_channel.insert(
+            "c_gm".to_string(),
+            ChannelMember {
+                channel_id: "c_gm".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 8,
+                msg_count_root: 4,
+                mention_count: 0,
+                mention_count_root: 0,
+                urgent_mention_count: 0,
+                last_viewed_at: 50,
+                notify_props: ChannelNotifyProps::default(),
+            },
+        );
+
+        // With CRT off: c_gm (last_post_at=500) precedes c_priv (last_post_at=300).
+        let crt_off = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        let ids_off: Vec<&str> = crt_off[0]
+            .items
+            .iter()
+            .map(|i| i.channel.id.as_str())
+            .collect();
+        assert_eq!(ids_off, vec!["c_fav", "c_town", "c_gm", "c_priv"]);
+
+        // With CRT on: c_priv (last_root_post_at=900) precedes c_gm (last_root_post_at=400).
+        let crt_on = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: true,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        let ids_on: Vec<&str> = crt_on[0]
+            .items
+            .iter()
+            .map(|i| i.channel.id.as_str())
+            .collect();
+        assert_eq!(ids_on, vec!["c_fav", "c_town", "c_priv", "c_gm"]);
+    }
+
+    #[test]
+    fn unreads_category_applies_dm_limit_before_extraction_and_filters_search_without_unread_only()
+    {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = TeamSidebarData {
+            team_id: "team1".to_string(),
+            channels: Vec::new(),
+            members_by_channel: HashMap::new(),
+            categories: OrderedSidebarCategories::default(),
+            users_by_id: HashMap::new(),
+            statuses_by_user_id: HashMap::new(),
+            preferences: vec![Preference {
+                user_id: "u_me".to_string(),
+                category: "sidebar_settings".to_string(),
+                name: "limit_visible_dms_gms".to_string(),
+                value: "2".to_string(),
+            }],
+        };
+
+        let mut dm_ids = Vec::new();
+        for i in 0..5 {
+            let uid = format!("u_{i}");
+            let cid = format!("c_dm_{i}");
+            data.users_by_id.insert(
+                uid.clone(),
+                sample_user(&uid, &format!("user{i}"), "U", &i.to_string()),
+            );
+            let mut ch = sample_channel(&cid, "D", &format!("u_me__{uid}"), "");
+            ch.last_post_at = 100 + i as i64;
+            data.channels.push(ch);
+            // Make DMs 0, 1, 2 unread (3 unread > limit 2) and DMs 3, 4 read.
+            let msg_count = if i < 3 { 8 } else { 10 };
+            data.members_by_channel.insert(
+                cid.clone(),
+                ChannelMember {
+                    channel_id: cid.clone(),
+                    user_id: "u_me".to_string(),
+                    msg_count,
+                    msg_count_root: 5,
+                    last_viewed_at: 1000 + i as i64,
+                    ..Default::default()
+                },
+            );
+            dm_ids.push(cid);
+        }
+        data.categories.categories = vec![SidebarCategory {
+            id: "cat_dm".to_string(),
+            user_id: "u_me".to_string(),
+            team_id: "team1".to_string(),
+            category_type: "direct_messages".to_string(),
+            display_name: "Direct Messages".to_string(),
+            sorting: "recent".to_string(),
+            sort_order: 20,
+            channel_ids: dm_ids,
+            muted: false,
+            collapsed: false,
+        }];
+        data.categories.order = vec!["cat_dm".to_string()];
+
+        // Even with unread_only=true passed in, group_unread_channels=true ignores unread_only
+        // so read DMs remain in Direct Messages, while max(limit=2, unread_dm_count=3) = 3
+        // keeps all 3 unread DMs (and 0 read DMs).
+        let sections = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: true,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(sections[0].category_type, UNREADS_CATEGORY_TYPE);
+        assert_eq!(sections[0].items.len(), 3);
+        let dm_sec = sections
+            .iter()
+            .find(|s| s.category_type == "direct_messages")
+            .unwrap();
+        assert_eq!(dm_sec.items.len(), 0);
+
+        // With 1 unread DM and limit=2, max(2, 1) = 2: 1 unread moves to UNREADS, 1 read stays in DM.
+        data.members_by_channel.get_mut("c_dm_1").unwrap().msg_count = 10;
+        data.members_by_channel.get_mut("c_dm_2").unwrap().msg_count = 10;
+        let sections_bounded = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: true,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(sections_bounded[0].items.len(), 1);
+        assert_eq!(sections_bounded[0].items[0].channel.id, "c_dm_0");
+        let dm_bounded = sections_bounded
+            .iter()
+            .find(|s| s.category_type == "direct_messages")
+            .unwrap();
+        assert_eq!(dm_bounded.items.len(), 1);
+
+        // Search query filters both UNREADS and regular categories; non-matching search omits UNREADS.
+        let search_hit = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "user0",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(search_hit[0].category_type, UNREADS_CATEGORY_TYPE);
+        assert_eq!(search_hit[0].items.len(), 1);
+        assert_eq!(search_hit[0].items[0].channel.id, "c_dm_0");
+
+        let search_miss = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "user4",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert!(
+            search_miss
+                .iter()
+                .all(|s| s.category_type != UNREADS_CATEGORY_TYPE),
+            "UNREADS should be omitted when no unread channels match search query"
+        );
+    }
+
+    #[test]
+    fn mark_channels_read_optimistically_clears_unreads_mentions_and_urgent_across_channels() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = base_sidebar_data(&me);
+
+        // Make c_town (plain unread), c_priv (mention + urgent), and c_dm_alice (CRT root unread + mention_root) unread.
+        {
+            let m_town = data.members_by_channel.get_mut("c_town").unwrap();
+            m_town.msg_count = 7;
+            m_town.msg_count_root = 3;
+        }
+        {
+            let m_priv = data.members_by_channel.get_mut("c_priv").unwrap();
+            m_priv.msg_count = 8;
+            m_priv.msg_count_root = 4;
+            m_priv.mention_count = 2;
+            m_priv.mention_count_root = 1;
+            m_priv.urgent_mention_count = 1;
+        }
+        data.members_by_channel.insert(
+            "c_dm_alice".to_string(),
+            ChannelMember {
+                channel_id: "c_dm_alice".to_string(),
+                user_id: "u_me".to_string(),
+                msg_count: 9,
+                msg_count_root: 4,
+                mention_count: 1,
+                mention_count_root: 1,
+                urgent_mention_count: 0,
+                last_viewed_at: 0,
+                notify_props: Default::default(),
+            },
+        );
+
+        let before = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(before[0].category_type, UNREADS_CATEGORY_TYPE);
+        let unread_ids: Vec<String> = before[0]
+            .items
+            .iter()
+            .map(|item| item.channel.id.clone())
+            .collect();
+        assert_eq!(unread_ids.len(), 3);
+
+        mark_channels_read_optimistically(&mut data, &unread_ids);
+
+        for id in &unread_ids {
+            let channel = data.channels.iter().find(|c| &c.id == id).unwrap();
+            let member = data.members_by_channel.get(id).unwrap();
+            assert_eq!(member.msg_count, channel.total_msg_count);
+            assert_eq!(member.msg_count_root, channel.total_msg_count_root);
+            assert_eq!(member.mention_count, 0);
+            assert_eq!(member.mention_count_root, 0);
+            assert_eq!(member.urgent_mention_count, 0);
+        }
+
+        let after = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: None,
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert!(
+            after
+                .iter()
+                .all(|s| s.category_type != UNREADS_CATEGORY_TYPE),
+            "UNREADS category should be omitted once all unread channels are marked read"
+        );
+        let all_items: Vec<&SidebarChannelItem> =
+            after.iter().flat_map(|s| s.items.iter()).collect();
+        for id in &unread_ids {
+            let item = all_items.iter().find(|i| &i.channel.id == id).unwrap();
+            assert!(!item.is_unread);
+            assert_eq!(item.mentions, 0);
+            assert!(!item.has_urgent);
+        }
+    }
+
+    #[test]
+    fn resolve_group_unread_channels_falls_through_when_legacy_json_lacks_string_unreads_at_top() {
+        let config_on = ServerClientConfig {
+            experimental_group_unread_channels: "default_on".to_string(),
+            ..ServerClientConfig::default()
+        };
+        let empty_legacy = vec![Preference {
+            user_id: "u_me".to_string(),
+            category: "sidebar_settings".to_string(),
+            name: String::new(),
+            value: "{}".to_string(),
+        }];
+        assert!(
+            resolve_group_unread_channels(&empty_legacy, &config_on),
+            "legacy {{}} without unreads_at_top should fall through to ExperimentalGroupUnreadChannels"
+        );
+
+        let non_string_legacy = vec![Preference {
+            user_id: "u_me".to_string(),
+            category: "sidebar_settings".to_string(),
+            name: String::new(),
+            value: r#"{"unreads_at_top":false}"#.to_string(),
+        }];
+        assert!(
+            resolve_group_unread_channels(&non_string_legacy, &config_on),
+            "non-string unreads_at_top should fall through to ExperimentalGroupUnreadChannels"
+        );
+    }
+
+    #[test]
+    fn dm_truncation_keeps_all_unread_dms_when_read_dm_is_selected() {
+        let me = sample_user("u_me", "me", "Me", "User");
+        let mut data = TeamSidebarData {
+            team_id: "team1".to_string(),
+            channels: Vec::new(),
+            members_by_channel: HashMap::new(),
+            categories: OrderedSidebarCategories::default(),
+            users_by_id: HashMap::new(),
+            statuses_by_user_id: HashMap::new(),
+            preferences: vec![Preference {
+                user_id: "u_me".to_string(),
+                category: "sidebar_settings".to_string(),
+                name: "limit_visible_dms_gms".to_string(),
+                value: "2".to_string(),
+            }],
+        };
+
+        let mut dm_ids = Vec::new();
+        for i in 0..3 {
+            let uid = format!("u_{i}");
+            let cid = format!("c_dm_{i}");
+            data.users_by_id.insert(
+                uid.clone(),
+                sample_user(&uid, &format!("user{i}"), "U", &i.to_string()),
+            );
+            let mut ch = sample_channel(&cid, "D", &format!("u_me__{uid}"), "");
+            ch.last_post_at = 100 + i as i64;
+            data.channels.push(ch);
+            // Make DMs 0 and 1 unread (dm_unread_count == dm_limit == 2), and DM 2 read.
+            let msg_count = if i < 2 { 8 } else { 10 };
+            data.members_by_channel.insert(
+                cid.clone(),
+                ChannelMember {
+                    channel_id: cid.clone(),
+                    user_id: "u_me".to_string(),
+                    msg_count,
+                    msg_count_root: 5,
+                    last_viewed_at: 1000 + i as i64,
+                    ..Default::default()
+                },
+            );
+            dm_ids.push(cid);
+        }
+        data.categories.categories = vec![SidebarCategory {
+            id: "cat_dm".to_string(),
+            user_id: "u_me".to_string(),
+            team_id: "team1".to_string(),
+            category_type: "direct_messages".to_string(),
+            display_name: "Direct Messages".to_string(),
+            sorting: "recent".to_string(),
+            sort_order: 20,
+            channel_ids: dm_ids,
+            muted: false,
+            collapsed: false,
+        }];
+        data.categories.order = vec!["cat_dm".to_string()];
+
+        // Select the read DM (c_dm_2) while dm_unread_count == dm_limit (2).
+        let sections = build_sidebar_sections_with_settings(
+            &data,
+            &me,
+            SidebarSectionOptions {
+                selected_channel_id: Some("c_dm_2"),
+                filter_query: "",
+                unread_only: false,
+                crt_enabled: false,
+                name_format: "username",
+                group_unread_channels: true,
+            },
+        );
+        assert_eq!(sections[0].category_type, UNREADS_CATEGORY_TYPE);
+        let unread_ids: HashSet<&str> = sections[0]
+            .items
+            .iter()
+            .map(|i| i.channel.id.as_str())
+            .collect();
+        assert_eq!(unread_ids, HashSet::from(["c_dm_0", "c_dm_1"]));
     }
 }
