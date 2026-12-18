@@ -687,6 +687,46 @@ pub fn build_timeline_rows_with_tz(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadScrollTarget {
+    Row(usize),
+    Bottom,
+}
+
+/// Resolves the initial scroll target for a freshly opened or loaded channel timeline.
+pub fn resolve_unread_scroll_target(
+    rows: &[TimelineRow],
+    cache: &ChannelChatCache,
+    unread_scroll_position: crate::settings::UnreadScrollPosition,
+) -> UnreadScrollTarget {
+    if unread_scroll_position == crate::settings::UnreadScrollPosition::StartFromNewest
+        || rows.is_empty()
+        || cache.initial_last_viewed_at <= 0
+    {
+        return UnreadScrollTarget::Bottom;
+    }
+
+    if let Some(separator_idx) = rows
+        .iter()
+        .position(|row| matches!(row, TimelineRow::NewMessagesSeparator))
+    {
+        return UnreadScrollTarget::Row(separator_idx);
+    }
+
+    let all_loaded_unread = !cache.chronological_ids.is_empty()
+        && cache
+            .chronological_ids
+            .iter()
+            .filter_map(|id| cache.posts_by_id.get(id))
+            .all(|post| post.create_at > cache.initial_last_viewed_at);
+
+    if all_loaded_unread {
+        UnreadScrollTarget::Row(0)
+    } else {
+        UnreadScrollTarget::Bottom
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_timeline_rows_with_display(
@@ -790,7 +830,11 @@ fn props_involve_username(props: &serde_json::Value, username: &str) -> bool {
         })
 }
 
-fn should_filter_join_leave_post(post: &Post, show_join_leave: bool, current_username: &str) -> bool {
+fn should_filter_join_leave_post(
+    post: &Post,
+    show_join_leave: bool,
+    current_username: &str,
+) -> bool {
     if show_join_leave || !is_join_leave_post_type(&post.post_type) {
         return false;
     }
@@ -5604,6 +5648,7 @@ mod tests {
             send_on_ctrl_enter: crate::settings::SendOnCtrlEnterMode::CodeBlocksOnly,
             formatting: true,
             join_leave: true,
+            unread_scroll_position: crate::settings::UnreadScrollPosition::StartFromLeftOff,
         };
         let rows_on = build_timeline_rows_with_settings(
             &cache,
@@ -5656,6 +5701,108 @@ mod tests {
                 "self-removed",
                 "combined-me"
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_unread_scroll_target_projects_separator_overflow_newest_and_read() {
+        use crate::chat::{UnreadScrollTarget, resolve_unread_scroll_target};
+        use crate::settings::UnreadScrollPosition;
+
+        let mut cache = ChannelChatCache {
+            chronological_ids: vec!["p1".to_string(), "p2".to_string()],
+            initial_last_viewed_at: 1000,
+            ..Default::default()
+        };
+        cache
+            .posts_by_id
+            .insert("p1".to_string(), sample_post("p1", "u2", 900, "older read"));
+        cache
+            .posts_by_id
+            .insert("p2".to_string(), sample_post("p2", "u2", 1200, "unread"));
+
+        let rows_with_separator = vec![
+            TimelineRow::DateSeparator {
+                label: "Today".to_string(),
+            },
+            TimelineRow::SystemMessage {
+                post_id: "p1".to_string(),
+                timestamp: "10:00 AM".to_string(),
+                message: "older read".to_string(),
+            },
+            TimelineRow::NewMessagesSeparator,
+            TimelineRow::SystemMessage {
+                post_id: "p2".to_string(),
+                timestamp: "10:05 AM".to_string(),
+                message: "unread".to_string(),
+            },
+        ];
+
+        // 1. StartFromLeftOff targets NewMessagesSeparator row index when present.
+        assert_eq!(
+            resolve_unread_scroll_target(
+                &rows_with_separator,
+                &cache,
+                UnreadScrollPosition::StartFromLeftOff
+            ),
+            UnreadScrollTarget::Row(2)
+        );
+
+        // 2. StartFromNewest targets Bottom even when NewMessagesSeparator is present.
+        assert_eq!(
+            resolve_unread_scroll_target(
+                &rows_with_separator,
+                &cache,
+                UnreadScrollPosition::StartFromNewest
+            ),
+            UnreadScrollTarget::Bottom
+        );
+
+        // 3. All loaded posts newer than initial_last_viewed_at without separator -> index 0.
+        let mut overflow_cache = ChannelChatCache {
+            chronological_ids: vec!["p1".to_string(), "p2".to_string()],
+            initial_last_viewed_at: 500,
+            ..Default::default()
+        };
+        overflow_cache
+            .posts_by_id
+            .insert("p1".to_string(), sample_post("p1", "u2", 900, "unread 1"));
+        overflow_cache
+            .posts_by_id
+            .insert("p2".to_string(), sample_post("p2", "u2", 1200, "unread 2"));
+        let rows_without_separator = vec![
+            TimelineRow::SystemMessage {
+                post_id: "p1".to_string(),
+                timestamp: "10:00 AM".to_string(),
+                message: "unread 1".to_string(),
+            },
+            TimelineRow::SystemMessage {
+                post_id: "p2".to_string(),
+                timestamp: "10:05 AM".to_string(),
+                message: "unread 2".to_string(),
+            },
+        ];
+        assert_eq!(
+            resolve_unread_scroll_target(
+                &rows_without_separator,
+                &overflow_cache,
+                UnreadScrollPosition::StartFromLeftOff
+            ),
+            UnreadScrollTarget::Row(0)
+        );
+
+        // 4. Read channel (initial_last_viewed_at == 0) -> Bottom.
+        let read_cache = ChannelChatCache {
+            initial_last_viewed_at: 0,
+            ..overflow_cache
+        };
+        assert_eq!(
+            resolve_unread_scroll_target(
+                &rows_without_separator,
+                &read_cache,
+                UnreadScrollPosition::StartFromLeftOff
+            ),
+            UnreadScrollTarget::Bottom
         );
     }
 }
