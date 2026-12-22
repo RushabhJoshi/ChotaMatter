@@ -9,6 +9,8 @@ use gpui_kit::{
 };
 
 use crate::LoginApp;
+use crate::chat::{emoji_display, render_emoji_glyph};
+use crate::custom_status::{DEFAULT_CUSTOM_STATUS_EMOJI, format_expiry_summary};
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::LoginSuccess;
 use crate::sidebar::status_color;
@@ -207,23 +209,65 @@ pub fn render_account_menu_trigger(
 ) -> impl IntoElement {
     let status = PresenceStatus::from_str_or_offline(app.own_status.as_deref());
     let is_open = app.account_menu.is_open;
+    let active_custom_status = if app.server_client_config.is_custom_status_enabled() {
+        app.active_custom_status()
+    } else {
+        None
+    };
 
     div()
-        .id("topnav-account-menu-btn")
-        .flex()
+        .h_flex()
         .items_center()
-        .justify_center()
-        .p(px(2.))
-        .rounded_full()
-        .cursor_pointer()
-        .when(is_open, |s| s.bg(cx.theme().accent))
-        .hover(|s| s.bg(cx.theme().secondary_hover))
-        .child(render_avatar_with_status_badge(
-            app, session, 26., 9., status, cx,
-        ))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_account_menu(cx);
-        }))
+        .gap_1p5()
+        .when_some(active_custom_status, |this, cs| {
+            let emoji_name = if cs.emoji.trim().is_empty() {
+                DEFAULT_CUSTOM_STATUS_EMOJI
+            } else {
+                cs.emoji.trim()
+            };
+            let is_custom = app
+                .custom_emojis
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(emoji_name));
+            let glyph = if is_custom {
+                format!(":{emoji_name}:")
+            } else {
+                emoji_display(emoji_name)
+            };
+            this.child(
+                div()
+                    .id("topnav-custom-status-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                    .child(render_emoji_glyph(glyph, 16., is_custom, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_custom_status_modal(Some(window), cx);
+                    })),
+            )
+        })
+        .child(
+            div()
+                .id("topnav-account-menu-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(2.))
+                .rounded_full()
+                .cursor_pointer()
+                .when(is_open, |s| s.bg(cx.theme().accent))
+                .hover(|s| s.bg(cx.theme().secondary_hover))
+                .child(render_avatar_with_status_badge(
+                    app, session, 26., 9., status, cx,
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_account_menu(cx);
+                })),
+        )
 }
 
 pub fn render_account_menu_popover(
@@ -234,6 +278,13 @@ pub fn render_account_menu_popover(
     let current_status = PresenceStatus::from_str_or_offline(app.own_status.as_deref());
     let display_name = session.user.display_name();
     let username = format!("@{}", session.user.username);
+    let custom_status_enabled = app.server_client_config.is_custom_status_enabled();
+    let active_custom_status = if custom_status_enabled {
+        app.active_custom_status()
+    } else {
+        None
+    };
+    let now = app.current_zoned_now();
     let statuses = [
         (PresenceStatus::Online, None),
         (PresenceStatus::Away, None),
@@ -317,6 +368,130 @@ pub fn render_account_menu_popover(
                                 ),
                         )
                         .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                        .when(custom_status_enabled, |this| {
+                            this.child(match active_custom_status {
+                                Some(cs) => {
+                                    let emoji_name = if cs.emoji.trim().is_empty() {
+                                        DEFAULT_CUSTOM_STATUS_EMOJI
+                                    } else {
+                                        cs.emoji.trim()
+                                    };
+                                    let is_custom = app
+                                        .custom_emojis
+                                        .iter()
+                                        .any(|e| e.name.eq_ignore_ascii_case(emoji_name));
+                                    let glyph = if is_custom {
+                                        format!(":{emoji_name}:")
+                                    } else {
+                                        emoji_display(emoji_name)
+                                    };
+                                    let expiry_label = format_expiry_summary(&cs, &now);
+                                    let status_text = if cs.text.trim().is_empty() {
+                                        "Custom status".to_string()
+                                    } else {
+                                        cs.text.clone()
+                                    };
+
+                                    div()
+                                        .id("account-menu-custom-status-row")
+                                        .h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(render_emoji_glyph(
+                                                    glyph, 15., is_custom, cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .v_flex()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(
+                                                            Label::new(status_text)
+                                                                .text_sm()
+                                                                .text_color(cx.theme().foreground)
+                                                                .truncate(),
+                                                        )
+                                                        .when_some(expiry_label, |col, exp| {
+                                                            col.child(
+                                                                Label::new(exp)
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    ),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("account-menu-clear-custom-status-btn")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(22.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(cx.theme().accent))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(icon(
+                                                    AssetIconName::Close,
+                                                    12.,
+                                                    cx.theme().muted_foreground,
+                                                    cx,
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.clear_custom_status(cx);
+                                                })),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_custom_status_modal(Some(window), cx);
+                                        }))
+                                        .into_any_element()
+                                }
+                                None => div()
+                                    .id("account-menu-set-custom-status-btn")
+                                    .h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_3()
+                                    .py_1p5()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                                    .child(render_emoji_glyph(
+                                        emoji_display(DEFAULT_CUSTOM_STATUS_EMOJI),
+                                        15.,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Label::new("Set custom status")
+                                            .text_sm()
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_custom_status_modal(Some(window), cx);
+                                    }))
+                                    .into_any_element(),
+                            })
+                            .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                        })
                         .children(statuses.into_iter().map(|(status, subtitle)| {
                             let is_selected = current_status == status;
                             let row_id = format!("account-status-{}", status.as_str());

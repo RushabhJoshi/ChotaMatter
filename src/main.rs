@@ -1,6 +1,7 @@
 mod account;
 mod chat;
 mod composer;
+mod custom_status;
 mod icons;
 mod keywords;
 mod mattermost;
@@ -125,6 +126,11 @@ pub(crate) struct LoginApp {
     pub(crate) highlight_keywords_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) account_menu: account::AccountMenuState,
+    pub(crate) custom_status_modal: Option<custom_status::CustomStatusModalState>,
+    pub(crate) custom_status_text_input: Entity<InputState>,
+    pub(crate) custom_status_emoji_query_input: Entity<InputState>,
+    pub(crate) custom_status_date_input: Entity<InputState>,
+    pub(crate) custom_status_time_input: Entity<InputState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
@@ -173,6 +179,14 @@ impl LoginApp {
         let highlight_keywords_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
         });
+        let custom_status_text_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("What's your status?"));
+        let custom_status_emoji_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji..."));
+        let custom_status_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        let custom_status_time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -229,6 +243,26 @@ impl LoginApp {
                 &auto_responder_message_input,
                 window,
                 Self::on_auto_responder_message_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_text_input,
+                window,
+                Self::on_custom_status_text_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_emoji_query_input,
+                window,
+                Self::on_custom_status_emoji_query_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_date_input,
+                window,
+                Self::on_custom_status_date_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_time_input,
+                window,
+                Self::on_custom_status_time_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
@@ -326,6 +360,11 @@ impl LoginApp {
             highlight_keywords_input,
             user_settings_modal: None,
             account_menu: account::AccountMenuState::default(),
+            custom_status_modal: None,
+            custom_status_text_input,
+            custom_status_emoji_query_input,
+            custom_status_date_input,
+            custom_status_time_input,
             search,
             toast_message: None,
             toast_seq: 0,
@@ -2690,6 +2729,78 @@ impl LoginApp {
         }
     }
 
+    fn on_custom_status_text_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            let raw = state.read(cx).value().to_string();
+            let truncated = custom_status::truncate_to_char_limit(
+                &raw,
+                custom_status::CUSTOM_STATUS_TEXT_LIMIT,
+            );
+            if truncated != raw {
+                state.update(cx, |input, cx| {
+                    input.set_value(truncated.clone(), window, cx);
+                });
+            }
+            modal.set_text(&truncated);
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_emoji_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.emoji_query = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_date_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.custom_date = state.read(cx).value().to_string();
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_time_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.custom_time = state.read(cx).value().to_string();
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -3241,6 +3352,256 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn current_zoned_now(&self) -> jiff::ZonedDateTime {
+        let tz = self.display_settings().timezone;
+        jiff::Timestamp::now().to_zoned_datetime(tz)
+    }
+
+    pub(crate) fn active_custom_status(&self) -> Option<mattermost::CustomStatus> {
+        let session = self.session.as_ref()?;
+        mattermost::parse_custom_status_from_user(&session.user, jiff::Timestamp::now())
+    }
+
+    pub(crate) fn open_custom_status_modal(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.server_client_config.is_custom_status_enabled() {
+            return;
+        }
+        self.account_menu.close();
+        let now = self.current_zoned_now();
+        let active = self.active_custom_status();
+        let modal = custom_status::CustomStatusModalState::open(active.as_ref(), &now);
+        let text_val = modal.text.clone();
+        let date_val = modal.custom_date.clone();
+        let time_val = modal.custom_time.clone();
+        self.custom_status_modal = Some(modal);
+
+        if let Some(window) = window {
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(text_val, window, cx);
+                input.focus(window, cx);
+            });
+            self.custom_status_emoji_query_input
+                .update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
+            self.custom_status_date_input.update(cx, |input, cx| {
+                input.set_value(date_val, window, cx);
+            });
+            self.custom_status_time_input.update(cx, |input, cx| {
+                input.set_value(time_val, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_custom_status_modal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .custom_status_modal
+            .as_ref()
+            .is_some_and(|m| !m.is_saving)
+        {
+            self.custom_status_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_custom_status_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.clear_input();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_custom_status_preset(
+        &mut self,
+        preset: &custom_status::CustomStatusPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.select_preset(preset);
+            let next_text = modal.text.clone();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_recent_custom_status(
+        &mut self,
+        status: &mattermost::CustomStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.select_recent(status);
+            let next_text = modal.text.clone();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_custom_status(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let now = self.current_zoned_now();
+        let payload = {
+            let Some(modal) = self.custom_status_modal.as_mut() else {
+                return;
+            };
+            if modal.is_saving {
+                return;
+            }
+            match modal.build_payload(&now) {
+                Ok(payload) => {
+                    modal.is_saving = true;
+                    modal.error = None;
+                    payload
+                }
+                Err(err) => {
+                    modal.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        cx.notify();
+
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let payload_for_req = payload.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::update_custom_status(&session, &user_id, &payload_for_req)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) = this.session.as_mut()
+                            && let Ok(encoded) = serde_json::to_string(&payload)
+                        {
+                            sess.user.props.insert("customStatus".to_string(), encoded);
+                        }
+                        this.custom_status_modal = None;
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.custom_status_modal.as_mut() {
+                            modal.is_saving = false;
+                            modal.error = Some(err.clone());
+                        }
+                        this.show_toast(format!("Failed to set custom status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_custom_status(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.account_menu.close();
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            if modal.is_saving {
+                return;
+            }
+            modal.is_saving = true;
+            modal.error = None;
+        }
+        cx.notify();
+
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::unset_custom_status(&session, &user_id) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) = this.session.as_mut() {
+                            sess.user.props.remove("customStatus");
+                        }
+                        this.custom_status_modal = None;
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.custom_status_modal.as_mut() {
+                            modal.is_saving = false;
+                            modal.error = Some(err.clone());
+                        }
+                        this.show_toast(format!("Failed to clear custom status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_recent_custom_status(
+        &mut self,
+        target: mattermost::CustomStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let target_for_req = target.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::remove_recent_custom_status(&session, &user_id, &target_for_req)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        let mut recents =
+                            mattermost::parse_recent_custom_statuses(&this.preferences);
+                        recents.retain(|r| r != &target);
+                        if let Ok(encoded) = serde_json::to_string(&recents) {
+                            if let Some(pref) = this.preferences.iter_mut().find(|p| {
+                                p.category == mattermost::CUSTOM_STATUS_PREF_CATEGORY
+                                    && p.name == mattermost::RECENT_CUSTOM_STATUSES_PREF_NAME
+                            }) {
+                                pref.value = encoded;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("Failed to remove recent status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn set_own_presence_status(
         &mut self,
         status: account::PresenceStatus,
@@ -3322,6 +3683,7 @@ impl LoginApp {
             .detach();
         self.stop_websocket();
         self.account_menu = account::AccountMenuState::default();
+        self.custom_status_modal = None;
         self.own_status = None;
         self.error_message = None;
         self.login_notice = None;
@@ -5099,7 +5461,17 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.account_menu.is_open {
+                    if let Some(modal) = this.custom_status_modal.as_mut() {
+                        if modal.emoji_picker_open {
+                            modal.emoji_picker_open = false;
+                            cx.notify();
+                        } else if modal.expiry_menu_open {
+                            modal.expiry_menu_open = false;
+                            cx.notify();
+                        } else {
+                            this.close_custom_status_modal(cx);
+                        }
+                    } else if this.account_menu.is_open {
                         this.close_account_menu(cx);
                     } else if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
@@ -5247,6 +5619,9 @@ impl Render for LoginApp {
             })
             .when_some(self.user_settings_modal.as_ref(), |this, modal| {
                 this.child(settings::render_user_settings_modal(self, modal, cx))
+            })
+            .when_some(self.custom_status_modal.as_ref(), |this, modal| {
+                this.child(custom_status::render_custom_status_modal(self, modal, cx))
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))
