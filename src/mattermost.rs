@@ -97,6 +97,8 @@ pub struct MattermostUser {
     pub timezone: UserTimezone,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub notify_props: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub props: HashMap<String, String>,
 }
 
 impl MattermostUser {
@@ -337,6 +339,7 @@ pub struct OrderedSidebarCategories {
 }
 
 pub const CATEGORY_FLAGGED_POST: &str = "flagged_post";
+pub const CATEGORY_AUTO_RESET_MANUAL_STATUS: &str = "auto_reset_manual_status";
 pub const PREFERENCE_VALUE_TRUE: &str = "true";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -357,6 +360,16 @@ impl Preference {
             user_id: user_id.into(),
             category: CATEGORY_FLAGGED_POST.to_string(),
             name: post_id.into(),
+            value: PREFERENCE_VALUE_TRUE.to_string(),
+        }
+    }
+
+    pub fn auto_reset_manual_status(user_id: impl Into<String>) -> Self {
+        let uid = user_id.into();
+        Self {
+            user_id: uid.clone(),
+            category: CATEGORY_AUTO_RESET_MANUAL_STATUS.to_string(),
+            name: uid,
             value: PREFERENCE_VALUE_TRUE.to_string(),
         }
     }
@@ -444,6 +457,138 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub build_enterprise_ready: String,
+    #[serde(
+        rename = "EnableCustomUserStatuses",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_custom_user_statuses: String,
+    #[serde(
+        rename = "LdapFirstNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_first_name_attribute_set: String,
+    #[serde(
+        rename = "LdapLastNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_last_name_attribute_set: String,
+    #[serde(
+        rename = "LdapNicknameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_nickname_attribute_set: String,
+    #[serde(
+        rename = "LdapPositionAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_position_attribute_set: String,
+    #[serde(
+        rename = "LdapEmailAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_email_attribute_set: String,
+    #[serde(
+        rename = "LdapUsernameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_username_attribute_set: String,
+    #[serde(
+        rename = "LdapPictureAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_picture_attribute_set: String,
+    #[serde(
+        rename = "SamlFirstNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_first_name_attribute_set: String,
+    #[serde(
+        rename = "SamlLastNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_last_name_attribute_set: String,
+    #[serde(
+        rename = "SamlNicknameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_nickname_attribute_set: String,
+    #[serde(
+        rename = "SamlPositionAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_position_attribute_set: String,
+    #[serde(
+        rename = "SamlEmailAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_email_attribute_set: String,
+    #[serde(
+        rename = "SamlUsernameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_username_attribute_set: String,
+    #[serde(
+        rename = "MaxFileSize",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub max_file_size: String,
+    #[serde(
+        rename = "PasswordMinimumLength",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_minimum_length: String,
+    #[serde(
+        rename = "PasswordMaximumLength",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_maximum_length: String,
+    #[serde(
+        rename = "PasswordRequireLowercase",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_lowercase: String,
+    #[serde(
+        rename = "PasswordRequireUppercase",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_uppercase: String,
+    #[serde(
+        rename = "PasswordRequireNumber",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_number: String,
+    #[serde(
+        rename = "PasswordRequireSymbol",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_symbol: String,
+}
+
+impl ServerClientConfig {
+    pub fn is_custom_status_enabled(&self) -> bool {
+        self.enable_custom_user_statuses == "true"
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -481,6 +626,137 @@ pub struct UserStatus {
     pub user_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub dnd_end_time: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateUserStatusRequest {
+    pub user_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnd_end_time: Option<i64>,
+    pub manual: bool,
+}
+
+impl UpdateUserStatusRequest {
+    pub fn new(
+        user_id: impl Into<String>,
+        status: impl Into<String>,
+        dnd_end_time: Option<i64>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            status: status.into(),
+            dnd_end_time,
+            manual: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StatusOkResponse {
+    #[serde(default)]
+    status: String,
+}
+
+pub const CUSTOM_STATUS_PREF_CATEGORY: &str = "custom_status";
+pub const RECENT_CUSTOM_STATUSES_PREF_NAME: &str = "recent_custom_statuses";
+pub const MAX_RECENT_CUSTOM_STATUSES: usize = 5;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct CustomStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub emoji: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl CustomStatus {
+    pub fn new(
+        emoji: impl Into<String>,
+        text: impl Into<String>,
+        duration: Option<String>,
+        expires_at: Option<String>,
+    ) -> Self {
+        Self {
+            emoji: emoji.into(),
+            text: text.into(),
+            duration,
+            expires_at,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.emoji.trim().is_empty() && self.text.trim().is_empty()
+    }
+}
+
+pub fn is_custom_status_expired(status: &CustomStatus, now: jiff::Timestamp) -> bool {
+    let has_duration = status
+        .duration
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty());
+    if !has_duration {
+        return false;
+    }
+    let Some(raw_expiry) = status.expires_at.as_deref().map(str::trim) else {
+        return false;
+    };
+    if raw_expiry.is_empty() {
+        return false;
+    }
+    match raw_expiry.parse::<jiff::Timestamp>() {
+        Ok(expiry) => now >= expiry,
+        Err(_) => false,
+    }
+}
+
+pub fn parse_custom_status_from_user(
+    user: &MattermostUser,
+    now: jiff::Timestamp,
+) -> Option<CustomStatus> {
+    let raw = user.props.get("customStatus")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let status: CustomStatus = serde_json::from_str(raw).ok()?;
+    if status.is_empty() || is_custom_status_expired(&status, now) {
+        return None;
+    }
+    Some(status)
+}
+
+pub fn parse_recent_custom_statuses(prefs: &[Preference]) -> Vec<CustomStatus> {
+    let Some(raw) = find_preference(
+        prefs,
+        CUSTOM_STATUS_PREF_CATEGORY,
+        RECENT_CUSTOM_STATUSES_PREF_NAME,
+    )
+    .map(str::trim) else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut parsed: Vec<CustomStatus> = serde_json::from_str(raw).unwrap_or_default();
+    parsed.retain(|item| !item.is_empty());
+    parsed.truncate(MAX_RECENT_CUSTOM_STATUSES);
+    parsed
+}
+
+#[cfg(test)]
+pub fn parse_logout_response(raw: &str) -> Result<(), String> {
+    let parsed: StatusOkResponse =
+        serde_json::from_str(raw).map_err(|e| format!("Failed to parse logout response: {e}"))?;
+    let _ = parsed.status;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -530,6 +806,7 @@ pub struct WorkspaceLoadResult {
     pub client_license: ClientLicense,
     pub sidebar: Option<TeamSidebarData>,
     pub own_status: Option<String>,
+    pub own_dnd_end_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1190,6 +1467,251 @@ pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> R
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+pub struct UpdateUserProfileRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+pub fn update_current_user_profile(
+    session: &LoginSuccess,
+    patch: &UpdateUserProfileRequest,
+) -> Result<MattermostUser, String> {
+    auth_put_json(session, "/api/v4/users/me/patch", patch)
+}
+
+#[derive(Clone, Serialize, Default, PartialEq, Eq)]
+pub struct UpdatePasswordRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub current_password: String,
+    pub new_password: String,
+}
+
+impl std::fmt::Debug for UpdatePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdatePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn user_password_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to update password.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/password",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn update_user_password(
+    session: &LoginSuccess,
+    user_id: &str,
+    request: &UpdatePasswordRequest,
+) -> Result<(), String> {
+    if request.new_password.is_empty() {
+        return Err("New password is required.".to_string());
+    }
+    let path = user_password_path(user_id)?;
+    let _: serde_json::Value = auth_put_json(session, &path, request)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UserSession {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub last_activity_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub roles: String,
+    #[serde(default)]
+    pub is_oauth: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub props: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct RevokeSessionRequest {
+    pub session_id: String,
+}
+
+fn user_sessions_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to fetch active sessions.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/sessions",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn fetch_user_sessions(
+    session: &LoginSuccess,
+    user_id: &str,
+) -> Result<Vec<UserSession>, String> {
+    let path = user_sessions_path(user_id)?;
+    auth_get_json(session, &path)
+}
+
+fn revoke_user_session_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to revoke a session.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/sessions/revoke",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn revoke_user_session(
+    session: &LoginSuccess,
+    user_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let trimmed_session_id = session_id.trim();
+    if trimmed_session_id.is_empty() {
+        return Err("Session ID is required to revoke a session.".to_string());
+    }
+    let path = revoke_user_session_path(user_id)?;
+    let _: serde_json::Value = auth_post_json(
+        session,
+        &path,
+        &RevokeSessionRequest {
+            session_id: trimmed_session_id.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UserAudit {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra_info: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ip_address: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub session_id: String,
+}
+
+fn user_audits_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to fetch access history.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/audits",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn fetch_user_audits(session: &LoginSuccess, user_id: &str) -> Result<Vec<UserAudit>, String> {
+    let path = user_audits_path(user_id)?;
+    auth_get_json(session, &path)
+}
+
+pub(crate) fn build_profile_image_multipart_body(
+    boundary: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+pub fn upload_user_profile_image(
+    session: &LoginSuccess,
+    user_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to upload a profile picture.".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("Selected image file is empty.".to_string());
+    }
+    let token = require_token(session)?;
+    let boundary = format!(
+        "----MattermostProfileImageBoundary{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let body = build_profile_image_multipart_body(&boundary, filename, bytes);
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+    let agent = build_agent();
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send(&body[..])
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    let _: serde_json::Value = parse_json_response(response)?;
+    Ok(())
+}
+
+pub fn delete_user_profile_image(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to remove a profile picture.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let path = format!("/api/v4/users/{encoded_id}/image");
+    let _: serde_json::Value = auth_delete_json(session, &path)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UpdateUserActiveRequest {
     pub active: bool,
@@ -1397,6 +1919,78 @@ pub fn fetch_user_statuses(
         all_statuses.extend(statuses);
     }
     Ok(all_statuses)
+}
+
+pub fn update_user_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &str,
+    dnd_end_time: Option<i64>,
+) -> Result<UserStatus, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to update user status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let path = format!("/api/v4/users/{encoded_id}/status");
+    let body = UpdateUserStatusRequest::new(trimmed_id, status, dnd_end_time);
+    auth_put_json(session, &path, &body)
+}
+
+pub fn custom_status_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required for custom status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    Ok(format!("/api/v4/users/{encoded_id}/status/custom"))
+}
+
+pub fn recent_custom_status_delete_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to remove a recent custom status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    Ok(format!(
+        "/api/v4/users/{encoded_id}/status/custom/recent/delete"
+    ))
+}
+
+pub fn update_custom_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &CustomStatus,
+) -> Result<(), String> {
+    let path = custom_status_path(user_id)?;
+    let resp: StatusOkResponse = auth_put_json(session, &path, status)?;
+    let _ = resp.status;
+    Ok(())
+}
+
+pub fn unset_custom_status(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    let path = custom_status_path(user_id)?;
+    let resp: StatusOkResponse = auth_delete_json(session, &path)?;
+    let _ = resp.status;
+    Ok(())
+}
+
+pub fn remove_recent_custom_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &CustomStatus,
+) -> Result<(), String> {
+    let path = recent_custom_status_delete_path(user_id)?;
+    let resp: StatusOkResponse = auth_post_json(session, &path, status)?;
+    let _ = resp.status;
+    Ok(())
+}
+
+pub fn logout_user(session: &LoginSuccess) -> Result<(), String> {
+    let resp: StatusOkResponse =
+        auth_post_json(session, "/api/v4/users/logout", &serde_json::json!({}))?;
+    let _ = resp.status;
+    Ok(())
 }
 
 pub fn fetch_users_by_ids(
@@ -1919,19 +2513,21 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         None => None,
     };
 
-    let own_status = sidebar
+    let mut own_status = sidebar
         .as_ref()
-        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned())
-        .or_else(|| {
-            fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
-                .ok()
-                .and_then(|statuses| {
-                    statuses
-                        .into_iter()
-                        .find(|st| st.user_id == session.user.id)
-                        .map(|st| st.status)
-                })
-        });
+        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned());
+    let mut own_dnd_end_time = None;
+    if (own_status.is_none() || own_status.as_deref() == Some("dnd"))
+        && let Ok(statuses) = fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
+        && let Some(st) = statuses
+            .into_iter()
+            .find(|st| st.user_id == session.user.id)
+    {
+        if st.status == "dnd" {
+            own_dnd_end_time = Some(st.dnd_end_time);
+        }
+        own_status = Some(st.status);
+    }
 
     Ok(WorkspaceLoadResult {
         teams,
@@ -1941,6 +2537,7 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         client_license,
         sidebar,
         own_status,
+        own_dnd_end_time,
     })
 }
 
@@ -1967,6 +2564,13 @@ pub(crate) fn find_preference<'a>(
         .iter()
         .find(|p| p.category == category && p.name == name)
         .map(|p| p.value.as_str())
+}
+
+pub(crate) fn has_auto_reset_manual_status(preferences: &[Preference], user_id: &str) -> bool {
+    matches!(
+        find_preference(preferences, CATEGORY_AUTO_RESET_MANUAL_STATUS, user_id),
+        Some(value) if !value.trim().is_empty() && !value.eq_ignore_ascii_case("false")
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5154,5 +5758,375 @@ mod tests {
         assert_eq!(post_list.posts["p-newest"].message, "Newest saved note");
         assert_eq!(post_list.posts["p-older"].message, "Older saved note");
         assert!(post_list.matches.is_empty());
+    }
+
+    #[test]
+    fn update_user_status_request_serializes_without_dnd_end_time_when_none() {
+        let req = UpdateUserStatusRequest::new("u-1", "dnd", None);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["user_id"], "u-1");
+        assert_eq!(json["status"], "dnd");
+        assert_eq!(json["manual"], true);
+        assert!(json.get("dnd_end_time").is_none());
+
+        let timed = UpdateUserStatusRequest::new("u-1", "dnd", Some(1700003600));
+        let timed_json = serde_json::to_value(&timed).unwrap();
+        assert_eq!(timed_json["dnd_end_time"], 1700003600);
+
+        let clear = UpdateUserStatusRequest::new("u-1", "dnd", Some(0));
+        let clear_json = serde_json::to_value(&clear).unwrap();
+        assert_eq!(clear_json["dnd_end_time"], 0);
+    }
+
+    #[test]
+    fn auto_reset_manual_status_preference_helper_detects_saved_preference() {
+        let mut prefs = Vec::new();
+        assert!(!has_auto_reset_manual_status(&prefs, "u-1"));
+
+        prefs.push(Preference::auto_reset_manual_status("u-1"));
+        assert_eq!(prefs[0].category, CATEGORY_AUTO_RESET_MANUAL_STATUS);
+        assert_eq!(prefs[0].name, "u-1");
+        assert_eq!(prefs[0].value, PREFERENCE_VALUE_TRUE);
+        assert!(has_auto_reset_manual_status(&prefs, "u-1"));
+        assert!(!has_auto_reset_manual_status(&prefs, "u-2"));
+    }
+
+    #[test]
+    fn user_status_response_deserializes_with_optional_fields() {
+        let raw = r#"{
+            "user_id": "u-1",
+            "status": "dnd",
+            "manual": true,
+            "dnd_end_time": 1700003600,
+            "last_activity_at": 1700000000000
+        }"#;
+        let parsed: UserStatus = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.user_id, "u-1");
+        assert_eq!(parsed.status, "dnd");
+        assert!(parsed.manual);
+        assert_eq!(parsed.dnd_end_time, 1700003600);
+    }
+
+    #[test]
+    fn logout_response_parses_ok_and_rejects_invalid_json() {
+        let ok = parse_logout_response(r#"{"status":"OK"}"#);
+        assert!(ok.is_ok());
+
+        let err = parse_logout_response("not-json");
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn custom_status_config_gating_user_props_and_recent_list_parsing() {
+        let cfg: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableCustomUserStatuses":"true"}"#).unwrap();
+        assert!(cfg.is_custom_status_enabled());
+
+        let disabled_cfg: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableCustomUserStatuses":"false"}"#).unwrap();
+        assert!(!disabled_cfg.is_custom_status_enabled());
+        assert!(!ServerClientConfig::default().is_custom_status_enabled());
+
+        let now: jiff::Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
+        let active_user: MattermostUser = serde_json::from_str(
+            r#"{
+                "id": "u-1",
+                "username": "alice",
+                "props": {
+                    "customStatus": "{\"emoji\":\"calendar\",\"text\":\"In a meeting\",\"duration\":\"one_hour\",\"expires_at\":\"2026-12-22T11:00:00Z\"}"
+                }
+            }"#,
+        )
+        .unwrap();
+        let parsed = parse_custom_status_from_user(&active_user, now).unwrap();
+        assert_eq!(parsed.emoji, "calendar");
+        assert_eq!(parsed.text, "In a meeting");
+        assert_eq!(parsed.duration.as_deref(), Some("one_hour"));
+
+        let expired_user: MattermostUser = serde_json::from_str(
+            r#"{
+                "id": "u-1",
+                "username": "alice",
+                "props": {
+                    "customStatus": "{\"emoji\":\"calendar\",\"text\":\"In a meeting\",\"duration\":\"one_hour\",\"expires_at\":\"2026-12-22T09:59:59Z\"}"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(parse_custom_status_from_user(&expired_user, now).is_none());
+
+        let prefs = vec![Preference {
+            user_id: "u-1".to_string(),
+            category: CUSTOM_STATUS_PREF_CATEGORY.to_string(),
+            name: RECENT_CUSTOM_STATUSES_PREF_NAME.to_string(),
+            value: serde_json::to_string(&vec![
+                CustomStatus::new("1", "One", None, None),
+                CustomStatus::new("2", "Two", None, None),
+                CustomStatus::new("3", "Three", None, None),
+                CustomStatus::new("4", "Four", None, None),
+                CustomStatus::new("5", "Five", None, None),
+                CustomStatus::new("6", "Six", None, None),
+            ])
+            .unwrap(),
+        }];
+        let recents = parse_recent_custom_statuses(&prefs);
+        assert_eq!(recents.len(), 5);
+        assert_eq!(recents[0].text, "One");
+        assert_eq!(recents[4].text, "Five");
+    }
+
+    #[test]
+    fn custom_status_endpoint_paths_and_payload_serialization() {
+        assert_eq!(
+            custom_status_path("user-9").unwrap(),
+            "/api/v4/users/user-9/status/custom"
+        );
+        assert_eq!(
+            recent_custom_status_delete_path("user-9").unwrap(),
+            "/api/v4/users/user-9/status/custom/recent/delete"
+        );
+        assert_eq!(
+            custom_status_path(" user/9 ").unwrap(),
+            "/api/v4/users/user%2F9/status/custom"
+        );
+        assert_eq!(
+            recent_custom_status_delete_path(" user/9 ").unwrap(),
+            "/api/v4/users/user%2F9/status/custom/recent/delete"
+        );
+        assert!(custom_status_path("   ").is_err());
+        assert!(recent_custom_status_delete_path("").is_err());
+
+        let no_expiry =
+            CustomStatus::new("speech_balloon", "Heads down", Some(String::new()), None);
+        let no_expiry_json = serde_json::to_value(&no_expiry).unwrap();
+        assert_eq!(no_expiry_json["emoji"], "speech_balloon");
+        assert_eq!(no_expiry_json["text"], "Heads down");
+        assert_eq!(no_expiry_json["duration"], "");
+        assert!(no_expiry_json.get("expires_at").is_none());
+
+        let timed = CustomStatus::new(
+            "calendar",
+            "In a meeting",
+            Some("one_hour".to_string()),
+            Some("2026-12-22T11:00:00Z".to_string()),
+        );
+        let timed_json = serde_json::to_value(&timed).unwrap();
+        assert_eq!(timed_json["duration"], "one_hour");
+        assert_eq!(timed_json["expires_at"], "2026-12-22T11:00:00Z");
+    }
+
+    #[test]
+    fn server_client_config_deserializes_profile_lock_flags() {
+        let raw = r#"{
+            "LdapFirstNameAttributeSet": "true",
+            "LdapLastNameAttributeSet": "false",
+            "LdapNicknameAttributeSet": "true",
+            "LdapPositionAttributeSet": "true",
+            "LdapEmailAttributeSet": "true",
+            "LdapUsernameAttributeSet": "true",
+            "LdapPictureAttributeSet": "true",
+            "SamlFirstNameAttributeSet": "true",
+            "SamlLastNameAttributeSet": "true",
+            "SamlNicknameAttributeSet": "false",
+            "SamlPositionAttributeSet": "false",
+            "SamlEmailAttributeSet": "true",
+            "SamlUsernameAttributeSet": "true",
+            "MaxFileSize": "52428800"
+        }"#;
+        let cfg: ServerClientConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.ldap_first_name_attribute_set, "true");
+        assert_eq!(cfg.ldap_last_name_attribute_set, "false");
+        assert_eq!(cfg.ldap_nickname_attribute_set, "true");
+        assert_eq!(cfg.ldap_position_attribute_set, "true");
+        assert_eq!(cfg.ldap_email_attribute_set, "true");
+        assert_eq!(cfg.ldap_username_attribute_set, "true");
+        assert_eq!(cfg.ldap_picture_attribute_set, "true");
+        assert_eq!(cfg.saml_first_name_attribute_set, "true");
+        assert_eq!(cfg.saml_last_name_attribute_set, "true");
+        assert_eq!(cfg.saml_nickname_attribute_set, "false");
+        assert_eq!(cfg.saml_position_attribute_set, "false");
+        assert_eq!(cfg.saml_email_attribute_set, "true");
+        assert_eq!(cfg.saml_username_attribute_set, "true");
+        assert_eq!(cfg.max_file_size, "52428800");
+    }
+
+    #[test]
+    fn update_user_profile_request_omits_none_fields() {
+        let req = UpdateUserProfileRequest {
+            first_name: Some("Ada".to_string()),
+            last_name: Some("Lovelace".to_string()),
+            username: None,
+            nickname: Some("ada".to_string()),
+            position: None,
+            email: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["first_name"], "Ada");
+        assert_eq!(json["last_name"], "Lovelace");
+        assert_eq!(json["nickname"], "ada");
+        assert!(json.get("username").is_none());
+        assert!(json.get("position").is_none());
+        assert!(json.get("email").is_none());
+    }
+
+    #[test]
+    fn build_profile_image_multipart_body_uses_image_field() {
+        let body = build_profile_image_multipart_body("bound123", "avatar.png", b"PNGDATA");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--bound123\r\n"));
+        assert!(
+            text.contains(
+                "Content-Disposition: form-data; name=\"image\"; filename=\"avatar.png\""
+            )
+        );
+        assert!(text.contains("PNGDATA"));
+        assert!(text.ends_with("--bound123--\r\n"));
+    }
+
+    #[test]
+    fn profile_image_helpers_reject_empty_inputs() {
+        let session = LoginSuccess {
+            server_url: "https://chat.example.com".to_string(),
+            token: Some("tok".to_string()),
+            user: MattermostUser::default(),
+        };
+        assert!(upload_user_profile_image(&session, "   ", "a.png", b"123").is_err());
+        assert!(upload_user_profile_image(&session, "u1", "a.png", b"").is_err());
+        assert!(delete_user_profile_image(&session, "  ").is_err());
+    }
+
+    #[test]
+    fn server_client_config_parses_password_rules() {
+        let raw = serde_json::json!({
+            "PasswordMinimumLength": "10",
+            "PasswordMaximumLength": "64",
+            "PasswordRequireLowercase": "true",
+            "PasswordRequireUppercase": "true",
+            "PasswordRequireNumber": "true",
+            "PasswordRequireSymbol": "false"
+        });
+        let cfg: ServerClientConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(cfg.password_minimum_length, "10");
+        assert_eq!(cfg.password_maximum_length, "64");
+        assert_eq!(cfg.password_require_lowercase, "true");
+        assert_eq!(cfg.password_require_uppercase, "true");
+        assert_eq!(cfg.password_require_number, "true");
+        assert_eq!(cfg.password_require_symbol, "false");
+    }
+
+    #[test]
+    fn update_password_request_serializes_and_redacts_debug() {
+        let req = UpdatePasswordRequest {
+            current_password: "old-secret-password".to_string(),
+            new_password: "New-Secret-Password1!".to_string(),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["current_password"], "old-secret-password");
+        assert_eq!(json["new_password"], "New-Secret-Password1!");
+
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("old-secret-password"));
+        assert!(!debug_str.contains("New-Secret-Password1!"));
+        assert!(debug_str.contains("REDACTED"));
+    }
+
+    #[test]
+    fn user_session_and_audit_deserialize_without_exposing_token() {
+        let sessions_json = serde_json::json!([
+            {
+                "id": "sess-1",
+                "token": "secret-session-token-do-not-leak",
+                "create_at": 1700000000000_i64,
+                "expires_at": 1702592000000_i64,
+                "last_activity_at": 1700001234000_i64,
+                "user_id": "u1",
+                "device_id": "",
+                "roles": "system_user",
+                "is_oauth": false,
+                "props": {
+                    "os": "Linux",
+                    "platform": "Linux",
+                    "browser": "Desktop App",
+                    "ip": "192.168.1.10"
+                }
+            }
+        ]);
+        let sessions: Vec<UserSession> = serde_json::from_value(sessions_json).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "sess-1");
+        assert_eq!(sessions[0].last_activity_at, 1700001234000);
+        assert_eq!(
+            sessions[0].props.get("ip").and_then(|v| v.as_str()),
+            Some("192.168.1.10")
+        );
+        let session_debug = format!("{:?}", sessions[0]);
+        assert!(!session_debug.contains("secret-session-token-do-not-leak"));
+
+        let audits_json = serde_json::json!([
+            {
+                "id": "aud-1",
+                "create_at": 1700001234000_i64,
+                "user_id": "u1",
+                "action": "/api/v4/users/login",
+                "extra_info": "success",
+                "ip_address": "192.168.1.10",
+                "session_id": "sess-1"
+            }
+        ]);
+        let audits: Vec<UserAudit> = serde_json::from_value(audits_json).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].id, "aud-1");
+        assert_eq!(audits[0].action, "/api/v4/users/login");
+        assert_eq!(audits[0].ip_address, "192.168.1.10");
+        assert_eq!(audits[0].extra_info, "success");
+    }
+
+    #[test]
+    fn security_api_helpers_reject_empty_inputs() {
+        let session = LoginSuccess {
+            server_url: "https://chat.example.com".to_string(),
+            token: Some("tok".to_string()),
+            user: MattermostUser::default(),
+        };
+        let pw_req = UpdatePasswordRequest {
+            current_password: "old".to_string(),
+            new_password: "new".to_string(),
+        };
+        assert!(update_user_password(&session, "  ", &pw_req).is_err());
+        assert!(
+            update_user_password(
+                &session,
+                "u1",
+                &UpdatePasswordRequest {
+                    current_password: "old".to_string(),
+                    new_password: "".to_string(),
+                }
+            )
+            .is_err()
+        );
+        assert!(fetch_user_sessions(&session, " ").is_err());
+        assert!(revoke_user_session(&session, " ", "s1").is_err());
+        assert!(revoke_user_session(&session, "u1", "").is_err());
+        assert!(fetch_user_audits(&session, "").is_err());
+    }
+
+    #[test]
+    fn security_api_paths_percent_encode_user_id_and_match_v4_routes() {
+        assert_eq!(
+            user_password_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/password"
+        );
+        assert_eq!(
+            user_sessions_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/sessions"
+        );
+        assert_eq!(
+            revoke_user_session_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/sessions/revoke"
+        );
+        assert_eq!(
+            user_audits_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/audits"
+        );
     }
 }

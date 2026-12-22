@@ -226,40 +226,21 @@ fn render_sidebar_header(
                 ),
         )
         .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("sidebar-refresh-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                        .child(icon(AssetIconName::RefreshCw, 14., rgba(SIDEBAR_TEXT), cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_sidebar(cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("sidebar-header-signout-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                        .child(icon(AssetIconName::LogOut, 14., rgba(SIDEBAR_TEXT), cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.sign_out(window, cx);
-                        })),
-                ),
+            div().h_flex().items_center().gap_1().child(
+                div()
+                    .id("sidebar-refresh-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
+                    .child(icon(AssetIconName::RefreshCw, 14., rgba(SIDEBAR_TEXT), cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_sidebar(cx);
+                    })),
+            ),
         )
 }
 
@@ -720,105 +701,6 @@ fn render_section(
         )
 }
 
-fn render_sidebar_footer(
-    app: &LoginApp,
-    session: &LoginSuccess,
-    cx: &mut Context<LoginApp>,
-) -> impl IntoElement {
-    let status = app
-        .sidebar_data
-        .as_ref()
-        .and_then(|d| d.statuses_by_user_id.get(&session.user.id))
-        .map(String::as_str)
-        .unwrap_or("online");
-
-    div()
-        .h_flex()
-        .w_full()
-        .px_3()
-        .py_2p5()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .bg(rgb(SIDEBAR_HEADER_BG))
-        .border_t_1()
-        .border_color(rgba(SIDEBAR_DIVIDER))
-        .child(
-            div()
-                .h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded_full()
-                        .bg(rgba(0xffffff24))
-                        .flex_shrink_0()
-                        .child(match app.avatar_image(&session.user.id) {
-                            Some(image) => render_avatar_image(image),
-                            None => Label::new(session.user.initials())
-                                .text_xs()
-                                .font_bold()
-                                .text_color(rgb(SIDEBAR_TEXT_BRIGHT))
-                                .into_any_element(),
-                        })
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(-1.))
-                                .bottom(px(-1.))
-                                .size(px(8.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(SIDEBAR_HEADER_BG))
-                                .bg(status_color(status)),
-                        ),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Label::new(session.user.display_name())
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(rgb(SIDEBAR_TEXT_BRIGHT)),
-                        )
-                        .child(
-                            Label::new(format!("@{}", session.user.username))
-                                .text_xs()
-                                .text_color(rgba(SIDEBAR_TEXT_MUTED)),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("sidebar-footer-signout")
-                .px_2()
-                .py_1()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .bg(rgba(0xffffff14))
-                .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                .child(
-                    Label::new("Sign Out")
-                        .text_xs()
-                        .font_medium()
-                        .text_color(rgb(SIDEBAR_TEXT_BRIGHT)),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.sign_out(window, cx);
-                })),
-        )
-}
-
 fn render_sidebar(
     app: &LoginApp,
     session: &LoginSuccess,
@@ -912,7 +794,6 @@ fn render_sidebar(
                 })
                 .children(section_elements),
         )
-        .child(render_sidebar_footer(app, session, cx))
 }
 
 pub fn render_workspace(

@@ -77,3 +77,21 @@ _Avoid_: Mentions tab, `@` filter, trigger word results
 **Saved Messages**:
 The **Right-Hand Sidebar** view listing messages the user has bookmarked for later reference, synced per user across sessions.
 _Avoid_: Flagged posts, bookmarks, starred messages
+
+### Account & Presence
+
+**Account Menu**:
+The popover menu opened from the user's avatar in the top-right global navigation bar for **Presence Status**, **Custom Status**, **Profile**, and signing out.
+_Avoid_: Profile dropdown, user menu
+
+**Profile**:
+The modal for viewing and editing a user's own identity and security details, separate from **User Settings**.
+_Avoid_: Account settings, user settings
+
+**Presence Status**:
+The user's availability state (`Online`, `Away`, `Do Not Disturb`, `Offline`, or `Out of Office`) shown on their avatar and synced across the workspace.
+_Avoid_: Availability, online status
+
+**Custom Status**:
+An optional user-authored emoji and short text message with an optional expiration time, displayed alongside their name and **Presence Status**.
+_Avoid_: Status message, bio

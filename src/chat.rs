@@ -524,6 +524,12 @@ pub fn emoji_display(name: &str) -> String {
         "sob" => "😭".to_string(),
         "angry" => "😠".to_string(),
         "partying_face" => "🥳".to_string(),
+        "speech_balloon" => "💬".to_string(),
+        "calendar" => "📅".to_string(),
+        "hamburger" => "🍔".to_string(),
+        "sneezing_face" => "🤧".to_string(),
+        "house" => "🏠".to_string(),
+        "palm_tree" => "🌴".to_string(),
         other => format!(":{other}:"),
     }
 }

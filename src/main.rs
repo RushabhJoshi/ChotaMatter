@@ -1,9 +1,12 @@
+mod account;
 mod chat;
 mod composer;
+mod custom_status;
 mod icons;
 mod keywords;
 mod mattermost;
 mod notifications;
+mod profile;
 mod search;
 mod session_store;
 mod settings;
@@ -122,11 +125,30 @@ pub(crate) struct LoginApp {
     pub(crate) auto_responder_message_input: Entity<InputState>,
     pub(crate) mention_keywords_input: Entity<InputState>,
     pub(crate) highlight_keywords_input: Entity<InputState>,
+    pub(crate) profile_first_name_input: Entity<InputState>,
+    pub(crate) profile_last_name_input: Entity<InputState>,
+    pub(crate) profile_username_input: Entity<InputState>,
+    pub(crate) profile_nickname_input: Entity<InputState>,
+    pub(crate) profile_position_input: Entity<InputState>,
+    pub(crate) profile_email_input: Entity<InputState>,
+    pub(crate) profile_current_password_input: Entity<InputState>,
+    pub(crate) profile_new_password_input: Entity<InputState>,
+    pub(crate) profile_confirm_password_input: Entity<InputState>,
+    pub(crate) profile_modal: Option<profile::ProfileModalState>,
+    pub(crate) dnd_custom_date_input: Entity<InputState>,
+    pub(crate) dnd_custom_time_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
+    pub(crate) account_menu: account::AccountMenuState,
+    pub(crate) custom_status_modal: Option<custom_status::CustomStatusModalState>,
+    pub(crate) custom_status_text_input: Entity<InputState>,
+    pub(crate) custom_status_emoji_query_input: Entity<InputState>,
+    pub(crate) custom_status_date_input: Entity<InputState>,
+    pub(crate) custom_status_time_input: Entity<InputState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
     pub(crate) own_status: Option<String>,
+    pub(crate) own_dnd_end_time: Option<i64>,
     window_is_active: bool,
     notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
     websocket_handle: Option<websocket::WebSocketClientHandle>,
@@ -171,6 +193,43 @@ impl LoginApp {
         let highlight_keywords_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
         });
+        let custom_status_text_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("What's your status?"));
+        let custom_status_emoji_query_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji..."));
+        let custom_status_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        let custom_status_time_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
+        let profile_first_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("First name"));
+        let profile_last_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Last name"));
+        let profile_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let profile_nickname_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Nickname"));
+        let profile_position_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Position"));
+        let profile_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Email"));
+        let profile_current_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Current password")
+                .masked(true)
+        });
+        let profile_new_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New password")
+                .masked(true)
+        });
+        let profile_confirm_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Confirm new password")
+                .masked(true)
+        });
+        let dnd_custom_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        let dnd_custom_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -227,6 +286,67 @@ impl LoginApp {
                 &auto_responder_message_input,
                 window,
                 Self::on_auto_responder_message_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_text_input,
+                window,
+                Self::on_custom_status_text_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_emoji_query_input,
+                window,
+                Self::on_custom_status_emoji_query_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_date_input,
+                window,
+                Self::on_custom_status_date_event,
+            ),
+            cx.subscribe_in(
+                &custom_status_time_input,
+                window,
+                Self::on_custom_status_time_event,
+            ),
+            cx.subscribe_in(
+                &profile_first_name_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_last_name_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_username_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_nickname_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_position_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(&profile_email_input, window, Self::on_profile_input_event),
+            cx.subscribe_in(
+                &profile_current_password_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_new_password_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_confirm_password_input,
+                window,
+                Self::on_profile_input_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
@@ -322,11 +442,30 @@ impl LoginApp {
             auto_responder_message_input,
             mention_keywords_input,
             highlight_keywords_input,
+            profile_first_name_input,
+            profile_last_name_input,
+            profile_username_input,
+            profile_nickname_input,
+            profile_position_input,
+            profile_email_input,
+            profile_current_password_input,
+            profile_new_password_input,
+            profile_confirm_password_input,
+            profile_modal: None,
+            dnd_custom_date_input,
+            dnd_custom_time_input,
             user_settings_modal: None,
+            account_menu: account::AccountMenuState::default(),
+            custom_status_modal: None,
+            custom_status_text_input,
+            custom_status_emoji_query_input,
+            custom_status_date_input,
+            custom_status_time_input,
             search,
             toast_message: None,
             toast_seq: 0,
             own_status: None,
+            own_dnd_end_time: None,
             window_is_active: window.is_window_active(),
             notification_click_tx,
             websocket_handle: None,
@@ -467,7 +606,14 @@ impl LoginApp {
                     .sidebar_data
                     .as_mut()
                     .map(|s| &mut s.statuses_by_user_id);
-                apply_status_change(own_user_id, &mut self.own_status, statuses, user_id, status)
+                apply_status_change(
+                    own_user_id,
+                    &mut self.own_status,
+                    &mut self.own_dnd_end_time,
+                    statuses,
+                    user_id,
+                    status,
+                )
             }
             websocket::WebSocketEvent::UserUpdated(user) => {
                 self.apply_updated_user(user);
@@ -1425,6 +1571,11 @@ impl LoginApp {
                         this.server_client_config = workspace.server_client_config;
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
+                        this.own_dnd_end_time = if this.own_status.as_deref() == Some("dnd") {
+                            workspace.own_dnd_end_time.or(this.own_dnd_end_time)
+                        } else {
+                            None
+                        };
                         this.sidebar_error = None;
                         if let Some(sidebar) = &workspace.sidebar {
                             this.merge_users(
@@ -2687,6 +2838,128 @@ impl LoginApp {
         }
     }
 
+    fn on_custom_status_text_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            let raw = state.read(cx).value().to_string();
+            let truncated = custom_status::truncate_to_char_limit(
+                &raw,
+                custom_status::CUSTOM_STATUS_TEXT_LIMIT,
+            );
+            if truncated != raw {
+                state.update(cx, |input, cx| {
+                    input.set_value(truncated.clone(), window, cx);
+                });
+            }
+            modal.set_text(&truncated);
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_emoji_query_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.emoji_query = state.read(cx).value().to_string();
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_date_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.custom_date = state.read(cx).value().to_string();
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    fn on_custom_status_time_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(modal) = self.custom_status_modal.as_mut()
+        {
+            modal.custom_time = state.read(cx).value().to_string();
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    fn on_profile_input_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            let is_password_editor = self.profile_modal.as_ref().is_some_and(|m| {
+                m.active_tab == profile::ProfileTab::Security
+                    && m.expanded_security_section == Some(profile::SecuritySection::Password)
+            });
+            if is_password_editor
+                && (state == &self.profile_current_password_input
+                    || state == &self.profile_new_password_input
+                    || state == &self.profile_confirm_password_input)
+            {
+                self.save_password_change(window, cx);
+            }
+            return;
+        }
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        let value = state.read(cx).value().to_string();
+        if state == &self.profile_first_name_input {
+            modal.draft.first_name = value;
+        } else if state == &self.profile_last_name_input {
+            modal.draft.last_name = value;
+        } else if state == &self.profile_username_input {
+            modal.draft.username = value;
+        } else if state == &self.profile_nickname_input {
+            modal.draft.nickname = value;
+        } else if state == &self.profile_position_input {
+            modal.draft.position = value;
+        } else if state == &self.profile_email_input {
+            modal.draft.email = value;
+        } else if state == &self.profile_current_password_input {
+            modal.password_draft.current_password = value;
+        } else if state == &self.profile_new_password_input {
+            modal.password_draft.new_password = value;
+        } else if state == &self.profile_confirm_password_input {
+            modal.password_draft.confirm_password = value;
+        }
+        cx.notify();
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -3226,17 +3499,518 @@ impl LoginApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_account_menu(&mut self, cx: &mut Context<Self>) {
+        self.account_menu.toggle();
+        cx.notify();
+    }
+
+    pub(crate) fn close_account_menu(&mut self, cx: &mut Context<Self>) {
+        if self.account_menu.is_open {
+            self.account_menu.close();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn current_zoned_now(&self) -> jiff::ZonedDateTime {
+        let tz = self.display_settings().timezone;
+        jiff::Timestamp::now().to_zoned_datetime(tz)
+    }
+
+    pub(crate) fn active_custom_status(&self) -> Option<mattermost::CustomStatus> {
+        let session = self.session.as_ref()?;
+        mattermost::parse_custom_status_from_user(&session.user, jiff::Timestamp::now())
+    }
+
+    pub(crate) fn open_custom_status_modal(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.server_client_config.is_custom_status_enabled() {
+            return;
+        }
+        self.account_menu.close();
+        let now = self.current_zoned_now();
+        let active = self.active_custom_status();
+        let modal = custom_status::CustomStatusModalState::open(active.as_ref(), &now);
+        let text_val = modal.text.clone();
+        let date_val = modal.custom_date.clone();
+        let time_val = modal.custom_time.clone();
+        self.custom_status_modal = Some(modal);
+
+        if let Some(window) = window {
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(text_val, window, cx);
+                input.focus(window, cx);
+            });
+            self.custom_status_emoji_query_input
+                .update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
+            self.custom_status_date_input.update(cx, |input, cx| {
+                input.set_value(date_val, window, cx);
+            });
+            self.custom_status_time_input.update(cx, |input, cx| {
+                input.set_value(time_val, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_custom_status_modal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .custom_status_modal
+            .as_ref()
+            .is_some_and(|m| !m.is_saving)
+        {
+            self.custom_status_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_custom_status_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.clear_input();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_custom_status_preset(
+        &mut self,
+        preset: &custom_status::CustomStatusPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.select_preset(preset);
+            let next_text = modal.text.clone();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_recent_custom_status(
+        &mut self,
+        status: &mattermost::CustomStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            modal.select_recent(status);
+            let next_text = modal.text.clone();
+            self.custom_status_text_input.update(cx, |input, cx| {
+                input.set_value(next_text, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_custom_status(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let now = self.current_zoned_now();
+        let payload = {
+            let Some(modal) = self.custom_status_modal.as_mut() else {
+                return;
+            };
+            if modal.is_saving {
+                return;
+            }
+            match modal.build_payload(&now) {
+                Ok(payload) => {
+                    modal.is_saving = true;
+                    modal.error = None;
+                    payload
+                }
+                Err(err) => {
+                    modal.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        cx.notify();
+
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let payload_for_req = payload.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::update_custom_status(&session, &user_id, &payload_for_req)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) = this.session.as_mut()
+                            && let Ok(encoded) = serde_json::to_string(&payload)
+                        {
+                            sess.user.props.insert("customStatus".to_string(), encoded);
+                        }
+                        this.custom_status_modal = None;
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.custom_status_modal.as_mut() {
+                            modal.is_saving = false;
+                            modal.error = Some(err.clone());
+                        }
+                        this.show_toast(format!("Failed to set custom status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_custom_status(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.account_menu.close();
+        if let Some(modal) = self.custom_status_modal.as_mut() {
+            if modal.is_saving {
+                return;
+            }
+            modal.is_saving = true;
+            modal.error = None;
+        }
+        cx.notify();
+
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::unset_custom_status(&session, &user_id) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(sess) = this.session.as_mut() {
+                            sess.user.props.remove("customStatus");
+                        }
+                        this.custom_status_modal = None;
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.custom_status_modal.as_mut() {
+                            modal.is_saving = false;
+                            modal.error = Some(err.clone());
+                        }
+                        this.show_toast(format!("Failed to clear custom status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_recent_custom_status(
+        &mut self,
+        target: mattermost::CustomStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let target_for_req = target.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::remove_recent_custom_status(&session, &user_id, &target_for_req)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        let mut recents =
+                            mattermost::parse_recent_custom_statuses(&this.preferences);
+                        recents.retain(|r| r != &target);
+                        if let Ok(encoded) = serde_json::to_string(&recents) {
+                            if let Some(pref) = this.preferences.iter_mut().find(|p| {
+                                p.category == mattermost::CUSTOM_STATUS_PREF_CATEGORY
+                                    && p.name == mattermost::RECENT_CUSTOM_STATUSES_PREF_NAME
+                            }) {
+                                pref.value = encoded;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("Failed to remove recent status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_own_presence_status(
+        &mut self,
+        status: account::PresenceStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_own_presence_status_with_dnd(status, None, cx);
+    }
+
+    pub(crate) fn set_dnd_with_duration(
+        &mut self,
+        duration: account::DndDuration,
+        cx: &mut Context<Self>,
+    ) {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        let end_time = account::compute_dnd_end_time(duration, now_secs, &tz);
+        self.set_own_presence_status_with_dnd(
+            account::PresenceStatus::DoNotDisturb,
+            Some(end_time),
+            cx,
+        );
+    }
+
+    pub(crate) fn open_dnd_custom_time_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        let (date_str, time_str) = account::default_custom_dnd_date_time(now_secs, &tz);
+        self.dnd_custom_date_input.update(cx, |state, cx| {
+            state.set_value(date_str, window, cx);
+        });
+        self.dnd_custom_time_input.update(cx, |state, cx| {
+            state.set_value(time_str, window, cx);
+        });
+        self.account_menu.open_dnd_custom_modal();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_dnd_custom_time(&mut self, cx: &mut Context<Self>) {
+        let date_str = self.dnd_custom_date_input.read(cx).value().to_string();
+        let time_str = self.dnd_custom_time_input.read(cx).value().to_string();
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        match account::parse_and_validate_custom_dnd_datetime(&date_str, &time_str, now_secs, &tz) {
+            Ok(end_time) => {
+                self.set_own_presence_status_with_dnd(
+                    account::PresenceStatus::DoNotDisturb,
+                    Some(end_time),
+                    cx,
+                );
+            }
+            Err(err) => {
+                if let Some(modal) = self.account_menu.dnd_custom_modal.as_mut() {
+                    modal.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn confirm_ooo_reset_modal(&mut self, cx: &mut Context<Self>) {
+        let Some((target, dnd_end_time, dont_ask_again)) = self.account_menu.confirm_ooo_reset()
+        else {
+            return;
+        };
+        self.execute_status_update(target, dnd_end_time, true, dont_ask_again, cx);
+    }
+
+    fn set_own_presence_status_with_dnd(
+        &mut self,
+        status: account::PresenceStatus,
+        dnd_end_time: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let current_status =
+            account::PresenceStatus::from_str_or_offline(self.own_status.as_deref());
+        let has_auto_reset =
+            mattermost::has_auto_reset_manual_status(&self.preferences, &session.user.id);
+        match self.account_menu.request_status_change(
+            current_status,
+            status,
+            dnd_end_time,
+            has_auto_reset,
+        ) {
+            account::StatusChangeAction::Ignored => {}
+            account::StatusChangeAction::PromptOooReset => {
+                cx.notify();
+            }
+            account::StatusChangeAction::Apply {
+                status,
+                dnd_end_time,
+                disable_auto_responder,
+            } => {
+                self.execute_status_update(status, dnd_end_time, disable_auto_responder, false, cx);
+            }
+        }
+    }
+
+    fn execute_status_update(
+        &mut self,
+        status: account::PresenceStatus,
+        dnd_end_time: Option<i64>,
+        disable_auto_responder: bool,
+        save_auto_reset_pref: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let user_id = session.user.id.clone();
+        let statuses = self
+            .sidebar_data
+            .as_mut()
+            .map(|s| &mut s.statuses_by_user_id);
+        if !self
+            .account_menu
+            .begin_status_update(&user_id, status, &mut self.own_status, statuses)
+        {
+            return;
+        }
+        let prev_dnd_end_time = self.own_dnd_end_time;
+        self.own_dnd_end_time = if status == account::PresenceStatus::DoNotDisturb {
+            dnd_end_time
+        } else {
+            None
+        };
+        cx.notify();
+
+        let status_str = status.as_str().to_string();
+        cx.spawn(async move |this, cx| {
+            let result: Result<
+                (
+                    mattermost::UserStatus,
+                    Option<mattermost::Preference>,
+                    Option<mattermost::MattermostUser>,
+                ),
+                String,
+            > = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved_pref = if save_auto_reset_pref {
+                        let pref = mattermost::Preference::auto_reset_manual_status(&user_id);
+                        mattermost::save_preferences(&session, std::slice::from_ref(&pref))?;
+                        Some(pref)
+                    } else {
+                        None
+                    };
+                    let updated_user = if disable_auto_responder {
+                        Some(mattermost::patch_current_user_notify_props(
+                            &session,
+                            &[("auto_responder_active".to_string(), "false".to_string())],
+                        )?)
+                    } else {
+                        None
+                    };
+                    let updated_status = mattermost::update_user_status(
+                        &session,
+                        &user_id,
+                        &status_str,
+                        dnd_end_time,
+                    )?;
+                    Ok((updated_status, saved_pref, updated_user))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let uid = this
+                    .session
+                    .as_ref()
+                    .map(|s| s.user.id.clone())
+                    .unwrap_or_default();
+                match result {
+                    Ok((updated, saved_pref, updated_user)) => {
+                        if let Some(pref) = saved_pref {
+                            if let Some(existing) = this
+                                .preferences
+                                .iter_mut()
+                                .find(|p| p.category == pref.category && p.name == pref.name)
+                            {
+                                existing.value = pref.value;
+                            } else {
+                                this.preferences.push(pref);
+                            }
+                            this.sync_preferences_to_workspace(cx);
+                        }
+                        if let Some(user) = updated_user {
+                            this.apply_updated_user(user);
+                        }
+                        this.own_dnd_end_time = if updated.status == "dnd" {
+                            Some(updated.dnd_end_time)
+                        } else {
+                            None
+                        };
+                        let statuses = this
+                            .sidebar_data
+                            .as_mut()
+                            .map(|s| &mut s.statuses_by_user_id);
+                        this.account_menu.finish_status_update_ok(
+                            &uid,
+                            &updated.status,
+                            &mut this.own_status,
+                            statuses,
+                        );
+                    }
+                    Err(err) => {
+                        this.own_dnd_end_time = prev_dnd_end_time;
+                        let statuses = this
+                            .sidebar_data
+                            .as_mut()
+                            .map(|s| &mut s.statuses_by_user_id);
+                        this.account_menu.finish_status_update_err(
+                            &uid,
+                            err.clone(),
+                            &mut this.own_status,
+                            statuses,
+                        );
+                        this.show_toast(format!("Failed to update status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_session = self.session.take();
         cx.background_executor()
             .spawn(async move {
+                if let Some(session) = prev_session
+                    && let Err(err) = mattermost::logout_user(&session)
+                {
+                    eprintln!("Warning: server logout request failed: {err}");
+                }
                 if let Err(err) = session_store::clear_session() {
                     eprintln!("Warning: failed to clear session from OS keyring: {err}");
                 }
             })
             .detach();
         self.stop_websocket();
-        self.session = None;
+        self.account_menu = account::AccountMenuState::default();
+        self.custom_status_modal = None;
         self.own_status = None;
+        self.own_dnd_end_time = None;
         self.error_message = None;
         self.login_notice = None;
         self.teams.clear();
@@ -3272,6 +4046,7 @@ impl LoginApp {
         self.post_emoji_query.clear();
         self.post_emoji_category = None;
         self.forward_modal = None;
+        self.profile_modal = None;
         self.user_settings_modal = None;
         self.forward_channel_filter.clear();
         self.timezone_search_query.clear();
@@ -3288,6 +4063,7 @@ impl LoginApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.clear_profile_password_inputs(window, cx);
         cx.notify();
     }
 
@@ -3857,6 +4633,599 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn open_profile_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        self.account_menu.close();
+        self.post_overlay = None;
+        self.forward_modal = None;
+        self.search.dropdown_open = false;
+        self.user_settings_modal = None;
+        self.profile_modal = Some(profile::ProfileModalState::open(&session.user));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (user_res, config_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let user = mattermost::fetch_current_user(&session);
+                    let config = mattermost::fetch_server_client_config(&session);
+                    (user, config)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let Some(current_user) = this
+                    .session
+                    .as_ref()
+                    .filter(|s| s.user.id == expected_user_id)
+                    .map(|s| s.user.clone())
+                else {
+                    return;
+                };
+
+                let is_busy = this.profile_modal.as_ref().is_some_and(|m| m.is_busy());
+                let mut refresh_err: Option<String> = None;
+
+                match config_res {
+                    Ok(config) => {
+                        if !is_busy {
+                            this.server_client_config = config;
+                        }
+                    }
+                    Err(err) => {
+                        refresh_err = Some(err);
+                    }
+                }
+
+                let mut latest_user = current_user;
+                match user_res {
+                    Ok(user) => {
+                        if !is_busy {
+                            latest_user = user.clone();
+                            this.apply_updated_user(user);
+                            this.rebuild_active_timeline(true, cx);
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+
+                if let Some(modal) = this.profile_modal.as_mut() {
+                    modal.finish_refresh(&latest_user, refresh_err);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .profile_modal
+            .as_ref()
+            .is_some_and(|modal| modal.can_close())
+        {
+            self.clear_profile_password_inputs(window, cx);
+            self.profile_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_profile_edit(
+        &mut self,
+        section: profile::ProfileSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        let locks = profile::ProfileLocks::from_user_and_config(&user, &self.server_client_config);
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        modal.draft = profile::ProfileDraft::from_user(&user);
+        if !modal.begin_edit(section, &locks) {
+            return;
+        }
+        let draft = modal.draft.clone();
+        match section {
+            profile::ProfileSection::FullName => {
+                self.profile_first_name_input.update(cx, |state, cx| {
+                    state.set_value(&draft.first_name, window, cx)
+                });
+                self.profile_last_name_input.update(cx, |state, cx| {
+                    state.set_value(&draft.last_name, window, cx)
+                });
+            }
+            profile::ProfileSection::Username => {
+                self.profile_username_input
+                    .update(cx, |state, cx| state.set_value(&draft.username, window, cx));
+            }
+            profile::ProfileSection::Nickname => {
+                self.profile_nickname_input
+                    .update(cx, |state, cx| state.set_value(&draft.nickname, window, cx));
+            }
+            profile::ProfileSection::Position => {
+                self.profile_position_input
+                    .update(cx, |state, cx| state.set_value(&draft.position, window, cx));
+            }
+            profile::ProfileSection::Email => {
+                self.profile_email_input
+                    .update(cx, |state, cx| state.set_value(&draft.email, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_profile_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.cancel_edit(&user);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_profile_section(
+        &mut self,
+        section: profile::ProfileSection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let locks =
+            profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
+        let mut optimistic_user = session.user.clone();
+        let pending = match self.profile_modal.as_mut() {
+            Some(modal) => {
+                match modal.prepare_section_save(section, &mut optimistic_user, &locks) {
+                    Ok(pending) => pending,
+                    Err(err) => {
+                        modal.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => return,
+        };
+
+        self.apply_updated_user(optimistic_user);
+        self.rebuild_active_timeline(true, cx);
+        cx.notify();
+
+        let expected_user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let patch = pending.request.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::update_current_user_profile(&session, &patch) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(updated_user) => {
+                        this.apply_updated_user(updated_user.clone());
+                        this.rebuild_active_timeline(true, cx);
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_save_ok(&updated_user);
+                        }
+                    }
+                    Err(err) => {
+                        let mut rolled_back = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.clone())
+                            .unwrap_or_default();
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_save_err(err, &mut rolled_back, &pending);
+                        }
+                        this.apply_updated_user(rolled_back);
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn begin_profile_picture_action(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<mattermost::LoginSuccess> {
+        let session = self.session.clone()?;
+        let locks =
+            profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
+        if let Some(modal) = self.profile_modal.as_mut()
+            && let Err(err) = modal.begin_picture_action(&locks)
+        {
+            modal.error = Some(err);
+            cx.notify();
+            return None;
+        }
+        cx.notify();
+        Some(session)
+    }
+
+    fn finish_profile_picture_action(
+        &mut self,
+        expected_user_id: &str,
+        result: Result<Option<mattermost::MattermostUser>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.user.id != expected_user_id)
+        {
+            return;
+        }
+        match result {
+            Ok(maybe_user) => {
+                if let Some(user) = maybe_user {
+                    self.apply_updated_user(user);
+                }
+                self.avatars.remove(expected_user_id);
+                self.ensure_avatar_loaded(expected_user_id, cx);
+                if let Some(modal) = self.profile_modal.as_mut() {
+                    modal.finish_picture_ok();
+                }
+            }
+            Err(err) => {
+                if let Some(modal) = self.profile_modal.as_mut() {
+                    modal.finish_picture_err(err);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn upload_profile_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.begin_profile_picture_action(cx) else {
+            return;
+        };
+
+        let expected_user_id = session.user.id.clone();
+        let max_file_size = self
+            .server_client_config
+            .max_file_size
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| *v > 0);
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a profile picture".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let selected = match paths_rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => None,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_profile_picture_action(
+                            &expected_user_id,
+                            Err(format!("File dialog failed: {err}")),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                Err(_) => None,
+            };
+
+            let Some(path) = selected else {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(modal) = this.profile_modal.as_mut() {
+                        modal.finish_picture_ok();
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("profile.png")
+                .to_string();
+            let user_id = expected_user_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|err| format!("Failed to read image: {err}"))?;
+                    if let Some(limit) = max_file_size
+                        && bytes.len() > limit
+                    {
+                        return Err(format!(
+                            "Selected image exceeds maximum allowed size ({limit} bytes)."
+                        ));
+                    }
+                    mattermost::upload_user_profile_image(&session, &user_id, &filename, &bytes)?;
+                    Ok(mattermost::fetch_current_user(&session).ok())
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.finish_profile_picture_action(&expected_user_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_profile_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.begin_profile_picture_action(cx) else {
+            return;
+        };
+
+        let expected_user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let user_id = expected_user_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::delete_user_profile_image(&session, &user_id)?;
+                    Ok(mattermost::fetch_current_user(&session).ok())
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.finish_profile_picture_action(&expected_user_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn clear_profile_password_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_current_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.profile_new_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.profile_confirm_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    pub(crate) fn select_profile_tab(
+        &mut self,
+        tab: profile::ProfileTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        if !modal.select_tab(tab) {
+            return;
+        }
+        self.clear_profile_password_inputs(window, cx);
+        if tab == profile::ProfileTab::Security {
+            self.load_profile_security_data(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_profile_security_data(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        let bg_user_id = expected_user_id.clone();
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.begin_security_load();
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (sessions_res, audits_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let sessions = mattermost::fetch_user_sessions(&session, &bg_user_id);
+                    let audits = mattermost::fetch_user_audits(&session, &bg_user_id);
+                    (sessions, audits)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                if let Some(modal) = this.profile_modal.as_mut() {
+                    modal.finish_security_load(sessions_res, audits_res);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_security_edit(
+        &mut self,
+        section: profile::SecuritySection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        let opened = self
+            .profile_modal
+            .as_mut()
+            .is_some_and(|modal| modal.begin_security_edit(section, &user));
+        if !opened {
+            return;
+        }
+        if section == profile::SecuritySection::Password {
+            self.clear_profile_password_inputs(window, cx);
+            let focus = self
+                .profile_current_password_input
+                .read(cx)
+                .focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_security_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.cancel_security_edit();
+        }
+        self.clear_profile_password_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_password_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let current_password = self
+            .profile_current_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let new_password = self.profile_new_password_input.read(cx).value().to_string();
+        let confirm_password = self
+            .profile_confirm_password_input
+            .read(cx)
+            .value()
+            .to_string();
+
+        let req = match self.profile_modal.as_mut() {
+            Some(modal) => {
+                modal.password_draft = profile::PasswordDraft {
+                    current_password,
+                    new_password,
+                    confirm_password,
+                };
+                match modal.prepare_password_change(&session.user, &self.server_client_config) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        modal.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => return,
+        };
+        cx.notify();
+
+        let window_handle = window.window_handle();
+        let expected_user_id = session.user.id.clone();
+        let bg_user_id = expected_user_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::update_user_password(&session, &bg_user_id, &req) })
+                .await;
+
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.user.id != expected_user_id)
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            if let Some(modal) = this.profile_modal.as_mut() {
+                                modal.finish_password_change_ok();
+                            }
+                            this.clear_profile_password_inputs(window, cx);
+                            this.show_toast("Password updated", false, cx);
+                        }
+                        Err(err) => {
+                            if let Some(modal) = this.profile_modal.as_mut() {
+                                modal.finish_password_change_err(err);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn revoke_profile_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        let target_id = match self.profile_modal.as_mut() {
+            Some(modal) => match modal.begin_revoke_session(&session_id) {
+                Ok(id) => id,
+                Err(err) => {
+                    modal.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => return,
+        };
+        cx.notify();
+
+        let revoke_user_id = expected_user_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::revoke_user_session(&session, &revoke_user_id, &target_id)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_revoke_session_ok(&session_id);
+                        }
+                        this.show_toast("Session revoked", false, cx);
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_revoke_session_err(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_user_settings(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -4005,10 +5374,17 @@ impl LoginApp {
     }
 
     fn apply_updated_user(&mut self, user: mattermost::MattermostUser) {
+        let is_own = self
+            .session
+            .as_ref()
+            .is_some_and(|sess| sess.user.id == user.id);
         if let Some(sess) = self.session.as_mut()
             && sess.user.id == user.id
         {
             sess.user = user.clone();
+        }
+        if is_own && let Some(modal) = self.profile_modal.as_mut() {
+            modal.sync_draft_from_user(&user);
         }
         self.users_by_id.insert(user.id.clone(), user.clone());
         if let Some(sidebar) = self.sidebar_data.as_mut() {
@@ -4969,6 +6345,18 @@ impl Render for LoginApp {
                     return;
                 }
                 let ks = &event.keystroke;
+                if let Some(modal) = this.profile_modal.as_ref() {
+                    if ks.key == "escape" {
+                        if modal.expanded_section.is_some() && !modal.is_busy() {
+                            this.cancel_profile_edit(cx);
+                        } else if modal.expanded_security_section.is_some() && !modal.is_busy() {
+                            this.cancel_security_edit(window, cx);
+                        } else {
+                            this.close_profile_modal(window, cx);
+                        }
+                    }
+                    return;
+                }
                 if let Some(modal) = this.user_settings_modal.as_ref() {
                     if ks.key == "escape" {
                         if modal.confirm_deactivate_account {
@@ -5013,7 +6401,25 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.forward_modal.is_some() {
+                    if let Some(modal) = this.custom_status_modal.as_mut() {
+                        if modal.emoji_picker_open {
+                            modal.emoji_picker_open = false;
+                            cx.notify();
+                        } else if modal.expiry_menu_open {
+                            modal.expiry_menu_open = false;
+                            cx.notify();
+                        } else {
+                            this.close_custom_status_modal(cx);
+                        }
+                    } else if this.account_menu.ooo_reset_modal.is_some() {
+                        this.account_menu.cancel_ooo_reset();
+                        cx.notify();
+                    } else if this.account_menu.dnd_custom_modal.is_some() {
+                        this.account_menu.close_dnd_custom_modal();
+                        cx.notify();
+                    } else if this.account_menu.is_open {
+                        this.close_account_menu(cx);
+                    } else if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
                     } else if this.post_overlay.is_some() {
                         this.close_post_overlay(cx);
@@ -5147,11 +6553,31 @@ impl Render for LoginApp {
                     this
                 }
             })
+            .when(self.account_menu.is_open, |this| {
+                if let Some(session) = self.session.as_ref() {
+                    this.child(account::render_account_menu_popover(self, session, cx))
+                } else {
+                    this
+                }
+            })
+            .when_some(
+                self.account_menu.dnd_custom_modal.as_ref(),
+                |this, modal| this.child(account::render_dnd_custom_time_modal(self, modal, cx)),
+            )
+            .when_some(self.account_menu.ooo_reset_modal.as_ref(), |this, modal| {
+                this.child(account::render_ooo_reset_confirm_modal(self, modal, cx))
+            })
             .when_some(self.post_overlay.as_ref(), |this, overlay| {
                 this.child(chat::render_post_overlay(self, overlay, cx))
             })
             .when_some(self.user_settings_modal.as_ref(), |this, modal| {
                 this.child(settings::render_user_settings_modal(self, modal, cx))
+            })
+            .when_some(self.custom_status_modal.as_ref(), |this, modal| {
+                this.child(custom_status::render_custom_status_modal(self, modal, cx))
+            })
+            .when_some(self.profile_modal.as_ref(), |this, modal| {
+                this.child(profile::render_profile_modal(self, modal, cx))
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))
@@ -5186,14 +6612,21 @@ fn main() {
 fn apply_status_change(
     own_user_id: Option<&str>,
     own_status: &mut Option<String>,
+    own_dnd_end_time: &mut Option<i64>,
     statuses: Option<&mut HashMap<String, String>>,
     user_id: String,
     status: String,
 ) -> bool {
     let mut changed = false;
-    if own_user_id == Some(user_id.as_str()) && own_status.as_deref() != Some(status.as_str()) {
-        *own_status = Some(status.clone());
-        changed = true;
+    if own_user_id == Some(user_id.as_str()) {
+        if status != "dnd" && own_dnd_end_time.is_some() {
+            *own_dnd_end_time = None;
+            changed = true;
+        }
+        if own_status.as_deref() != Some(status.as_str()) {
+            *own_status = Some(status.clone());
+            changed = true;
+        }
     }
     if let Some(statuses) = statuses
         && statuses.get(&user_id).map(String::as_str) != Some(status.as_str())
@@ -5311,12 +6744,14 @@ mod tests {
         use std::collections::HashMap;
 
         let mut own_status = Some("online".to_string());
+        let mut own_dnd_end_time = None;
         let mut statuses = HashMap::from([("u1".to_string(), "online".to_string())]);
 
         // Unchanged status for own user & sidebar map
         assert!(!super::apply_status_change(
             Some("u1"),
             &mut own_status,
+            &mut own_dnd_end_time,
             Some(&mut statuses),
             "u1".to_string(),
             "online".to_string(),
@@ -5326,6 +6761,7 @@ mod tests {
         assert!(super::apply_status_change(
             Some("u1"),
             &mut own_status,
+            &mut own_dnd_end_time,
             Some(&mut statuses),
             "u1".to_string(),
             "away".to_string(),
@@ -5337,6 +6773,7 @@ mod tests {
         assert!(super::apply_status_change(
             Some("u1"),
             &mut own_status,
+            &mut own_dnd_end_time,
             Some(&mut statuses),
             "u2".to_string(),
             "dnd".to_string(),
@@ -5345,10 +6782,41 @@ mod tests {
         assert!(!super::apply_status_change(
             Some("u1"),
             &mut own_status,
+            &mut own_dnd_end_time,
             Some(&mut statuses),
             "u2".to_string(),
             "dnd".to_string(),
         ));
+    }
+
+    #[test]
+    fn apply_status_change_clears_own_dnd_end_time_when_leaving_dnd() {
+        use std::collections::HashMap;
+
+        let mut own_status = Some("dnd".to_string());
+        let mut own_dnd_end_time = Some(1_700_000_000);
+        let mut statuses = HashMap::from([("u1".to_string(), "dnd".to_string())]);
+
+        assert!(!super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            &mut own_dnd_end_time,
+            Some(&mut statuses),
+            "u1".to_string(),
+            "dnd".to_string(),
+        ));
+        assert_eq!(own_dnd_end_time, Some(1_700_000_000));
+
+        assert!(super::apply_status_change(
+            Some("u1"),
+            &mut own_status,
+            &mut own_dnd_end_time,
+            Some(&mut statuses),
+            "u1".to_string(),
+            "online".to_string(),
+        ));
+        assert_eq!(own_status.as_deref(), Some("online"));
+        assert_eq!(own_dnd_end_time, None);
     }
 
     #[test]

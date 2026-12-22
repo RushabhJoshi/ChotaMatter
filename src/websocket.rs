@@ -768,4 +768,44 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn parse_websocket_message_handles_custom_status_in_user_updated_and_preferences_changed() {
+        let user_updated_raw = r#"{
+            "event": "user_updated",
+            "seq": 30,
+            "data": {
+                "user": {
+                    "id": "u-me",
+                    "username": "alice",
+                    "props": {
+                        "customStatus": "{\"emoji\":\"house\",\"text\":\"Working from home\",\"duration\":\"today\",\"expires_at\":\"2026-12-23T00:00:00Z\"}"
+                    }
+                }
+            }
+        }"#;
+        let parsed_user = parse_websocket_message(user_updated_raw).unwrap().unwrap();
+        match parsed_user.event {
+            WebSocketEvent::UserUpdated(user) => {
+                let now: jiff::Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+                let cs = crate::mattermost::parse_custom_status_from_user(&user, now).unwrap();
+                assert_eq!(cs.emoji, "house");
+                assert_eq!(cs.text, "Working from home");
+                assert_eq!(cs.duration.as_deref(), Some("today"));
+            }
+            other => panic!("expected UserUpdated, got {other:?}"),
+        }
+
+        let prefs_raw = r#"{"event":"preferences_changed","seq":31,"data":{"preferences":"[{\"user_id\":\"u-me\",\"category\":\"custom_status\",\"name\":\"recent_custom_statuses\",\"value\":\"[{\\\"emoji\\\":\\\"house\\\",\\\"text\\\":\\\"Working from home\\\",\\\"duration\\\":\\\"today\\\"}]\"}]"}}"#;
+        let parsed_prefs = parse_websocket_message(prefs_raw).unwrap().unwrap();
+        match parsed_prefs.event {
+            WebSocketEvent::PreferencesChanged(prefs) => {
+                let recents = crate::mattermost::parse_recent_custom_statuses(&prefs);
+                assert_eq!(recents.len(), 1);
+                assert_eq!(recents[0].emoji, "house");
+                assert_eq!(recents[0].text, "Working from home");
+            }
+            other => panic!("expected PreferencesChanged, got {other:?}"),
+        }
+    }
 }
