@@ -85,7 +85,34 @@ fn is_config_true(val: &str) -> bool {
     val.trim().eq_ignore_ascii_case("true")
 }
 
+fn lock_if_config_true(flag: &str, reason: &str) -> FieldLock {
+    if is_config_true(flag) {
+        FieldLock::locked(reason)
+    } else {
+        FieldLock::unlocked()
+    }
+}
+
 impl ProfileLocks {
+    fn from_external_provider(
+        reason: &str,
+        first_name_attr: &str,
+        last_name_attr: &str,
+        nickname_attr: &str,
+        position_attr: &str,
+        picture_lock: FieldLock,
+    ) -> Self {
+        Self {
+            first_name: lock_if_config_true(first_name_attr, reason),
+            last_name: lock_if_config_true(last_name_attr, reason),
+            username: FieldLock::locked("Username is managed through your login provider."),
+            nickname: lock_if_config_true(nickname_attr, reason),
+            position: lock_if_config_true(position_attr, reason),
+            email: FieldLock::locked("Email is managed through your login provider."),
+            profile_picture: picture_lock,
+        }
+    }
+
     pub fn from_user_and_config(user: &MattermostUser, config: &ServerClientConfig) -> Self {
         let auth = user.auth_service.trim().to_ascii_lowercase();
         let is_ldap = auth == "ldap";
@@ -93,63 +120,26 @@ impl ProfileLocks {
         let is_external = !auth.is_empty();
 
         if is_ldap {
-            let ldap_reason = "This field is managed by your LDAP provider.";
-            Self {
-                first_name: if is_config_true(&config.ldap_first_name_attribute_set) {
-                    FieldLock::locked(ldap_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                last_name: if is_config_true(&config.ldap_last_name_attribute_set) {
-                    FieldLock::locked(ldap_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                username: FieldLock::locked("Username is managed through your login provider."),
-                nickname: if is_config_true(&config.ldap_nickname_attribute_set) {
-                    FieldLock::locked(ldap_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                position: if is_config_true(&config.ldap_position_attribute_set) {
-                    FieldLock::locked(ldap_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                email: FieldLock::locked("Email is managed through your login provider."),
-                profile_picture: if is_config_true(&config.ldap_picture_attribute_set) {
-                    FieldLock::locked("Profile picture is managed by your LDAP provider.")
-                } else {
-                    FieldLock::unlocked()
-                },
-            }
+            Self::from_external_provider(
+                "This field is managed by your LDAP provider.",
+                &config.ldap_first_name_attribute_set,
+                &config.ldap_last_name_attribute_set,
+                &config.ldap_nickname_attribute_set,
+                &config.ldap_position_attribute_set,
+                lock_if_config_true(
+                    &config.ldap_picture_attribute_set,
+                    "Profile picture is managed by your LDAP provider.",
+                ),
+            )
         } else if is_saml {
-            let saml_reason = "This field is managed by your SAML provider.";
-            Self {
-                first_name: if is_config_true(&config.saml_first_name_attribute_set) {
-                    FieldLock::locked(saml_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                last_name: if is_config_true(&config.saml_last_name_attribute_set) {
-                    FieldLock::locked(saml_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                username: FieldLock::locked("Username is managed through your login provider."),
-                nickname: if is_config_true(&config.saml_nickname_attribute_set) {
-                    FieldLock::locked(saml_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                position: if is_config_true(&config.saml_position_attribute_set) {
-                    FieldLock::locked(saml_reason)
-                } else {
-                    FieldLock::unlocked()
-                },
-                email: FieldLock::locked("Email is managed through your login provider."),
-                profile_picture: FieldLock::unlocked(),
-            }
+            Self::from_external_provider(
+                "This field is managed by your SAML provider.",
+                &config.saml_first_name_attribute_set,
+                &config.saml_last_name_attribute_set,
+                &config.saml_nickname_attribute_set,
+                &config.saml_position_attribute_set,
+                FieldLock::unlocked(),
+            )
         } else if is_external {
             Self {
                 email: FieldLock::locked("Email is managed through your login provider."),

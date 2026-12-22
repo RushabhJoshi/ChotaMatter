@@ -806,6 +806,7 @@ pub struct WorkspaceLoadResult {
     pub client_license: ClientLicense,
     pub sidebar: Option<TeamSidebarData>,
     pub own_status: Option<String>,
+    pub own_dnd_end_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1889,17 +1890,34 @@ pub fn update_user_status(
     status: &str,
     dnd_end_time: Option<i64>,
 ) -> Result<UserStatus, String> {
-    let path = format!("/api/v4/users/{user_id}/status");
-    let body = UpdateUserStatusRequest::new(user_id, status, dnd_end_time);
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to update user status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let path = format!("/api/v4/users/{encoded_id}/status");
+    let body = UpdateUserStatusRequest::new(trimmed_id, status, dnd_end_time);
     auth_put_json(session, &path, &body)
 }
 
-pub fn custom_status_path(user_id: &str) -> String {
-    format!("/api/v4/users/{user_id}/status/custom")
+pub fn custom_status_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required for custom status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    Ok(format!("/api/v4/users/{encoded_id}/status/custom"))
 }
 
-pub fn recent_custom_status_delete_path(user_id: &str) -> String {
-    format!("/api/v4/users/{user_id}/status/custom/recent/delete")
+pub fn recent_custom_status_delete_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to remove a recent custom status.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    Ok(format!(
+        "/api/v4/users/{encoded_id}/status/custom/recent/delete"
+    ))
 }
 
 pub fn update_custom_status(
@@ -1907,14 +1925,14 @@ pub fn update_custom_status(
     user_id: &str,
     status: &CustomStatus,
 ) -> Result<(), String> {
-    let path = custom_status_path(user_id);
+    let path = custom_status_path(user_id)?;
     let resp: StatusOkResponse = auth_put_json(session, &path, status)?;
     let _ = resp.status;
     Ok(())
 }
 
 pub fn unset_custom_status(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
-    let path = custom_status_path(user_id);
+    let path = custom_status_path(user_id)?;
     let resp: StatusOkResponse = auth_delete_json(session, &path)?;
     let _ = resp.status;
     Ok(())
@@ -1925,7 +1943,7 @@ pub fn remove_recent_custom_status(
     user_id: &str,
     status: &CustomStatus,
 ) -> Result<(), String> {
-    let path = recent_custom_status_delete_path(user_id);
+    let path = recent_custom_status_delete_path(user_id)?;
     let resp: StatusOkResponse = auth_post_json(session, &path, status)?;
     let _ = resp.status;
     Ok(())
@@ -2458,19 +2476,21 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         None => None,
     };
 
-    let own_status = sidebar
+    let mut own_status = sidebar
         .as_ref()
-        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned())
-        .or_else(|| {
-            fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
-                .ok()
-                .and_then(|statuses| {
-                    statuses
-                        .into_iter()
-                        .find(|st| st.user_id == session.user.id)
-                        .map(|st| st.status)
-                })
-        });
+        .and_then(|s| s.statuses_by_user_id.get(&session.user.id).cloned());
+    let mut own_dnd_end_time = None;
+    if (own_status.is_none() || own_status.as_deref() == Some("dnd"))
+        && let Ok(statuses) = fetch_user_statuses(session, std::slice::from_ref(&session.user.id))
+        && let Some(st) = statuses
+            .into_iter()
+            .find(|st| st.user_id == session.user.id)
+    {
+        if st.status == "dnd" {
+            own_dnd_end_time = Some(st.dnd_end_time);
+        }
+        own_status = Some(st.status);
+    }
 
     Ok(WorkspaceLoadResult {
         teams,
@@ -2480,6 +2500,7 @@ pub fn fetch_initial_workspace(session: &LoginSuccess) -> Result<WorkspaceLoadRe
         client_license,
         sidebar,
         own_status,
+        own_dnd_end_time,
     })
 }
 
@@ -5820,13 +5841,23 @@ mod tests {
     #[test]
     fn custom_status_endpoint_paths_and_payload_serialization() {
         assert_eq!(
-            custom_status_path("user-9"),
+            custom_status_path("user-9").unwrap(),
             "/api/v4/users/user-9/status/custom"
         );
         assert_eq!(
-            recent_custom_status_delete_path("user-9"),
+            recent_custom_status_delete_path("user-9").unwrap(),
             "/api/v4/users/user-9/status/custom/recent/delete"
         );
+        assert_eq!(
+            custom_status_path(" user/9 ").unwrap(),
+            "/api/v4/users/user%2F9/status/custom"
+        );
+        assert_eq!(
+            recent_custom_status_delete_path(" user/9 ").unwrap(),
+            "/api/v4/users/user%2F9/status/custom/recent/delete"
+        );
+        assert!(custom_status_path("   ").is_err());
+        assert!(recent_custom_status_delete_path("").is_err());
 
         let no_expiry =
             CustomStatus::new("speech_balloon", "Heads down", Some(String::new()), None);

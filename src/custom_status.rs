@@ -121,39 +121,21 @@ impl CustomStatusDuration {
                 Ok(Some(midnight.timestamp()))
             }
             Self::ThisWeek => {
-                // End of week: Sunday 23:59:59 -> Monday 00:00:00 in user's local timezone.
-                let days_from_monday = now.weekday().to_monday_zero_offset();
-                let days_until_next_monday = 7 - days_from_monday;
-                let next_monday = now
+                // End of week: Saturday 23:59:59 in user's local timezone (moment().endOf('week')).
+                let days_until_saturday = 6 - now.weekday().to_sunday_zero_offset();
+                let saturday = now
                     .date()
-                    .checked_add(days_until_next_monday.days())
+                    .checked_add(days_until_saturday.days())
                     .map_err(|e| format!("Failed to compute end of week: {e}"))?;
-                let end_of_week = next_monday
-                    .at(0, 0, 0, 0)
+                let end_of_week = saturday
+                    .at(23, 59, 59, 0)
                     .to_zoned_datetime(now.time_zone().clone())
                     .map_err(|e| format!("Failed to compute end of week: {e}"))?;
                 Ok(Some(end_of_week.timestamp()))
             }
             Self::DateAndTime => {
-                let date_trimmed = custom_date.trim();
-                let time_trimmed = custom_time.trim();
-                if date_trimmed.is_empty() || time_trimmed.is_empty() {
-                    return Err("Enter both a date (YYYY-MM-DD) and time (HH:MM).".to_string());
-                }
-                let date: jiff::civil::Date = date_trimmed
-                    .parse()
-                    .map_err(|_| "Invalid date format. Use YYYY-MM-DD.".to_string())?;
-                let time: jiff::civil::Time = time_trimmed
-                    .parse()
-                    .map_err(|_| "Invalid time format. Use HH:MM (24-hour).".to_string())?;
-                let zoned = date
-                    .to_datetime(time)
-                    .to_zoned_datetime(now.time_zone().clone())
-                    .map_err(|e| format!("Invalid date/time: {e}"))?;
-                if zoned.timestamp() <= now.timestamp() {
-                    return Err("Expiration time must be in the future.".to_string());
-                }
-                Ok(Some(zoned.timestamp()))
+                let ts = parse_future_local_datetime(custom_date, custom_time, now)?;
+                Ok(Some(ts))
             }
         }
     }
@@ -215,6 +197,64 @@ pub fn truncate_to_char_limit(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
+pub fn parse_future_local_datetime(
+    date_str: &str,
+    time_str: &str,
+    now: &ZonedDateTime,
+) -> Result<jiff::Timestamp, String> {
+    let date_trimmed = date_str.trim();
+    let time_trimmed = time_str.trim();
+    if date_trimmed.is_empty() || time_trimmed.is_empty() {
+        return Err("Enter both a date (YYYY-MM-DD) and time (HH:MM).".to_string());
+    }
+    let date: jiff::civil::Date = date_trimmed
+        .parse()
+        .map_err(|_| "Invalid date format. Use YYYY-MM-DD.".to_string())?;
+    let (hour_str, min_str) = time_trimmed
+        .split_once(':')
+        .ok_or_else(|| "Invalid time format. Use HH:MM (24-hour).".to_string())?;
+    let hour: i8 = hour_str
+        .parse()
+        .map_err(|_| "Invalid time format. Use HH:MM (24-hour).".to_string())?;
+    let minute: i8 = min_str
+        .parse()
+        .map_err(|_| "Invalid time format. Use HH:MM (24-hour).".to_string())?;
+    let time = jiff::civil::Time::new(hour, minute, 0, 0)
+        .map_err(|_| "Enter a valid time between 00:00 and 23:59.".to_string())?;
+    let zoned = date
+        .to_datetime(time)
+        .to_zoned_datetime(now.time_zone().clone())
+        .map_err(|e| format!("Invalid date/time: {e}"))?;
+    let ts = zoned.timestamp();
+    if ts <= now.timestamp() {
+        return Err("Expiration time must be in the future.".to_string());
+    }
+    Ok(ts)
+}
+
+pub fn format_until_datetime_label(
+    target: &ZonedDateTime,
+    now: &ZonedDateTime,
+    include_tomorrow: bool,
+) -> String {
+    let target_date = target.date();
+    let today = now.date();
+    if target_date == today {
+        format!("Until {:02}:{:02}", target.hour(), target.minute())
+    } else if include_tomorrow && today.tomorrow().ok() == Some(target_date) {
+        format!("Until tomorrow {:02}:{:02}", target.hour(), target.minute())
+    } else {
+        format!(
+            "Until {:04}-{:02}-{:02} {:02}:{:02}",
+            target.year(),
+            target.month(),
+            target.day(),
+            target.hour(),
+            target.minute()
+        )
+    }
+}
+
 pub fn format_expiry_summary(status: &CustomStatus, now: &ZonedDateTime) -> Option<String> {
     let duration = CustomStatusDuration::from_api_str(status.duration.as_deref());
     if duration == CustomStatusDuration::DontClear {
@@ -226,18 +266,7 @@ pub fn format_expiry_summary(status: &CustomStatus, now: &ZonedDateTime) -> Opti
     }
     let ts: jiff::Timestamp = raw.parse().ok()?;
     let zoned = ts.to_zoned_datetime(now.time_zone().clone());
-    if zoned.date() == now.date() {
-        Some(format!("Until {:02}:{:02}", zoned.hour(), zoned.minute()))
-    } else {
-        Some(format!(
-            "Until {:04}-{:02}-{:02} {:02}:{:02}",
-            zoned.year(),
-            zoned.month(),
-            zoned.day(),
-            zoned.hour(),
-            zoned.minute()
-        ))
-    }
+    Some(format_until_datetime_label(&zoned, now, false))
 }
 
 #[derive(Debug, Clone)]
@@ -275,25 +304,50 @@ impl CustomStatusModalState {
         );
 
         match active {
-            Some(status) if !status.is_empty() => Self {
-                emoji: if status.emoji.trim().is_empty() {
-                    DEFAULT_CUSTOM_STATUS_EMOJI.to_string()
+            Some(status) if !status.is_empty() => {
+                let duration = CustomStatusDuration::from_api_str(status.duration.as_deref());
+                let (custom_date, custom_time) = if duration == CustomStatusDuration::DateAndTime
+                    && let Some(ts) = status
+                        .expires_at
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                {
+                    let zoned = ts.to_zoned_datetime(now.time_zone().clone());
+                    (
+                        format!(
+                            "{:04}-{:02}-{:02}",
+                            zoned.year(),
+                            zoned.month(),
+                            zoned.day()
+                        ),
+                        format!("{:02}:{:02}", zoned.hour(), zoned.minute()),
+                    )
                 } else {
-                    status.emoji.clone()
-                },
-                emoji_explicitly_set: !status.emoji.trim().is_empty(),
-                text: truncate_to_char_limit(&status.text, CUSTOM_STATUS_TEXT_LIMIT),
-                duration: CustomStatusDuration::from_api_str(status.duration.as_deref()),
-                custom_date: default_date,
-                custom_time: default_time,
-                emoji_picker_open: false,
-                emoji_query: String::new(),
-                emoji_category: None,
-                expiry_menu_open: false,
-                has_active_status: true,
-                is_saving: false,
-                error: None,
-            },
+                    (default_date, default_time)
+                };
+
+                Self {
+                    emoji: if status.emoji.trim().is_empty() {
+                        DEFAULT_CUSTOM_STATUS_EMOJI.to_string()
+                    } else {
+                        status.emoji.clone()
+                    },
+                    emoji_explicitly_set: !status.emoji.trim().is_empty(),
+                    text: truncate_to_char_limit(&status.text, CUSTOM_STATUS_TEXT_LIMIT),
+                    duration,
+                    custom_date,
+                    custom_time,
+                    emoji_picker_open: false,
+                    emoji_query: String::new(),
+                    emoji_category: None,
+                    expiry_menu_open: false,
+                    has_active_status: true,
+                    is_saving: false,
+                    error: None,
+                }
+            }
             _ => Self {
                 emoji: String::new(),
                 emoji_explicitly_set: false,
@@ -390,7 +444,7 @@ impl CustomStatusModalState {
     pub fn build_payload(&self, now: &ZonedDateTime) -> Result<CustomStatus, String> {
         let trimmed_text = self.text.trim();
         if trimmed_text.is_empty() && !self.emoji_explicitly_set {
-            return Err("Select an emoji or enter a status message.".to_string());
+            return Err("Select an emoji or enter a custom status.".to_string());
         }
         if self.text.chars().count() > CUSTOM_STATUS_TEXT_LIMIT {
             return Err(format!(
@@ -1181,14 +1235,14 @@ mod tests {
                 .to_string(),
             "2026-12-23T00:00:00Z"
         );
-        // 2026-12-22 is a Tuesday -> next Monday is 2026-12-28T00:00:00Z.
+        // 2026-12-22 is a Tuesday -> Saturday end of week is 2026-12-26T23:59:59Z.
         assert_eq!(
             CustomStatusDuration::ThisWeek
                 .calculate_expiry(&now, "", "")
                 .unwrap()
                 .unwrap()
                 .to_string(),
-            "2026-12-28T00:00:00Z"
+            "2026-12-26T23:59:59Z"
         );
 
         // Past or invalid custom date/time must be rejected.
@@ -1210,5 +1264,24 @@ mod tests {
                 .to_string(),
             "2026-12-24T15:30:00Z"
         );
+    }
+
+    #[test]
+    fn open_preserves_existing_date_and_time_expiry_in_user_timezone() {
+        let now_ts: jiff::Timestamp = "2026-12-22T10:15:30Z".parse().unwrap();
+        let ny = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let now = now_ts.to_zoned_datetime(ny);
+        let active = CustomStatus::new(
+            "calendar",
+            "Holiday break",
+            Some("date_and_time".to_string()),
+            Some("2026-12-25T20:45:00Z".to_string()),
+        );
+
+        let state = CustomStatusModalState::open(Some(&active), &now);
+        assert_eq!(state.duration, CustomStatusDuration::DateAndTime);
+        // 2026-12-25T20:45:00Z is 15:45 in America/New_York (EST, UTC-5).
+        assert_eq!(state.custom_date, "2026-12-25");
+        assert_eq!(state.custom_time, "15:45");
     }
 }
