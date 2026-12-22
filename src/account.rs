@@ -15,7 +15,10 @@ use gpui_kit::{
 
 use crate::LoginApp;
 use crate::chat::{emoji_display, render_emoji_glyph};
-use crate::custom_status::{DEFAULT_CUSTOM_STATUS_EMOJI, format_expiry_summary};
+use crate::custom_status::{
+    DEFAULT_CUSTOM_STATUS_EMOJI, format_expiry_summary, format_until_datetime_label,
+    parse_future_local_datetime,
+};
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::LoginSuccess;
 use crate::sidebar::status_color;
@@ -136,33 +139,11 @@ pub fn parse_and_validate_custom_dnd_datetime(
     now_unix_secs: i64,
     tz: &jiff::tz::TimeZone,
 ) -> Result<i64, String> {
-    let date = date_str
-        .trim()
-        .parse::<jiff::civil::Date>()
-        .map_err(|_| "Enter date as YYYY-MM-DD".to_string())?;
-
-    let time_trimmed = time_str.trim();
-    let (hour_str, min_str) = time_trimmed
-        .split_once(':')
-        .ok_or_else(|| "Enter time as HH:MM (24-hour)".to_string())?;
-    let hour: i8 = hour_str
-        .parse()
-        .map_err(|_| "Enter time as HH:MM (24-hour)".to_string())?;
-    let minute: i8 = min_str
-        .parse()
-        .map_err(|_| "Enter time as HH:MM (24-hour)".to_string())?;
-    let time = jiff::civil::Time::new(hour, minute, 0, 0)
-        .map_err(|_| "Enter a valid time between 00:00 and 23:59".to_string())?;
-
-    let zoned = date
-        .to_datetime(time)
-        .to_zoned_datetime(tz.clone())
-        .map_err(|_| "Invalid local date and time".to_string())?;
-    let target_secs = zoned.timestamp().as_second();
-    if target_secs <= now_unix_secs {
-        return Err("Choose a date and time in the future".to_string());
-    }
-    Ok(target_secs)
+    let now_ts = jiff::Timestamp::from_second(now_unix_secs)
+        .map_err(|_| "Invalid current timestamp".to_string())?;
+    let now = now_ts.to_zoned_datetime(tz.clone());
+    let target = parse_future_local_datetime(date_str, time_str, &now)?;
+    Ok(target.as_second())
 }
 
 pub fn format_dnd_until_label(
@@ -181,28 +162,7 @@ pub fn format_dnd_until_label(
     };
     let end_local = end_ts.to_zoned_datetime(tz.clone());
     let now_local = now_ts.to_zoned_datetime(tz.clone());
-    let end_date = end_local.date();
-    let today = now_local.date();
-    let tomorrow = today.checked_add(jiff::Span::new().days(1)).ok();
-
-    if end_date == today {
-        format!("Until {:02}:{:02}", end_local.hour(), end_local.minute())
-    } else if tomorrow == Some(end_date) {
-        format!(
-            "Until tomorrow {:02}:{:02}",
-            end_local.hour(),
-            end_local.minute()
-        )
-    } else {
-        format!(
-            "Until {:04}-{:02}-{:02} {:02}:{:02}",
-            end_local.year(),
-            end_local.month(),
-            end_local.day(),
-            end_local.hour(),
-            end_local.minute()
-        )
-    }
+    format_until_datetime_label(&end_local, &now_local, true)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -449,6 +409,26 @@ fn render_avatar_with_status_badge(
         .into_any_element()
 }
 
+fn resolve_custom_status_emoji(
+    cs: &crate::mattermost::CustomStatus,
+    custom_emojis: &[crate::mattermost::CustomEmoji],
+) -> (String, bool) {
+    let emoji_name = if cs.emoji.trim().is_empty() {
+        DEFAULT_CUSTOM_STATUS_EMOJI
+    } else {
+        cs.emoji.trim()
+    };
+    let is_custom = custom_emojis
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case(emoji_name));
+    let glyph = if is_custom {
+        format!(":{emoji_name}:")
+    } else {
+        emoji_display(emoji_name)
+    };
+    (glyph, is_custom)
+}
+
 pub fn render_account_menu_trigger(
     app: &LoginApp,
     session: &LoginSuccess,
@@ -467,20 +447,7 @@ pub fn render_account_menu_trigger(
         .items_center()
         .gap_1p5()
         .when_some(active_custom_status, |this, cs| {
-            let emoji_name = if cs.emoji.trim().is_empty() {
-                DEFAULT_CUSTOM_STATUS_EMOJI
-            } else {
-                cs.emoji.trim()
-            };
-            let is_custom = app
-                .custom_emojis
-                .iter()
-                .any(|e| e.name.eq_ignore_ascii_case(emoji_name));
-            let glyph = if is_custom {
-                format!(":{emoji_name}:")
-            } else {
-                emoji_display(emoji_name)
-            };
+            let (glyph, is_custom) = resolve_custom_status_emoji(&cs, &app.custom_emojis);
             this.child(
                 div()
                     .id("topnav-custom-status-btn")
@@ -584,12 +551,18 @@ pub fn render_account_menu_popover(
                         })
                         .child(
                             div()
+                                .id("account-menu-identity-header")
                                 .h_flex()
                                 .w_full()
                                 .items_center()
                                 .gap_2p5()
                                 .px_3()
                                 .py_2()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_profile_modal(cx);
+                                }))
                                 .child(render_avatar_with_status_badge(
                                     app,
                                     session,
@@ -627,20 +600,8 @@ pub fn render_account_menu_popover(
                         .when(custom_status_enabled, |this| {
                             this.child(match active_custom_status {
                                 Some(cs) => {
-                                    let emoji_name = if cs.emoji.trim().is_empty() {
-                                        DEFAULT_CUSTOM_STATUS_EMOJI
-                                    } else {
-                                        cs.emoji.trim()
-                                    };
-                                    let is_custom = app
-                                        .custom_emojis
-                                        .iter()
-                                        .any(|e| e.name.eq_ignore_ascii_case(emoji_name));
-                                    let glyph = if is_custom {
-                                        format!(":{emoji_name}:")
-                                    } else {
-                                        emoji_display(emoji_name)
-                                    };
+                                    let (glyph, is_custom) =
+                                        resolve_custom_status_emoji(&cs, &app.custom_emojis);
                                     let expiry_label = format_expiry_summary(&cs, &now);
                                     let status_text = if cs.text.trim().is_empty() {
                                         "Custom status".to_string()
