@@ -564,6 +564,33 @@ pub fn render_account_menu_popover(
                         .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
                         .child(
                             div()
+                                .id("account-menu-profile-btn")
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2p5()
+                                .px_3()
+                                .py_1p5()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .child(icon(
+                                    AssetIconName::User,
+                                    14.,
+                                    cx.theme().muted_foreground,
+                                    cx,
+                                ))
+                                .child(
+                                    Label::new("Profile")
+                                        .text_sm()
+                                        .text_color(cx.theme().foreground),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_profile_modal(cx);
+                                })),
+                        )
+                        .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                        .child(
+                            div()
                                 .id("account-menu-logout-btn")
                                 .h_flex()
                                 .w_full()
@@ -596,19 +623,6 @@ pub fn render_account_menu_popover(
 mod tests {
     use super::{AccountMenuState, PresenceStatus};
     use std::collections::HashMap;
-
-    use gpui_kit::assets::IconName as AssetIconName;
-    use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, label::Label};
-    use gpui_kit::prelude::FluentBuilder as _;
-    use gpui_kit::{
-        AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-        StatefulInteractiveElement as _, Styled as _, div, px,
-    };
-
-    use crate::LoginApp;
-    use crate::icons::{icon, render_avatar_image};
-    use crate::mattermost::LoginSuccess;
-    use crate::sidebar::status_color;
 
     #[test]
     fn presence_status_parsing_and_labels() {
