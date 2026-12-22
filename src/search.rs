@@ -1978,11 +1978,9 @@ pub fn render_top_nav_bar(
                             this.open_user_settings(cx);
                         })),
                 )
-                .child(
-                    Label::new(format!("@{}", session.user.username))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                ),
+                .child(crate::account::render_account_menu_trigger(
+                    app, session, cx,
+                )),
         )
 }
 
