@@ -5,6 +5,7 @@ mod icons;
 mod keywords;
 mod mattermost;
 mod notifications;
+mod profile;
 mod search;
 mod session_store;
 mod settings;
@@ -123,6 +124,13 @@ pub(crate) struct LoginApp {
     pub(crate) auto_responder_message_input: Entity<InputState>,
     pub(crate) mention_keywords_input: Entity<InputState>,
     pub(crate) highlight_keywords_input: Entity<InputState>,
+    pub(crate) profile_first_name_input: Entity<InputState>,
+    pub(crate) profile_last_name_input: Entity<InputState>,
+    pub(crate) profile_username_input: Entity<InputState>,
+    pub(crate) profile_nickname_input: Entity<InputState>,
+    pub(crate) profile_position_input: Entity<InputState>,
+    pub(crate) profile_email_input: Entity<InputState>,
+    pub(crate) profile_modal: Option<profile::ProfileModalState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) account_menu: account::AccountMenuState,
     pub(crate) search: search::SearchState,
@@ -173,6 +181,17 @@ impl LoginApp {
         let highlight_keywords_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Enter keywords separated by commas...")
         });
+        let profile_first_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("First name"));
+        let profile_last_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Last name"));
+        let profile_username_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Username"));
+        let profile_nickname_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Nickname"));
+        let profile_position_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Position"));
+        let profile_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Email"));
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -230,6 +249,32 @@ impl LoginApp {
                 window,
                 Self::on_auto_responder_message_event,
             ),
+            cx.subscribe_in(
+                &profile_first_name_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_last_name_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_username_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_nickname_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_position_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(&profile_email_input, window, Self::on_profile_input_event),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
@@ -324,6 +369,13 @@ impl LoginApp {
             auto_responder_message_input,
             mention_keywords_input,
             highlight_keywords_input,
+            profile_first_name_input,
+            profile_last_name_input,
+            profile_username_input,
+            profile_nickname_input,
+            profile_position_input,
+            profile_email_input,
+            profile_modal: None,
             user_settings_modal: None,
             account_menu: account::AccountMenuState::default(),
             search,
@@ -2690,6 +2742,36 @@ impl LoginApp {
         }
     }
 
+    fn on_profile_input_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        let value = state.read(cx).value().to_string();
+        if state == &self.profile_first_name_input {
+            modal.draft.first_name = value;
+        } else if state == &self.profile_last_name_input {
+            modal.draft.last_name = value;
+        } else if state == &self.profile_username_input {
+            modal.draft.username = value;
+        } else if state == &self.profile_nickname_input {
+            modal.draft.nickname = value;
+        } else if state == &self.profile_position_input {
+            modal.draft.position = value;
+        } else if state == &self.profile_email_input {
+            modal.draft.email = value;
+        }
+        cx.notify();
+    }
+
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
@@ -3358,6 +3440,7 @@ impl LoginApp {
         self.post_emoji_query.clear();
         self.post_emoji_category = None;
         self.forward_modal = None;
+        self.profile_modal = None;
         self.user_settings_modal = None;
         self.forward_channel_filter.clear();
         self.timezone_search_query.clear();
@@ -3941,6 +4024,386 @@ impl LoginApp {
             self.forward_modal = None;
             cx.notify();
         }
+    }
+
+    pub(crate) fn open_profile_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        self.account_menu.close();
+        self.post_overlay = None;
+        self.forward_modal = None;
+        self.search.dropdown_open = false;
+        self.user_settings_modal = None;
+        self.profile_modal = Some(profile::ProfileModalState::open(&session.user));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (user_res, config_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let user = mattermost::fetch_current_user(&session);
+                    let config = mattermost::fetch_server_client_config(&session);
+                    (user, config)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let Some(current_user) = this
+                    .session
+                    .as_ref()
+                    .filter(|s| s.user.id == expected_user_id)
+                    .map(|s| s.user.clone())
+                else {
+                    return;
+                };
+
+                let is_busy = this.profile_modal.as_ref().is_some_and(|m| m.is_busy());
+                let mut refresh_err: Option<String> = None;
+
+                match config_res {
+                    Ok(config) => {
+                        if !is_busy {
+                            this.server_client_config = config;
+                        }
+                    }
+                    Err(err) => {
+                        refresh_err = Some(err);
+                    }
+                }
+
+                let mut latest_user = current_user;
+                match user_res {
+                    Ok(user) => {
+                        if !is_busy {
+                            latest_user = user.clone();
+                            this.apply_updated_user(user);
+                            this.rebuild_active_timeline(true, cx);
+                        }
+                    }
+                    Err(err) if refresh_err.is_none() => {
+                        refresh_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+
+                if let Some(modal) = this.profile_modal.as_mut() {
+                    modal.finish_refresh(&latest_user, refresh_err);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .profile_modal
+            .as_ref()
+            .is_some_and(|modal| modal.can_close())
+        {
+            self.profile_modal = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_profile_edit(
+        &mut self,
+        section: profile::ProfileSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        let locks = profile::ProfileLocks::from_user_and_config(&user, &self.server_client_config);
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        modal.draft = profile::ProfileDraft::from_user(&user);
+        if !modal.begin_edit(section, &locks) {
+            return;
+        }
+        let draft = modal.draft.clone();
+        match section {
+            profile::ProfileSection::FullName => {
+                self.profile_first_name_input.update(cx, |state, cx| {
+                    state.set_value(&draft.first_name, window, cx)
+                });
+                self.profile_last_name_input.update(cx, |state, cx| {
+                    state.set_value(&draft.last_name, window, cx)
+                });
+            }
+            profile::ProfileSection::Username => {
+                self.profile_username_input
+                    .update(cx, |state, cx| state.set_value(&draft.username, window, cx));
+            }
+            profile::ProfileSection::Nickname => {
+                self.profile_nickname_input
+                    .update(cx, |state, cx| state.set_value(&draft.nickname, window, cx));
+            }
+            profile::ProfileSection::Position => {
+                self.profile_position_input
+                    .update(cx, |state, cx| state.set_value(&draft.position, window, cx));
+            }
+            profile::ProfileSection::Email => {
+                self.profile_email_input
+                    .update(cx, |state, cx| state.set_value(&draft.email, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_profile_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.cancel_edit(&user);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_profile_section(
+        &mut self,
+        section: profile::ProfileSection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let locks =
+            profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
+        let mut optimistic_user = session.user.clone();
+        let pending = match self.profile_modal.as_mut() {
+            Some(modal) => {
+                match modal.prepare_section_save(section, &mut optimistic_user, &locks) {
+                    Ok(pending) => pending,
+                    Err(err) => {
+                        modal.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => return,
+        };
+
+        self.apply_updated_user(optimistic_user);
+        self.rebuild_active_timeline(true, cx);
+        cx.notify();
+
+        let expected_user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let patch = pending.request.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::update_current_user_profile(&session, &patch) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(updated_user) => {
+                        this.apply_updated_user(updated_user.clone());
+                        this.rebuild_active_timeline(true, cx);
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_save_ok(&updated_user);
+                        }
+                    }
+                    Err(err) => {
+                        let mut rolled_back = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.clone())
+                            .unwrap_or_default();
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_save_err(err, &mut rolled_back, &pending);
+                        }
+                        this.apply_updated_user(rolled_back);
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn upload_profile_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let locks =
+            profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
+        if let Some(modal) = self.profile_modal.as_mut()
+            && let Err(err) = modal.begin_picture_action(&locks)
+        {
+            modal.error = Some(err);
+            cx.notify();
+            return;
+        }
+        cx.notify();
+
+        let expected_user_id = session.user.id.clone();
+        let max_file_size = self
+            .server_client_config
+            .max_file_size
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| *v > 0);
+        let paths_rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a profile picture".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let selected = match paths_rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => None,
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_picture_err(format!("File dialog failed: {err}"));
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => None,
+            };
+
+            let Some(path) = selected else {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(modal) = this.profile_modal.as_mut() {
+                        modal.finish_picture_ok();
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("profile.png")
+                .to_string();
+            let user_id = expected_user_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|err| format!("Failed to read image: {err}"))?;
+                    if let Some(limit) = max_file_size
+                        && bytes.len() > limit
+                    {
+                        return Err(format!(
+                            "Selected image exceeds maximum allowed size ({limit} bytes)."
+                        ));
+                    }
+                    mattermost::upload_user_profile_image(&session, &user_id, &filename, &bytes)?;
+                    let updated_user = mattermost::fetch_current_user(&session).ok();
+                    Ok(updated_user)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(maybe_user) => {
+                        if let Some(user) = maybe_user {
+                            this.apply_updated_user(user);
+                        }
+                        this.avatars.remove(&expected_user_id);
+                        this.ensure_avatar_loaded(&expected_user_id, cx);
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_picture_ok();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_picture_err(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn delete_profile_picture(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let locks =
+            profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
+        if let Some(modal) = self.profile_modal.as_mut()
+            && let Err(err) = modal.begin_picture_action(&locks)
+        {
+            modal.error = Some(err);
+            cx.notify();
+            return;
+        }
+        cx.notify();
+
+        let expected_user_id = session.user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let user_id = expected_user_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::delete_user_profile_image(&session, &user_id)?;
+                    let updated_user = mattermost::fetch_current_user(&session).ok();
+                    Ok(updated_user)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(maybe_user) => {
+                        if let Some(user) = maybe_user {
+                            this.apply_updated_user(user);
+                        }
+                        this.avatars.remove(&expected_user_id);
+                        this.ensure_avatar_loaded(&expected_user_id, cx);
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_picture_ok();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_picture_err(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_user_settings(&mut self, cx: &mut Context<Self>) {
@@ -5055,6 +5518,16 @@ impl Render for LoginApp {
                     return;
                 }
                 let ks = &event.keystroke;
+                if let Some(modal) = this.profile_modal.as_ref() {
+                    if ks.key == "escape" {
+                        if modal.expanded_section.is_some() && !modal.is_busy() {
+                            this.cancel_profile_edit(cx);
+                        } else {
+                            this.close_profile_modal(cx);
+                        }
+                    }
+                    return;
+                }
                 if let Some(modal) = this.user_settings_modal.as_ref() {
                     if ks.key == "escape" {
                         if modal.confirm_deactivate_account {
@@ -5247,6 +5720,9 @@ impl Render for LoginApp {
             })
             .when_some(self.user_settings_modal.as_ref(), |this, modal| {
                 this.child(settings::render_user_settings_modal(self, modal, cx))
+            })
+            .when_some(self.profile_modal.as_ref(), |this, modal| {
+                this.child(profile::render_profile_modal(self, modal, cx))
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))
