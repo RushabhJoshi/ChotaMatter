@@ -444,6 +444,90 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub build_enterprise_ready: String,
+    #[serde(
+        rename = "LdapFirstNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_first_name_attribute_set: String,
+    #[serde(
+        rename = "LdapLastNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_last_name_attribute_set: String,
+    #[serde(
+        rename = "LdapNicknameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_nickname_attribute_set: String,
+    #[serde(
+        rename = "LdapPositionAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_position_attribute_set: String,
+    #[serde(
+        rename = "LdapEmailAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_email_attribute_set: String,
+    #[serde(
+        rename = "LdapUsernameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_username_attribute_set: String,
+    #[serde(
+        rename = "LdapPictureAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub ldap_picture_attribute_set: String,
+    #[serde(
+        rename = "SamlFirstNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_first_name_attribute_set: String,
+    #[serde(
+        rename = "SamlLastNameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_last_name_attribute_set: String,
+    #[serde(
+        rename = "SamlNicknameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_nickname_attribute_set: String,
+    #[serde(
+        rename = "SamlPositionAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_position_attribute_set: String,
+    #[serde(
+        rename = "SamlEmailAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_email_attribute_set: String,
+    #[serde(
+        rename = "SamlUsernameAttributeSet",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub saml_username_attribute_set: String,
+    #[serde(
+        rename = "MaxFileSize",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub max_file_size: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -1229,6 +1313,100 @@ pub fn save_preferences(session: &LoginSuccess, preferences: &[Preference]) -> R
     }
     let _: serde_json::Value =
         auth_put_json(session, "/api/v4/users/me/preferences", &preferences)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+pub struct UpdateUserProfileRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+pub fn update_current_user_profile(
+    session: &LoginSuccess,
+    patch: &UpdateUserProfileRequest,
+) -> Result<MattermostUser, String> {
+    auth_put_json(session, "/api/v4/users/me", patch)
+}
+
+pub(crate) fn build_profile_image_multipart_body(
+    boundary: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<u8> {
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+pub fn upload_user_profile_image(
+    session: &LoginSuccess,
+    user_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to upload a profile picture.".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("Selected image file is empty.".to_string());
+    }
+    let token = require_token(session)?;
+    let boundary = format!(
+        "----MattermostProfileImageBoundary{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let body = build_profile_image_multipart_body(&boundary, filename, bytes);
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let url = format!("{}/api/v4/users/{encoded_id}/image", session.server_url);
+    let agent = build_agent();
+    let response = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("Origin", &session.server_url)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send(&body[..])
+        .map_err(|err| format!("Network error: {err}"))?;
+
+    let _: serde_json::Value = parse_json_response(response)?;
+    Ok(())
+}
+
+pub fn delete_user_profile_image(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to remove a profile picture.".to_string());
+    }
+    let encoded_id = percent_encode_path_segment(trimmed_id);
+    let path = format!("/api/v4/users/{encoded_id}/image");
+    let _: serde_json::Value = auth_delete_json(session, &path)?;
     Ok(())
 }
 
@@ -5253,5 +5431,85 @@ mod tests {
 
         let err = parse_logout_response("not-json");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn server_client_config_deserializes_profile_lock_flags() {
+        let raw = r#"{
+            "LdapFirstNameAttributeSet": "true",
+            "LdapLastNameAttributeSet": "false",
+            "LdapNicknameAttributeSet": "true",
+            "LdapPositionAttributeSet": "true",
+            "LdapEmailAttributeSet": "true",
+            "LdapUsernameAttributeSet": "true",
+            "LdapPictureAttributeSet": "true",
+            "SamlFirstNameAttributeSet": "true",
+            "SamlLastNameAttributeSet": "true",
+            "SamlNicknameAttributeSet": "false",
+            "SamlPositionAttributeSet": "false",
+            "SamlEmailAttributeSet": "true",
+            "SamlUsernameAttributeSet": "true",
+            "MaxFileSize": "52428800"
+        }"#;
+        let cfg: ServerClientConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.ldap_first_name_attribute_set, "true");
+        assert_eq!(cfg.ldap_last_name_attribute_set, "false");
+        assert_eq!(cfg.ldap_nickname_attribute_set, "true");
+        assert_eq!(cfg.ldap_position_attribute_set, "true");
+        assert_eq!(cfg.ldap_email_attribute_set, "true");
+        assert_eq!(cfg.ldap_username_attribute_set, "true");
+        assert_eq!(cfg.ldap_picture_attribute_set, "true");
+        assert_eq!(cfg.saml_first_name_attribute_set, "true");
+        assert_eq!(cfg.saml_last_name_attribute_set, "true");
+        assert_eq!(cfg.saml_nickname_attribute_set, "false");
+        assert_eq!(cfg.saml_position_attribute_set, "false");
+        assert_eq!(cfg.saml_email_attribute_set, "true");
+        assert_eq!(cfg.saml_username_attribute_set, "true");
+        assert_eq!(cfg.max_file_size, "52428800");
+    }
+
+    #[test]
+    fn update_user_profile_request_omits_none_fields() {
+        let req = UpdateUserProfileRequest {
+            first_name: Some("Ada".to_string()),
+            last_name: Some("Lovelace".to_string()),
+            username: None,
+            nickname: Some("ada".to_string()),
+            position: None,
+            email: None,
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["first_name"], "Ada");
+        assert_eq!(json["last_name"], "Lovelace");
+        assert_eq!(json["nickname"], "ada");
+        assert!(json.get("username").is_none());
+        assert!(json.get("position").is_none());
+        assert!(json.get("email").is_none());
+    }
+
+    #[test]
+    fn build_profile_image_multipart_body_uses_image_field() {
+        let body = build_profile_image_multipart_body("bound123", "avatar.png", b"PNGDATA");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("--bound123\r\n"));
+        assert!(
+            text.contains(
+                "Content-Disposition: form-data; name=\"image\"; filename=\"avatar.png\""
+            )
+        );
+        assert!(text.contains("PNGDATA"));
+        assert!(text.ends_with("--bound123--\r\n"));
+    }
+
+    #[test]
+    fn profile_image_helpers_reject_empty_inputs() {
+        let session = LoginSuccess {
+            server_url: "https://chat.example.com".to_string(),
+            token: Some("tok".to_string()),
+            user: MattermostUser::default(),
+        };
+        assert!(upload_user_profile_image(&session, "   ", "a.png", b"123").is_err());
+        assert!(upload_user_profile_image(&session, "u1", "a.png", b"").is_err());
+        assert!(delete_user_profile_image(&session, "  ").is_err());
     }
 }
