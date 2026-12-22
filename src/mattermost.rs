@@ -481,6 +481,48 @@ pub struct UserStatus {
     pub user_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub dnd_end_time: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UpdateUserStatusRequest {
+    pub user_id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dnd_end_time: Option<i64>,
+    pub manual: bool,
+}
+
+impl UpdateUserStatusRequest {
+    pub fn new(
+        user_id: impl Into<String>,
+        status: impl Into<String>,
+        dnd_end_time: Option<i64>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            status: status.into(),
+            dnd_end_time,
+            manual: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StatusOkResponse {
+    #[serde(default)]
+    status: String,
+}
+
+#[cfg(test)]
+pub fn parse_logout_response(raw: &str) -> Result<(), String> {
+    let parsed: StatusOkResponse =
+        serde_json::from_str(raw).map_err(|e| format!("Failed to parse logout response: {e}"))?;
+    let _ = parsed.status;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1397,6 +1439,24 @@ pub fn fetch_user_statuses(
         all_statuses.extend(statuses);
     }
     Ok(all_statuses)
+}
+
+pub fn update_user_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &str,
+    dnd_end_time: Option<i64>,
+) -> Result<UserStatus, String> {
+    let path = format!("/api/v4/users/{user_id}/status");
+    let body = UpdateUserStatusRequest::new(user_id, status, dnd_end_time);
+    auth_put_json(session, &path, &body)
+}
+
+pub fn logout_user(session: &LoginSuccess) -> Result<(), String> {
+    let resp: StatusOkResponse =
+        auth_post_json(session, "/api/v4/users/logout", &serde_json::json!({}))?;
+    let _ = resp.status;
+    Ok(())
 }
 
 pub fn fetch_users_by_ids(
@@ -5154,5 +5214,44 @@ mod tests {
         assert_eq!(post_list.posts["p-newest"].message, "Newest saved note");
         assert_eq!(post_list.posts["p-older"].message, "Older saved note");
         assert!(post_list.matches.is_empty());
+    }
+
+    #[test]
+    fn update_user_status_request_serializes_without_dnd_end_time_when_none() {
+        let req = UpdateUserStatusRequest::new("u-1", "dnd", None);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["user_id"], "u-1");
+        assert_eq!(json["status"], "dnd");
+        assert_eq!(json["manual"], true);
+        assert!(json.get("dnd_end_time").is_none());
+
+        let timed = UpdateUserStatusRequest::new("u-1", "dnd", Some(1700003600));
+        let timed_json = serde_json::to_value(&timed).unwrap();
+        assert_eq!(timed_json["dnd_end_time"], 1700003600);
+    }
+
+    #[test]
+    fn user_status_response_deserializes_with_optional_fields() {
+        let raw = r#"{
+            "user_id": "u-1",
+            "status": "dnd",
+            "manual": true,
+            "dnd_end_time": 1700003600,
+            "last_activity_at": 1700000000000
+        }"#;
+        let parsed: UserStatus = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.user_id, "u-1");
+        assert_eq!(parsed.status, "dnd");
+        assert!(parsed.manual);
+        assert_eq!(parsed.dnd_end_time, 1700003600);
+    }
+
+    #[test]
+    fn logout_response_parses_ok_and_rejects_invalid_json() {
+        let ok = parse_logout_response(r#"{"status":"OK"}"#);
+        assert!(ok.is_ok());
+
+        let err = parse_logout_response("not-json");
+        assert!(err.is_err());
     }
 }

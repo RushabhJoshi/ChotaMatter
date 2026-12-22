@@ -1,3 +1,4 @@
+mod account;
 mod chat;
 mod composer;
 mod icons;
@@ -123,6 +124,7 @@ pub(crate) struct LoginApp {
     pub(crate) mention_keywords_input: Entity<InputState>,
     pub(crate) highlight_keywords_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
+    pub(crate) account_menu: account::AccountMenuState,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
@@ -323,6 +325,7 @@ impl LoginApp {
             mention_keywords_input,
             highlight_keywords_input,
             user_settings_modal: None,
+            account_menu: account::AccountMenuState::default(),
             search,
             toast_message: None,
             toast_seq: 0,
@@ -3226,16 +3229,99 @@ impl LoginApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_account_menu(&mut self, cx: &mut Context<Self>) {
+        self.account_menu.toggle();
+        cx.notify();
+    }
+
+    pub(crate) fn close_account_menu(&mut self, cx: &mut Context<Self>) {
+        if self.account_menu.is_open {
+            self.account_menu.close();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_own_presence_status(
+        &mut self,
+        status: account::PresenceStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let user_id = session.user.id.clone();
+        let statuses = self
+            .sidebar_data
+            .as_mut()
+            .map(|s| &mut s.statuses_by_user_id);
+        if !self
+            .account_menu
+            .begin_status_update(&user_id, status, &mut self.own_status, statuses)
+        {
+            return;
+        }
+        cx.notify();
+
+        let status_str = status.as_str().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    mattermost::update_user_status(&session, &user_id, &status_str, None)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let uid = this
+                    .session
+                    .as_ref()
+                    .map(|s| s.user.id.clone())
+                    .unwrap_or_default();
+                let statuses = this
+                    .sidebar_data
+                    .as_mut()
+                    .map(|s| &mut s.statuses_by_user_id);
+                match result {
+                    Ok(updated) => {
+                        this.account_menu.finish_status_update_ok(
+                            &uid,
+                            &updated.status,
+                            &mut this.own_status,
+                            statuses,
+                        );
+                    }
+                    Err(err) => {
+                        this.account_menu.finish_status_update_err(
+                            &uid,
+                            err.clone(),
+                            &mut this.own_status,
+                            statuses,
+                        );
+                        this.show_toast(format!("Failed to update status: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_session = self.session.take();
         cx.background_executor()
             .spawn(async move {
+                if let Some(session) = prev_session
+                    && let Err(err) = mattermost::logout_user(&session)
+                {
+                    eprintln!("Warning: server logout request failed: {err}");
+                }
                 if let Err(err) = session_store::clear_session() {
                     eprintln!("Warning: failed to clear session from OS keyring: {err}");
                 }
             })
             .detach();
         self.stop_websocket();
-        self.session = None;
+        self.account_menu = account::AccountMenuState::default();
         self.own_status = None;
         self.error_message = None;
         self.login_notice = None;
@@ -5013,7 +5099,9 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.forward_modal.is_some() {
+                    if this.account_menu.is_open {
+                        this.close_account_menu(cx);
+                    } else if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
                     } else if this.post_overlay.is_some() {
                         this.close_post_overlay(cx);
@@ -5143,6 +5231,13 @@ impl Render for LoginApp {
             .when(self.search.dropdown_open, |this| {
                 if let Some(session) = self.session.as_ref() {
                     this.child(search::render_search_popover(self, session, cx))
+                } else {
+                    this
+                }
+            })
+            .when(self.account_menu.is_open, |this| {
+                if let Some(session) = self.session.as_ref() {
+                    this.child(account::render_account_menu_popover(self, session, cx))
                 } else {
                     this
                 }

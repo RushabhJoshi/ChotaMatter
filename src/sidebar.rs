@@ -226,40 +226,21 @@ fn render_sidebar_header(
                 ),
         )
         .child(
-            div()
-                .h_flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("sidebar-refresh-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                        .child(icon(AssetIconName::RefreshCw, 14., rgba(SIDEBAR_TEXT), cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_sidebar(cx);
-                        })),
-                )
-                .child(
-                    div()
-                        .id("sidebar-header-signout-btn")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
-                        .child(icon(AssetIconName::LogOut, 14., rgba(SIDEBAR_TEXT), cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.sign_out(window, cx);
-                        })),
-                ),
+            div().h_flex().items_center().gap_1().child(
+                div()
+                    .id("sidebar-refresh-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
+                    .child(icon(AssetIconName::RefreshCw, 14., rgba(SIDEBAR_TEXT), cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_sidebar(cx);
+                    })),
+            ),
         )
 }
 
