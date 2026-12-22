@@ -131,12 +131,15 @@ pub(crate) struct LoginApp {
     pub(crate) profile_position_input: Entity<InputState>,
     pub(crate) profile_email_input: Entity<InputState>,
     pub(crate) profile_modal: Option<profile::ProfileModalState>,
+    pub(crate) dnd_custom_date_input: Entity<InputState>,
+    pub(crate) dnd_custom_time_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) account_menu: account::AccountMenuState,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
     pub(crate) own_status: Option<String>,
+    pub(crate) own_dnd_end_time: Option<i64>,
     window_is_active: bool,
     notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
     websocket_handle: Option<websocket::WebSocketClientHandle>,
@@ -192,6 +195,9 @@ impl LoginApp {
         let profile_position_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Position"));
         let profile_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Email"));
+        let dnd_custom_date_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        let dnd_custom_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -376,12 +382,15 @@ impl LoginApp {
             profile_position_input,
             profile_email_input,
             profile_modal: None,
+            dnd_custom_date_input,
+            dnd_custom_time_input,
             user_settings_modal: None,
             account_menu: account::AccountMenuState::default(),
             search,
             toast_message: None,
             toast_seq: 0,
             own_status: None,
+            own_dnd_end_time: None,
             window_is_active: window.is_window_active(),
             notification_click_tx,
             websocket_handle: None,
@@ -3328,6 +3337,113 @@ impl LoginApp {
         status: account::PresenceStatus,
         cx: &mut Context<Self>,
     ) {
+        self.set_own_presence_status_with_dnd(status, None, cx);
+    }
+
+    pub(crate) fn set_dnd_with_duration(
+        &mut self,
+        duration: account::DndDuration,
+        cx: &mut Context<Self>,
+    ) {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        let end_time = account::compute_dnd_end_time(duration, now_secs, &tz);
+        self.set_own_presence_status_with_dnd(
+            account::PresenceStatus::DoNotDisturb,
+            Some(end_time),
+            cx,
+        );
+    }
+
+    pub(crate) fn open_dnd_custom_time_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        let (date_str, time_str) = account::default_custom_dnd_date_time(now_secs, &tz);
+        self.dnd_custom_date_input.update(cx, |state, cx| {
+            state.set_value(date_str, window, cx);
+        });
+        self.dnd_custom_time_input.update(cx, |state, cx| {
+            state.set_value(time_str, window, cx);
+        });
+        self.account_menu.open_dnd_custom_modal();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_dnd_custom_time(&mut self, cx: &mut Context<Self>) {
+        let date_str = self.dnd_custom_date_input.read(cx).value().to_string();
+        let time_str = self.dnd_custom_time_input.read(cx).value().to_string();
+        let now_secs = jiff::Timestamp::now().as_second();
+        let tz = self.display_settings().timezone;
+        match account::parse_and_validate_custom_dnd_datetime(&date_str, &time_str, now_secs, &tz) {
+            Ok(end_time) => {
+                self.set_own_presence_status_with_dnd(
+                    account::PresenceStatus::DoNotDisturb,
+                    Some(end_time),
+                    cx,
+                );
+            }
+            Err(err) => {
+                if let Some(modal) = self.account_menu.dnd_custom_modal.as_mut() {
+                    modal.error = Some(err);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn confirm_ooo_reset_modal(&mut self, cx: &mut Context<Self>) {
+        let Some((target, dnd_end_time, dont_ask_again)) = self.account_menu.confirm_ooo_reset()
+        else {
+            return;
+        };
+        self.execute_status_update(target, dnd_end_time, true, dont_ask_again, cx);
+    }
+
+    fn set_own_presence_status_with_dnd(
+        &mut self,
+        status: account::PresenceStatus,
+        dnd_end_time: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let current_status =
+            account::PresenceStatus::from_str_or_offline(self.own_status.as_deref());
+        let has_auto_reset =
+            mattermost::has_auto_reset_manual_status(&self.preferences, &session.user.id);
+        match self.account_menu.request_status_change(
+            current_status,
+            status,
+            dnd_end_time,
+            has_auto_reset,
+        ) {
+            account::StatusChangeAction::Ignored => {}
+            account::StatusChangeAction::PromptOooReset => {
+                cx.notify();
+            }
+            account::StatusChangeAction::Apply {
+                status,
+                dnd_end_time,
+                disable_auto_responder,
+            } => {
+                self.execute_status_update(status, dnd_end_time, disable_auto_responder, false, cx);
+            }
+        }
+    }
+
+    fn execute_status_update(
+        &mut self,
+        status: account::PresenceStatus,
+        dnd_end_time: Option<i64>,
+        disable_auto_responder: bool,
+        save_auto_reset_pref: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -3342,14 +3458,48 @@ impl LoginApp {
         {
             return;
         }
+        let prev_dnd_end_time = self.own_dnd_end_time;
+        self.own_dnd_end_time = if status == account::PresenceStatus::DoNotDisturb {
+            dnd_end_time
+        } else {
+            None
+        };
         cx.notify();
 
         let status_str = status.as_str().to_string();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let result: Result<
+                (
+                    mattermost::UserStatus,
+                    Option<mattermost::Preference>,
+                    Option<mattermost::MattermostUser>,
+                ),
+                String,
+            > = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::update_user_status(&session, &user_id, &status_str, None)
+                    let saved_pref = if save_auto_reset_pref {
+                        let pref = mattermost::Preference::auto_reset_manual_status(&user_id);
+                        mattermost::save_preferences(&session, std::slice::from_ref(&pref))?;
+                        Some(pref)
+                    } else {
+                        None
+                    };
+                    let updated_user = if disable_auto_responder {
+                        Some(mattermost::patch_current_user_notify_props(
+                            &session,
+                            &[("auto_responder_active".to_string(), "false".to_string())],
+                        )?)
+                    } else {
+                        None
+                    };
+                    let updated_status = mattermost::update_user_status(
+                        &session,
+                        &user_id,
+                        &status_str,
+                        dnd_end_time,
+                    )?;
+                    Ok((updated_status, saved_pref, updated_user))
                 })
                 .await;
 
@@ -3359,12 +3509,32 @@ impl LoginApp {
                     .as_ref()
                     .map(|s| s.user.id.clone())
                     .unwrap_or_default();
-                let statuses = this
-                    .sidebar_data
-                    .as_mut()
-                    .map(|s| &mut s.statuses_by_user_id);
                 match result {
-                    Ok(updated) => {
+                    Ok((updated, saved_pref, updated_user)) => {
+                        if let Some(pref) = saved_pref {
+                            if let Some(existing) = this
+                                .preferences
+                                .iter_mut()
+                                .find(|p| p.category == pref.category && p.name == pref.name)
+                            {
+                                existing.value = pref.value;
+                            } else {
+                                this.preferences.push(pref);
+                            }
+                            this.sync_preferences_to_workspace(cx);
+                        }
+                        if let Some(user) = updated_user {
+                            this.apply_updated_user(user);
+                        }
+                        this.own_dnd_end_time = if updated.status == "dnd" {
+                            Some(updated.dnd_end_time)
+                        } else {
+                            None
+                        };
+                        let statuses = this
+                            .sidebar_data
+                            .as_mut()
+                            .map(|s| &mut s.statuses_by_user_id);
                         this.account_menu.finish_status_update_ok(
                             &uid,
                             &updated.status,
@@ -3373,6 +3543,11 @@ impl LoginApp {
                         );
                     }
                     Err(err) => {
+                        this.own_dnd_end_time = prev_dnd_end_time;
+                        let statuses = this
+                            .sidebar_data
+                            .as_mut()
+                            .map(|s| &mut s.statuses_by_user_id);
                         this.account_menu.finish_status_update_err(
                             &uid,
                             err.clone(),
@@ -3405,6 +3580,7 @@ impl LoginApp {
         self.stop_websocket();
         self.account_menu = account::AccountMenuState::default();
         self.own_status = None;
+        self.own_dnd_end_time = None;
         self.error_message = None;
         self.login_notice = None;
         self.teams.clear();
@@ -5572,7 +5748,13 @@ impl Render for LoginApp {
                     }
                     cx.notify();
                 } else if ks.key == "escape" {
-                    if this.account_menu.is_open {
+                    if this.account_menu.ooo_reset_modal.is_some() {
+                        this.account_menu.cancel_ooo_reset();
+                        cx.notify();
+                    } else if this.account_menu.dnd_custom_modal.is_some() {
+                        this.account_menu.close_dnd_custom_modal();
+                        cx.notify();
+                    } else if this.account_menu.is_open {
                         this.close_account_menu(cx);
                     } else if this.forward_modal.is_some() {
                         this.close_forward_modal(cx);
@@ -5714,6 +5896,13 @@ impl Render for LoginApp {
                 } else {
                     this
                 }
+            })
+            .when_some(
+                self.account_menu.dnd_custom_modal.as_ref(),
+                |this, modal| this.child(account::render_dnd_custom_time_modal(self, modal, cx)),
+            )
+            .when_some(self.account_menu.ooo_reset_modal.as_ref(), |this, modal| {
+                this.child(account::render_ooo_reset_confirm_modal(self, modal, cx))
             })
             .when_some(self.post_overlay.as_ref(), |this, overlay| {
                 this.child(chat::render_post_overlay(self, overlay, cx))
