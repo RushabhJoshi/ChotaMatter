@@ -130,6 +130,9 @@ pub(crate) struct LoginApp {
     pub(crate) profile_nickname_input: Entity<InputState>,
     pub(crate) profile_position_input: Entity<InputState>,
     pub(crate) profile_email_input: Entity<InputState>,
+    pub(crate) profile_current_password_input: Entity<InputState>,
+    pub(crate) profile_new_password_input: Entity<InputState>,
+    pub(crate) profile_confirm_password_input: Entity<InputState>,
     pub(crate) profile_modal: Option<profile::ProfileModalState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) account_menu: account::AccountMenuState,
@@ -192,6 +195,21 @@ impl LoginApp {
         let profile_position_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Position"));
         let profile_email_input = cx.new(|cx| InputState::new(window, cx).placeholder("Email"));
+        let profile_current_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Current password")
+                .masked(true)
+        });
+        let profile_new_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("New password")
+                .masked(true)
+        });
+        let profile_confirm_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Confirm new password")
+                .masked(true)
+        });
         let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
@@ -275,6 +293,21 @@ impl LoginApp {
                 Self::on_profile_input_event,
             ),
             cx.subscribe_in(&profile_email_input, window, Self::on_profile_input_event),
+            cx.subscribe_in(
+                &profile_current_password_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_new_password_input,
+                window,
+                Self::on_profile_input_event,
+            ),
+            cx.subscribe_in(
+                &profile_confirm_password_input,
+                window,
+                Self::on_profile_input_event,
+            ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
@@ -375,6 +408,9 @@ impl LoginApp {
             profile_nickname_input,
             profile_position_input,
             profile_email_input,
+            profile_current_password_input,
+            profile_new_password_input,
+            profile_confirm_password_input,
             profile_modal: None,
             user_settings_modal: None,
             account_menu: account::AccountMenuState::default(),
@@ -2746,9 +2782,23 @@ impl LoginApp {
         &mut self,
         state: &Entity<InputState>,
         event: &InputEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            let is_password_editor = self.profile_modal.as_ref().is_some_and(|m| {
+                m.active_tab == profile::ProfileTab::Security
+                    && m.expanded_security_section == Some(profile::SecuritySection::Password)
+            });
+            if is_password_editor
+                && (state == &self.profile_current_password_input
+                    || state == &self.profile_new_password_input
+                    || state == &self.profile_confirm_password_input)
+            {
+                self.save_password_change(window, cx);
+            }
+            return;
+        }
         if !matches!(event, InputEvent::Change) {
             return;
         }
@@ -2768,6 +2818,12 @@ impl LoginApp {
             modal.draft.position = value;
         } else if state == &self.profile_email_input {
             modal.draft.email = value;
+        } else if state == &self.profile_current_password_input {
+            modal.password_draft.current_password = value;
+        } else if state == &self.profile_new_password_input {
+            modal.password_draft.new_password = value;
+        } else if state == &self.profile_confirm_password_input {
+            modal.password_draft.confirm_password = value;
         }
         cx.notify();
     }
@@ -3457,6 +3513,7 @@ impl LoginApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.clear_profile_password_inputs(window, cx);
         cx.notify();
     }
 
@@ -4397,6 +4454,230 @@ impl LoginApp {
                     Err(err) => {
                         if let Some(modal) = this.profile_modal.as_mut() {
                             modal.finish_picture_err(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_profile_password_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.profile_current_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.profile_new_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.profile_confirm_password_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    pub(crate) fn select_profile_tab(
+        &mut self,
+        tab: profile::ProfileTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.profile_modal.as_mut() else {
+            return;
+        };
+        if !modal.select_tab(tab) {
+            return;
+        }
+        self.clear_profile_password_inputs(window, cx);
+        if tab == profile::ProfileTab::Security {
+            self.load_profile_security_data(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn load_profile_security_data(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        let bg_user_id = expected_user_id.clone();
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.begin_security_load();
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (sessions_res, audits_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let sessions = mattermost::fetch_user_sessions(&session, &bg_user_id);
+                    let audits = mattermost::fetch_user_audits(&session, &bg_user_id);
+                    (sessions, audits)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                if let Some(modal) = this.profile_modal.as_mut() {
+                    modal.finish_security_load(sessions_res, audits_res);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_security_edit(
+        &mut self,
+        section: profile::SecuritySection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(user) = self.session.as_ref().map(|s| s.user.clone()) else {
+            return;
+        };
+        let opened = self
+            .profile_modal
+            .as_mut()
+            .is_some_and(|modal| modal.begin_security_edit(section, &user));
+        if !opened {
+            return;
+        }
+        if section == profile::SecuritySection::Password {
+            self.clear_profile_password_inputs(window, cx);
+            let focus = self
+                .profile_current_password_input
+                .read(cx)
+                .focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_security_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.profile_modal.as_mut() {
+            modal.cancel_security_edit();
+        }
+        self.clear_profile_password_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_password_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let current_password = self
+            .profile_current_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let new_password = self.profile_new_password_input.read(cx).value().to_string();
+        let confirm_password = self
+            .profile_confirm_password_input
+            .read(cx)
+            .value()
+            .to_string();
+
+        let req = match self.profile_modal.as_mut() {
+            Some(modal) => {
+                modal.password_draft = profile::PasswordDraft {
+                    current_password,
+                    new_password,
+                    confirm_password,
+                };
+                match modal.prepare_password_change(&session.user, &self.server_client_config) {
+                    Ok(req) => req,
+                    Err(err) => {
+                        modal.error = Some(err);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            None => return,
+        };
+        self.clear_profile_password_inputs(window, cx);
+        cx.notify();
+
+        let expected_user_id = session.user.id.clone();
+        let bg_user_id = expected_user_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::update_user_password(&session, &bg_user_id, &req) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_password_change_ok();
+                        }
+                        this.show_toast("Password updated", false, cx);
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_password_change_err(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn revoke_profile_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let expected_user_id = session.user.id.clone();
+        let target_id = match self.profile_modal.as_mut() {
+            Some(modal) => match modal.begin_revoke_session(&session_id) {
+                Ok(id) => id,
+                Err(err) => {
+                    modal.error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => return,
+        };
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::revoke_user_session(&session, &target_id) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.user.id != expected_user_id)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_revoke_session_ok(&session_id);
+                        }
+                        this.show_toast("Session revoked", false, cx);
+                    }
+                    Err(err) => {
+                        if let Some(modal) = this.profile_modal.as_mut() {
+                            modal.finish_revoke_session_err(err);
                         }
                     }
                 }
@@ -5522,6 +5803,8 @@ impl Render for LoginApp {
                     if ks.key == "escape" {
                         if modal.expanded_section.is_some() && !modal.is_busy() {
                             this.cancel_profile_edit(cx);
+                        } else if modal.expanded_security_section.is_some() && !modal.is_busy() {
+                            this.cancel_security_edit(window, cx);
                         } else {
                             this.close_profile_modal(cx);
                         }

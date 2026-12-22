@@ -528,6 +528,42 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub max_file_size: String,
+    #[serde(
+        rename = "PasswordMinimumLength",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_minimum_length: String,
+    #[serde(
+        rename = "PasswordMaximumLength",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_maximum_length: String,
+    #[serde(
+        rename = "PasswordRequireLowercase",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_lowercase: String,
+    #[serde(
+        rename = "PasswordRequireUppercase",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_uppercase: String,
+    #[serde(
+        rename = "PasswordRequireNumber",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_number: String,
+    #[serde(
+        rename = "PasswordRequireSymbol",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub password_require_symbol: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -1337,6 +1373,120 @@ pub fn update_current_user_profile(
     patch: &UpdateUserProfileRequest,
 ) -> Result<MattermostUser, String> {
     auth_put_json(session, "/api/v4/users/me", patch)
+}
+
+#[derive(Clone, Serialize, Default, PartialEq, Eq)]
+pub struct UpdatePasswordRequest {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub current_password: String,
+    pub new_password: String,
+}
+
+impl std::fmt::Debug for UpdatePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdatePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub fn update_user_password(
+    session: &LoginSuccess,
+    user_id: &str,
+    request: &UpdatePasswordRequest,
+) -> Result<(), String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to update password.".to_string());
+    }
+    if request.new_password.is_empty() {
+        return Err("New password is required.".to_string());
+    }
+    let path = format!("/api/v4/users/{trimmed_id}/password");
+    let _: serde_json::Value = auth_put_json(session, &path, request)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UserSession {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub last_activity_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub device_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub roles: String,
+    #[serde(default)]
+    pub is_oauth: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub props: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct RevokeSessionRequest {
+    pub session_id: String,
+}
+
+pub fn fetch_user_sessions(
+    session: &LoginSuccess,
+    user_id: &str,
+) -> Result<Vec<UserSession>, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to fetch active sessions.".to_string());
+    }
+    let path = format!("/api/v4/users/{trimmed_id}/sessions");
+    auth_get_json(session, &path)
+}
+
+pub fn revoke_user_session(session: &LoginSuccess, session_id: &str) -> Result<(), String> {
+    let trimmed_id = session_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("Session ID is required to revoke a session.".to_string());
+    }
+    let _: serde_json::Value = auth_post_json(
+        session,
+        "/api/v4/users/sessions/revoke",
+        &RevokeSessionRequest {
+            session_id: trimmed_id.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct UserAudit {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub user_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub extra_info: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ip_address: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub session_id: String,
+}
+
+pub fn fetch_user_audits(session: &LoginSuccess, user_id: &str) -> Result<Vec<UserAudit>, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to fetch access history.".to_string());
+    }
+    let path = format!("/api/v4/users/{trimmed_id}/audits");
+    auth_get_json(session, &path)
 }
 
 pub(crate) fn build_profile_image_multipart_body(
@@ -5511,5 +5661,119 @@ mod tests {
         assert!(upload_user_profile_image(&session, "   ", "a.png", b"123").is_err());
         assert!(upload_user_profile_image(&session, "u1", "a.png", b"").is_err());
         assert!(delete_user_profile_image(&session, "  ").is_err());
+    }
+
+    #[test]
+    fn server_client_config_parses_password_rules() {
+        let raw = serde_json::json!({
+            "PasswordMinimumLength": "10",
+            "PasswordMaximumLength": "64",
+            "PasswordRequireLowercase": "true",
+            "PasswordRequireUppercase": "true",
+            "PasswordRequireNumber": "true",
+            "PasswordRequireSymbol": "false"
+        });
+        let cfg: ServerClientConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(cfg.password_minimum_length, "10");
+        assert_eq!(cfg.password_maximum_length, "64");
+        assert_eq!(cfg.password_require_lowercase, "true");
+        assert_eq!(cfg.password_require_uppercase, "true");
+        assert_eq!(cfg.password_require_number, "true");
+        assert_eq!(cfg.password_require_symbol, "false");
+    }
+
+    #[test]
+    fn update_password_request_serializes_and_redacts_debug() {
+        let req = UpdatePasswordRequest {
+            current_password: "old-secret-password".to_string(),
+            new_password: "New-Secret-Password1!".to_string(),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["current_password"], "old-secret-password");
+        assert_eq!(json["new_password"], "New-Secret-Password1!");
+
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("old-secret-password"));
+        assert!(!debug_str.contains("New-Secret-Password1!"));
+        assert!(debug_str.contains("REDACTED"));
+    }
+
+    #[test]
+    fn user_session_and_audit_deserialize_without_exposing_token() {
+        let sessions_json = serde_json::json!([
+            {
+                "id": "sess-1",
+                "token": "secret-session-token-do-not-leak",
+                "create_at": 1700000000000_i64,
+                "expires_at": 1702592000000_i64,
+                "last_activity_at": 1700001234000_i64,
+                "user_id": "u1",
+                "device_id": "",
+                "roles": "system_user",
+                "is_oauth": false,
+                "props": {
+                    "os": "Linux",
+                    "platform": "Linux",
+                    "browser": "Desktop App",
+                    "ip": "192.168.1.10"
+                }
+            }
+        ]);
+        let sessions: Vec<UserSession> = serde_json::from_value(sessions_json).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "sess-1");
+        assert_eq!(sessions[0].last_activity_at, 1700001234000);
+        assert_eq!(
+            sessions[0].props.get("ip").and_then(|v| v.as_str()),
+            Some("192.168.1.10")
+        );
+        let session_debug = format!("{:?}", sessions[0]);
+        assert!(!session_debug.contains("secret-session-token-do-not-leak"));
+
+        let audits_json = serde_json::json!([
+            {
+                "id": "aud-1",
+                "create_at": 1700001234000_i64,
+                "user_id": "u1",
+                "action": "/api/v4/users/login",
+                "extra_info": "success",
+                "ip_address": "192.168.1.10",
+                "session_id": "sess-1"
+            }
+        ]);
+        let audits: Vec<UserAudit> = serde_json::from_value(audits_json).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].id, "aud-1");
+        assert_eq!(audits[0].action, "/api/v4/users/login");
+        assert_eq!(audits[0].ip_address, "192.168.1.10");
+        assert_eq!(audits[0].extra_info, "success");
+    }
+
+    #[test]
+    fn security_api_helpers_reject_empty_inputs() {
+        let session = LoginSuccess {
+            server_url: "https://chat.example.com".to_string(),
+            token: Some("tok".to_string()),
+            user: MattermostUser::default(),
+        };
+        let pw_req = UpdatePasswordRequest {
+            current_password: "old".to_string(),
+            new_password: "new".to_string(),
+        };
+        assert!(update_user_password(&session, "  ", &pw_req).is_err());
+        assert!(
+            update_user_password(
+                &session,
+                "u1",
+                &UpdatePasswordRequest {
+                    current_password: "old".to_string(),
+                    new_password: "".to_string(),
+                }
+            )
+            .is_err()
+        );
+        assert!(fetch_user_sessions(&session, " ").is_err());
+        assert!(revoke_user_session(&session, "").is_err());
+        assert!(fetch_user_audits(&session, "").is_err());
     }
 }
