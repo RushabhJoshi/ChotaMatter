@@ -97,6 +97,8 @@ pub struct MattermostUser {
     pub timezone: UserTimezone,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub notify_props: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub props: HashMap<String, String>,
 }
 
 impl MattermostUser {
@@ -337,6 +339,7 @@ pub struct OrderedSidebarCategories {
 }
 
 pub const CATEGORY_FLAGGED_POST: &str = "flagged_post";
+pub const CATEGORY_AUTO_RESET_MANUAL_STATUS: &str = "auto_reset_manual_status";
 pub const PREFERENCE_VALUE_TRUE: &str = "true";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -357,6 +360,16 @@ impl Preference {
             user_id: user_id.into(),
             category: CATEGORY_FLAGGED_POST.to_string(),
             name: post_id.into(),
+            value: PREFERENCE_VALUE_TRUE.to_string(),
+        }
+    }
+
+    pub fn auto_reset_manual_status(user_id: impl Into<String>) -> Self {
+        let uid = user_id.into();
+        Self {
+            user_id: uid.clone(),
+            category: CATEGORY_AUTO_RESET_MANUAL_STATUS.to_string(),
+            name: uid,
             value: PREFERENCE_VALUE_TRUE.to_string(),
         }
     }
@@ -444,6 +457,12 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub build_enterprise_ready: String,
+    #[serde(
+        rename = "EnableCustomUserStatuses",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub enable_custom_user_statuses: String,
     #[serde(
         rename = "LdapFirstNameAttributeSet",
         default,
@@ -566,6 +585,12 @@ pub struct ServerClientConfig {
     pub password_require_symbol: String,
 }
 
+impl ServerClientConfig {
+    pub fn is_custom_status_enabled(&self) -> bool {
+        self.enable_custom_user_statuses == "true"
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 pub struct ClientLicense {
     #[serde(
@@ -635,6 +660,95 @@ impl UpdateUserStatusRequest {
 struct StatusOkResponse {
     #[serde(default)]
     status: String,
+}
+
+pub const CUSTOM_STATUS_PREF_CATEGORY: &str = "custom_status";
+pub const RECENT_CUSTOM_STATUSES_PREF_NAME: &str = "recent_custom_statuses";
+pub const MAX_RECENT_CUSTOM_STATUSES: usize = 5;
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct CustomStatus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub emoji: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl CustomStatus {
+    pub fn new(
+        emoji: impl Into<String>,
+        text: impl Into<String>,
+        duration: Option<String>,
+        expires_at: Option<String>,
+    ) -> Self {
+        Self {
+            emoji: emoji.into(),
+            text: text.into(),
+            duration,
+            expires_at,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.emoji.trim().is_empty() && self.text.trim().is_empty()
+    }
+}
+
+pub fn is_custom_status_expired(status: &CustomStatus, now: jiff::Timestamp) -> bool {
+    let has_duration = status
+        .duration
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty());
+    if !has_duration {
+        return false;
+    }
+    let Some(raw_expiry) = status.expires_at.as_deref().map(str::trim) else {
+        return false;
+    };
+    if raw_expiry.is_empty() {
+        return false;
+    }
+    match raw_expiry.parse::<jiff::Timestamp>() {
+        Ok(expiry) => now >= expiry,
+        Err(_) => false,
+    }
+}
+
+pub fn parse_custom_status_from_user(
+    user: &MattermostUser,
+    now: jiff::Timestamp,
+) -> Option<CustomStatus> {
+    let raw = user.props.get("customStatus")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let status: CustomStatus = serde_json::from_str(raw).ok()?;
+    if status.is_empty() || is_custom_status_expired(&status, now) {
+        return None;
+    }
+    Some(status)
+}
+
+pub fn parse_recent_custom_statuses(prefs: &[Preference]) -> Vec<CustomStatus> {
+    let Some(raw) = find_preference(
+        prefs,
+        CUSTOM_STATUS_PREF_CATEGORY,
+        RECENT_CUSTOM_STATUSES_PREF_NAME,
+    )
+    .map(str::trim) else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut parsed: Vec<CustomStatus> = serde_json::from_str(raw).unwrap_or_default();
+    parsed.retain(|item| !item.is_empty());
+    parsed.truncate(MAX_RECENT_CUSTOM_STATUSES);
+    parsed
 }
 
 #[cfg(test)]
@@ -1780,6 +1894,43 @@ pub fn update_user_status(
     auth_put_json(session, &path, &body)
 }
 
+pub fn custom_status_path(user_id: &str) -> String {
+    format!("/api/v4/users/{user_id}/status/custom")
+}
+
+pub fn recent_custom_status_delete_path(user_id: &str) -> String {
+    format!("/api/v4/users/{user_id}/status/custom/recent/delete")
+}
+
+pub fn update_custom_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &CustomStatus,
+) -> Result<(), String> {
+    let path = custom_status_path(user_id);
+    let resp: StatusOkResponse = auth_put_json(session, &path, status)?;
+    let _ = resp.status;
+    Ok(())
+}
+
+pub fn unset_custom_status(session: &LoginSuccess, user_id: &str) -> Result<(), String> {
+    let path = custom_status_path(user_id);
+    let resp: StatusOkResponse = auth_delete_json(session, &path)?;
+    let _ = resp.status;
+    Ok(())
+}
+
+pub fn remove_recent_custom_status(
+    session: &LoginSuccess,
+    user_id: &str,
+    status: &CustomStatus,
+) -> Result<(), String> {
+    let path = recent_custom_status_delete_path(user_id);
+    let resp: StatusOkResponse = auth_post_json(session, &path, status)?;
+    let _ = resp.status;
+    Ok(())
+}
+
 pub fn logout_user(session: &LoginSuccess) -> Result<(), String> {
     let resp: StatusOkResponse =
         auth_post_json(session, "/api/v4/users/logout", &serde_json::json!({}))?;
@@ -2355,6 +2506,13 @@ pub(crate) fn find_preference<'a>(
         .iter()
         .find(|p| p.category == category && p.name == name)
         .map(|p| p.value.as_str())
+}
+
+pub(crate) fn has_auto_reset_manual_status(preferences: &[Preference], user_id: &str) -> bool {
+    matches!(
+        find_preference(preferences, CATEGORY_AUTO_RESET_MANUAL_STATUS, user_id),
+        Some(value) if !value.trim().is_empty() && !value.eq_ignore_ascii_case("false")
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5556,6 +5714,23 @@ mod tests {
         let timed = UpdateUserStatusRequest::new("u-1", "dnd", Some(1700003600));
         let timed_json = serde_json::to_value(&timed).unwrap();
         assert_eq!(timed_json["dnd_end_time"], 1700003600);
+
+        let clear = UpdateUserStatusRequest::new("u-1", "dnd", Some(0));
+        let clear_json = serde_json::to_value(&clear).unwrap();
+        assert_eq!(clear_json["dnd_end_time"], 0);
+    }
+
+    #[test]
+    fn auto_reset_manual_status_preference_helper_detects_saved_preference() {
+        let mut prefs = Vec::new();
+        assert!(!has_auto_reset_manual_status(&prefs, "u-1"));
+
+        prefs.push(Preference::auto_reset_manual_status("u-1"));
+        assert_eq!(prefs[0].category, CATEGORY_AUTO_RESET_MANUAL_STATUS);
+        assert_eq!(prefs[0].name, "u-1");
+        assert_eq!(prefs[0].value, PREFERENCE_VALUE_TRUE);
+        assert!(has_auto_reset_manual_status(&prefs, "u-1"));
+        assert!(!has_auto_reset_manual_status(&prefs, "u-2"));
     }
 
     #[test]
@@ -5581,6 +5756,95 @@ mod tests {
 
         let err = parse_logout_response("not-json");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn custom_status_config_gating_user_props_and_recent_list_parsing() {
+        let cfg: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableCustomUserStatuses":"true"}"#).unwrap();
+        assert!(cfg.is_custom_status_enabled());
+
+        let disabled_cfg: ServerClientConfig =
+            serde_json::from_str(r#"{"EnableCustomUserStatuses":"false"}"#).unwrap();
+        assert!(!disabled_cfg.is_custom_status_enabled());
+        assert!(!ServerClientConfig::default().is_custom_status_enabled());
+
+        let now: jiff::Timestamp = "2026-12-22T10:00:00Z".parse().unwrap();
+        let active_user: MattermostUser = serde_json::from_str(
+            r#"{
+                "id": "u-1",
+                "username": "alice",
+                "props": {
+                    "customStatus": "{\"emoji\":\"calendar\",\"text\":\"In a meeting\",\"duration\":\"one_hour\",\"expires_at\":\"2026-12-22T11:00:00Z\"}"
+                }
+            }"#,
+        )
+        .unwrap();
+        let parsed = parse_custom_status_from_user(&active_user, now).unwrap();
+        assert_eq!(parsed.emoji, "calendar");
+        assert_eq!(parsed.text, "In a meeting");
+        assert_eq!(parsed.duration.as_deref(), Some("one_hour"));
+
+        let expired_user: MattermostUser = serde_json::from_str(
+            r#"{
+                "id": "u-1",
+                "username": "alice",
+                "props": {
+                    "customStatus": "{\"emoji\":\"calendar\",\"text\":\"In a meeting\",\"duration\":\"one_hour\",\"expires_at\":\"2026-12-22T09:59:59Z\"}"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(parse_custom_status_from_user(&expired_user, now).is_none());
+
+        let prefs = vec![Preference {
+            user_id: "u-1".to_string(),
+            category: CUSTOM_STATUS_PREF_CATEGORY.to_string(),
+            name: RECENT_CUSTOM_STATUSES_PREF_NAME.to_string(),
+            value: serde_json::to_string(&vec![
+                CustomStatus::new("1", "One", None, None),
+                CustomStatus::new("2", "Two", None, None),
+                CustomStatus::new("3", "Three", None, None),
+                CustomStatus::new("4", "Four", None, None),
+                CustomStatus::new("5", "Five", None, None),
+                CustomStatus::new("6", "Six", None, None),
+            ])
+            .unwrap(),
+        }];
+        let recents = parse_recent_custom_statuses(&prefs);
+        assert_eq!(recents.len(), 5);
+        assert_eq!(recents[0].text, "One");
+        assert_eq!(recents[4].text, "Five");
+    }
+
+    #[test]
+    fn custom_status_endpoint_paths_and_payload_serialization() {
+        assert_eq!(
+            custom_status_path("user-9"),
+            "/api/v4/users/user-9/status/custom"
+        );
+        assert_eq!(
+            recent_custom_status_delete_path("user-9"),
+            "/api/v4/users/user-9/status/custom/recent/delete"
+        );
+
+        let no_expiry =
+            CustomStatus::new("speech_balloon", "Heads down", Some(String::new()), None);
+        let no_expiry_json = serde_json::to_value(&no_expiry).unwrap();
+        assert_eq!(no_expiry_json["emoji"], "speech_balloon");
+        assert_eq!(no_expiry_json["text"], "Heads down");
+        assert_eq!(no_expiry_json["duration"], "");
+        assert!(no_expiry_json.get("expires_at").is_none());
+
+        let timed = CustomStatus::new(
+            "calendar",
+            "In a meeting",
+            Some("one_hour".to_string()),
+            Some("2026-12-22T11:00:00Z".to_string()),
+        );
+        let timed_json = serde_json::to_value(&timed).unwrap();
+        assert_eq!(timed_json["duration"], "one_hour");
+        assert_eq!(timed_json["expires_at"], "2026-12-22T11:00:00Z");
     }
 
     #[test]
