@@ -597,6 +597,58 @@ pub fn render_account_menu_popover(
                                 ),
                         )
                         .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                        .when(current_status == PresenceStatus::OutOfOffice, |this| {
+                            this.child(
+                                div()
+                                    .id("account-status-ooo")
+                                    .h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1p5()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .size(px(9.))
+                                                    .rounded_full()
+                                                    .bg(status_color("ooo"))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .v_flex()
+                                                    .min_w_0()
+                                                    .child(
+                                                        Label::new("Out of Office")
+                                                            .text_sm()
+                                                            .text_color(cx.theme().foreground),
+                                                    )
+                                                    .child(
+                                                        Label::new("Automatic replies are enabled")
+                                                            .text_xs()
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(icon(AssetIconName::Check, 14., cx.theme().primary, cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_own_presence_status(PresenceStatus::Online, cx);
+                                    })),
+                            )
+                            .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                        })
                         .when(custom_status_enabled, |this| {
                             this.child(match active_custom_status {
                                 Some(cs) => {
@@ -707,58 +759,6 @@ pub fn render_account_menu_popover(
                                     }))
                                     .into_any_element(),
                             })
-                            .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        })
-                        .when(current_status == PresenceStatus::OutOfOffice, |this| {
-                            this.child(
-                                div()
-                                    .id("account-status-ooo")
-                                    .h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1p5()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary_hover))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(
-                                                div()
-                                                    .size(px(9.))
-                                                    .rounded_full()
-                                                    .bg(status_color("ooo"))
-                                                    .flex_shrink_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .v_flex()
-                                                    .min_w_0()
-                                                    .child(
-                                                        Label::new("Out of Office")
-                                                            .text_sm()
-                                                            .text_color(cx.theme().foreground),
-                                                    )
-                                                    .child(
-                                                        Label::new("Automatic replies are enabled")
-                                                            .text_xs()
-                                                            .text_color(
-                                                                cx.theme().muted_foreground,
-                                                            ),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(icon(AssetIconName::Check, 14., cx.theme().primary, cx))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_own_presence_status(PresenceStatus::Online, cx);
-                                    })),
-                            )
                             .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
                         })
                         .children(statuses.into_iter().map(|(status, subtitle)| {

@@ -4704,12 +4704,13 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn close_profile_modal(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .profile_modal
             .as_ref()
             .is_some_and(|modal| modal.can_close())
         {
+            self.clear_profile_password_inputs(window, cx);
             self.profile_modal = None;
             cx.notify();
         }
@@ -5189,10 +5190,13 @@ impl LoginApp {
         };
         cx.notify();
 
+        let revoke_user_id = expected_user_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::revoke_user_session(&session, &target_id) })
+                .spawn(async move {
+                    mattermost::revoke_user_session(&session, &revoke_user_id, &target_id)
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -6348,7 +6352,7 @@ impl Render for LoginApp {
                         } else if modal.expanded_security_section.is_some() && !modal.is_busy() {
                             this.cancel_security_edit(window, cx);
                         } else {
-                            this.close_profile_modal(cx);
+                            this.close_profile_modal(window, cx);
                         }
                     }
                     return;

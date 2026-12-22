@@ -1588,8 +1588,8 @@ pub fn render_profile_modal(
         .bg(rgba(0x00000066))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_profile_modal(cx);
+            cx.listener(|this, _, window, cx| {
+                this.close_profile_modal(window, cx);
             }),
         )
         .child(
@@ -1649,8 +1649,8 @@ pub fn render_profile_modal(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_profile_modal(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_profile_modal(window, cx);
                                 })),
                         ),
                 )

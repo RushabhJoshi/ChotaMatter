@@ -1487,7 +1487,7 @@ pub fn update_current_user_profile(
     session: &LoginSuccess,
     patch: &UpdateUserProfileRequest,
 ) -> Result<MattermostUser, String> {
-    auth_put_json(session, "/api/v4/users/me", patch)
+    auth_put_json(session, "/api/v4/users/me/patch", patch)
 }
 
 #[derive(Clone, Serialize, Default, PartialEq, Eq)]
@@ -1506,19 +1506,26 @@ impl std::fmt::Debug for UpdatePasswordRequest {
     }
 }
 
+fn user_password_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
+    if trimmed_id.is_empty() {
+        return Err("User ID is required to update password.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/password",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
 pub fn update_user_password(
     session: &LoginSuccess,
     user_id: &str,
     request: &UpdatePasswordRequest,
 ) -> Result<(), String> {
-    let trimmed_id = user_id.trim();
-    if trimmed_id.is_empty() {
-        return Err("User ID is required to update password.".to_string());
-    }
     if request.new_password.is_empty() {
         return Err("New password is required.".to_string());
     }
-    let path = format!("/api/v4/users/{trimmed_id}/password");
+    let path = user_password_path(user_id)?;
     let _: serde_json::Value = auth_put_json(session, &path, request)?;
     Ok(())
 }
@@ -1550,28 +1557,51 @@ pub struct RevokeSessionRequest {
     pub session_id: String,
 }
 
-pub fn fetch_user_sessions(
-    session: &LoginSuccess,
-    user_id: &str,
-) -> Result<Vec<UserSession>, String> {
+fn user_sessions_path(user_id: &str) -> Result<String, String> {
     let trimmed_id = user_id.trim();
     if trimmed_id.is_empty() {
         return Err("User ID is required to fetch active sessions.".to_string());
     }
-    let path = format!("/api/v4/users/{trimmed_id}/sessions");
+    Ok(format!(
+        "/api/v4/users/{}/sessions",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn fetch_user_sessions(
+    session: &LoginSuccess,
+    user_id: &str,
+) -> Result<Vec<UserSession>, String> {
+    let path = user_sessions_path(user_id)?;
     auth_get_json(session, &path)
 }
 
-pub fn revoke_user_session(session: &LoginSuccess, session_id: &str) -> Result<(), String> {
-    let trimmed_id = session_id.trim();
+fn revoke_user_session_path(user_id: &str) -> Result<String, String> {
+    let trimmed_id = user_id.trim();
     if trimmed_id.is_empty() {
+        return Err("User ID is required to revoke a session.".to_string());
+    }
+    Ok(format!(
+        "/api/v4/users/{}/sessions/revoke",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn revoke_user_session(
+    session: &LoginSuccess,
+    user_id: &str,
+    session_id: &str,
+) -> Result<(), String> {
+    let trimmed_session_id = session_id.trim();
+    if trimmed_session_id.is_empty() {
         return Err("Session ID is required to revoke a session.".to_string());
     }
+    let path = revoke_user_session_path(user_id)?;
     let _: serde_json::Value = auth_post_json(
         session,
-        "/api/v4/users/sessions/revoke",
+        &path,
         &RevokeSessionRequest {
-            session_id: trimmed_id.to_string(),
+            session_id: trimmed_session_id.to_string(),
         },
     )?;
     Ok(())
@@ -1595,12 +1625,19 @@ pub struct UserAudit {
     pub session_id: String,
 }
 
-pub fn fetch_user_audits(session: &LoginSuccess, user_id: &str) -> Result<Vec<UserAudit>, String> {
+fn user_audits_path(user_id: &str) -> Result<String, String> {
     let trimmed_id = user_id.trim();
     if trimmed_id.is_empty() {
         return Err("User ID is required to fetch access history.".to_string());
     }
-    let path = format!("/api/v4/users/{trimmed_id}/audits");
+    Ok(format!(
+        "/api/v4/users/{}/audits",
+        percent_encode_path_segment(trimmed_id)
+    ))
+}
+
+pub fn fetch_user_audits(session: &LoginSuccess, user_id: &str) -> Result<Vec<UserAudit>, String> {
+    let path = user_audits_path(user_id)?;
     auth_get_json(session, &path)
 }
 
@@ -6068,7 +6105,28 @@ mod tests {
             .is_err()
         );
         assert!(fetch_user_sessions(&session, " ").is_err());
-        assert!(revoke_user_session(&session, "").is_err());
+        assert!(revoke_user_session(&session, " ", "s1").is_err());
+        assert!(revoke_user_session(&session, "u1", "").is_err());
         assert!(fetch_user_audits(&session, "").is_err());
+    }
+
+    #[test]
+    fn security_api_paths_percent_encode_user_id_and_match_v4_routes() {
+        assert_eq!(
+            user_password_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/password"
+        );
+        assert_eq!(
+            user_sessions_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/sessions"
+        );
+        assert_eq!(
+            revoke_user_session_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/sessions/revoke"
+        );
+        assert_eq!(
+            user_audits_path("u/1?x").unwrap(),
+            "/api/v4/users/u%2F1%3Fx/audits"
+        );
     }
 }
