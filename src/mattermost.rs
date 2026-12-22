@@ -337,6 +337,7 @@ pub struct OrderedSidebarCategories {
 }
 
 pub const CATEGORY_FLAGGED_POST: &str = "flagged_post";
+pub const CATEGORY_AUTO_RESET_MANUAL_STATUS: &str = "auto_reset_manual_status";
 pub const PREFERENCE_VALUE_TRUE: &str = "true";
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -357,6 +358,16 @@ impl Preference {
             user_id: user_id.into(),
             category: CATEGORY_FLAGGED_POST.to_string(),
             name: post_id.into(),
+            value: PREFERENCE_VALUE_TRUE.to_string(),
+        }
+    }
+
+    pub fn auto_reset_manual_status(user_id: impl Into<String>) -> Self {
+        let uid = user_id.into();
+        Self {
+            user_id: uid.clone(),
+            category: CATEGORY_AUTO_RESET_MANUAL_STATUS.to_string(),
+            name: uid,
             value: PREFERENCE_VALUE_TRUE.to_string(),
         }
     }
@@ -2027,6 +2038,13 @@ pub(crate) fn find_preference<'a>(
         .iter()
         .find(|p| p.category == category && p.name == name)
         .map(|p| p.value.as_str())
+}
+
+pub(crate) fn has_auto_reset_manual_status(preferences: &[Preference], user_id: &str) -> bool {
+    matches!(
+        find_preference(preferences, CATEGORY_AUTO_RESET_MANUAL_STATUS, user_id),
+        Some(value) if !value.trim().is_empty() && !value.eq_ignore_ascii_case("false")
+    )
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5228,6 +5246,23 @@ mod tests {
         let timed = UpdateUserStatusRequest::new("u-1", "dnd", Some(1700003600));
         let timed_json = serde_json::to_value(&timed).unwrap();
         assert_eq!(timed_json["dnd_end_time"], 1700003600);
+
+        let clear = UpdateUserStatusRequest::new("u-1", "dnd", Some(0));
+        let clear_json = serde_json::to_value(&clear).unwrap();
+        assert_eq!(clear_json["dnd_end_time"], 0);
+    }
+
+    #[test]
+    fn auto_reset_manual_status_preference_helper_detects_saved_preference() {
+        let mut prefs = Vec::new();
+        assert!(!has_auto_reset_manual_status(&prefs, "u-1"));
+
+        prefs.push(Preference::auto_reset_manual_status("u-1"));
+        assert_eq!(prefs[0].category, CATEGORY_AUTO_RESET_MANUAL_STATUS);
+        assert_eq!(prefs[0].name, "u-1");
+        assert_eq!(prefs[0].value, PREFERENCE_VALUE_TRUE);
+        assert!(has_auto_reset_manual_status(&prefs, "u-1"));
+        assert!(!has_auto_reset_manual_status(&prefs, "u-2"));
     }
 
     #[test]
