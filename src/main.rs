@@ -8,6 +8,7 @@ mod mattermost;
 mod notifications;
 mod profile;
 mod search;
+mod servers;
 mod session_store;
 mod settings;
 mod sidebar;
@@ -153,6 +154,10 @@ pub(crate) struct LoginApp {
     notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
     websocket_handle: Option<websocket::WebSocketClientHandle>,
     websocket_generation: u64,
+    pub(crate) server_registry: servers::ServerRegistry,
+    pub(crate) server_switcher: servers::ServerSwitcherState,
+    server_config_path: Option<std::path::PathBuf>,
+    pending_server_nav: Option<servers::ServerNavigationState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -470,6 +475,10 @@ impl LoginApp {
             notification_click_tx,
             websocket_handle: None,
             websocket_generation: 0,
+            server_registry: servers::ServerRegistry::default(),
+            server_switcher: servers::ServerSwitcherState::default(),
+            server_config_path: servers::default_config_path().ok(),
+            pending_server_nav: None,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -824,6 +833,8 @@ impl LoginApp {
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use servers::CredentialStore as _;
+
         enum RestoreOutcome {
             NoSession,
             KeyringError(String),
@@ -834,37 +845,67 @@ impl LoginApp {
             },
         }
 
+        let config_path = self.server_config_path.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = cx
+                let (registry, outcome) = cx
                     .background_executor()
                     .spawn(async move {
-                        let stored = match session_store::load_session() {
-                            Ok(Some(stored)) => stored,
-                            Ok(None) => return RestoreOutcome::NoSession,
-                            Err(err) => return RestoreOutcome::KeyringError(err),
-                        };
-
-                        match mattermost::restore_session(&stored.server_url, &stored.token) {
-                            Ok(session) => RestoreOutcome::Restored(session),
-                            Err(error) => {
-                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
-                                {
-                                    let _ = session_store::clear_session();
-                                }
-                                RestoreOutcome::Failed {
-                                    server_url: stored.server_url,
-                                    error,
+                        let cred_store = servers::KeyringCredentialStore;
+                        let registry = match config_path.as_deref() {
+                            Some(path) => {
+                                match servers::ServerRegistry::load_or_migrate(path, &cred_store) {
+                                    Ok(reg) => reg,
+                                    Err(err) => {
+                                        eprintln!("Warning: failed to load server config: {err}");
+                                        servers::ServerRegistry::default()
+                                    }
                                 }
                             }
-                        }
+                            None => servers::ServerRegistry::default(),
+                        };
+
+                        let Some(active) = registry.active_server().cloned() else {
+                            return (registry, RestoreOutcome::NoSession);
+                        };
+
+                        let stored = match cred_store.load_server_session(&active.id) {
+                            Ok(Some(stored)) => stored,
+                            Ok(None) => return (registry, RestoreOutcome::NoSession),
+                            Err(err) => return (registry, RestoreOutcome::KeyringError(err)),
+                        };
+
+                        let outcome =
+                            match mattermost::restore_session(&stored.server_url, &stored.token) {
+                                Ok(session) => RestoreOutcome::Restored(session),
+                                Err(error) => {
+                                    if matches!(
+                                        error,
+                                        mattermost::RestoreSessionError::Unauthorized(_)
+                                    ) {
+                                        let _ = cred_store.clear_server_session(&active.id);
+                                    }
+                                    RestoreOutcome::Failed {
+                                        server_url: stored.server_url,
+                                        error,
+                                    }
+                                }
+                            };
+                        (registry, outcome)
                     })
                     .await;
 
                 let _ = cx.update(|window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_restoring_session = false;
+                        this.server_registry = registry;
+                        if let Some(active) = this.server_registry.active_server() {
+                            let url = active.url.clone();
+                            this.server_input.update(cx, |state, cx| {
+                                state.set_value(url, window, cx);
+                            });
+                        }
                         match outcome {
                             RestoreOutcome::NoSession => {}
                             RestoreOutcome::KeyringError(err) => {
@@ -1469,7 +1510,12 @@ impl LoginApp {
             return;
         }
 
-        let server_url = self.server_input.read(cx).value().to_string();
+        let target_server_id = self.server_registry.active_server().map(|s| s.id.clone());
+        let server_url = self
+            .server_registry
+            .active_server()
+            .map(|s| s.url.clone())
+            .unwrap_or_else(|| self.server_input.read(cx).value().to_string());
         let login_id = self.login_id_input.read(cx).value().to_string();
         let password = self.password_input.read(cx).value().to_string();
 
@@ -1491,13 +1537,33 @@ impl LoginApp {
                         this.is_loading = false;
                         match result {
                             Ok(session) => {
+                                let server_id = if let Some(id) = target_server_id {
+                                    id
+                                } else {
+                                    let name = servers::derive_server_name_from_url(
+                                        &session.server_url,
+                                    );
+                                    let id = this
+                                        .server_registry
+                                        .add_server(name, &session.server_url);
+                                    this.server_registry.set_last_active_server(0);
+                                    if let Some(path) = this.server_config_path.as_deref()
+                                        && let Err(err) = this.server_registry.save_to_path(path)
+                                    {
+                                        eprintln!("Warning: failed to save config.json: {err}");
+                                    }
+                                    id
+                                };
+
                                 if let Some(token) = session.token.clone() {
                                     let server_url = session.server_url.clone();
                                     cx.background_executor()
                                         .spawn(async move {
-                                            if let Err(err) =
-                                                session_store::save_session(&server_url, &token)
-                                            {
+                                            if let Err(err) = session_store::save_server_session(
+                                                &server_id,
+                                                &server_url,
+                                                &token,
+                                            ) {
                                                 eprintln!(
                                                     "Warning: failed to save session to OS keyring: {err}"
                                                 );
@@ -1587,15 +1653,54 @@ impl LoginApp {
                             );
                         }
                         let display = this.display_settings();
-                        let initial_channel = match (&workspace.sidebar, &this.session) {
-                            (Some(sidebar), Some(session)) => {
-                                Self::pick_initial_channel(sidebar, session, &display)
+                        let pending_nav = this.pending_server_nav.take();
+                        if let Some(ref nav) = pending_nav
+                            && let Some(saved_team_id) = nav.active_team_id.clone()
+                            && this.teams.iter().any(|t| t.id == saved_team_id)
+                            && this.active_team_id.as_deref() != Some(saved_team_id.as_str())
+                        {
+                            this.active_team_id = Some(saved_team_id);
+                            this.sidebar_data = workspace.sidebar;
+                            this.pending_jump =
+                                nav.selected_channel_id
+                                    .clone()
+                                    .map(|channel_id| PendingJump {
+                                        channel_id,
+                                        thread_root_id: nav.active_thread_root_id.clone(),
+                                    });
+                            this.load_custom_emojis(cx);
+                            this.refresh_sidebar(cx);
+                            cx.notify();
+                            return;
+                        }
+
+                        let restored_channel = pending_nav.as_ref().and_then(|nav| {
+                            nav.selected_channel_id.as_ref().and_then(|ch_id| {
+                                workspace
+                                    .sidebar
+                                    .as_ref()
+                                    .filter(|s| s.channels.iter().any(|c| &c.id == ch_id))
+                                    .map(|_| ch_id.clone())
+                            })
+                        });
+                        let restored_thread = pending_nav
+                            .as_ref()
+                            .and_then(|nav| nav.active_thread_root_id.clone());
+
+                        let initial_channel = restored_channel.or_else(|| {
+                            match (&workspace.sidebar, &this.session) {
+                                (Some(sidebar), Some(session)) => {
+                                    Self::pick_initial_channel(sidebar, session, &display)
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        };
+                        });
                         this.sidebar_data = workspace.sidebar;
                         if let Some(ch_id) = initial_channel {
-                            this.select_channel(ch_id, cx);
+                            this.select_channel(ch_id.clone(), cx);
+                            if let Some(root_id) = restored_thread {
+                                this.open_thread_in_channel(ch_id, root_id, None, cx);
+                            }
                         } else {
                             this.selected_channel_id = None;
                             this.rebuild_active_timeline(false, cx);
@@ -3992,20 +4097,7 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prev_session = self.session.take();
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(session) = prev_session
-                    && let Err(err) = mattermost::logout_user(&session)
-                {
-                    eprintln!("Warning: server logout request failed: {err}");
-                }
-                if let Err(err) = session_store::clear_session() {
-                    eprintln!("Warning: failed to clear session from OS keyring: {err}");
-                }
-            })
-            .detach();
+    fn reset_workspace_for_server_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_websocket();
         self.account_menu = account::AccountMenuState::default();
         self.custom_status_modal = None;
@@ -4064,6 +4156,157 @@ impl LoginApp {
         self.password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.clear_profile_password_inputs(window, cx);
+    }
+
+    pub(crate) fn switch_to_server(
+        &mut self,
+        server_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use servers::CredentialStore as _;
+
+        if self
+            .server_registry
+            .active_server()
+            .is_some_and(|s| s.id == server_id)
+        {
+            return;
+        }
+
+        if self.session.is_some()
+            && let Some(prev_id) = self.server_registry.active_server().map(|s| s.id.clone())
+        {
+            self.sync_composer_drafts(window, cx);
+            let nav = servers::ServerNavigationState {
+                active_team_id: self.active_team_id.clone(),
+                selected_channel_id: self.selected_channel_id.clone(),
+                active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+                composer_drafts: self.composer_drafts.clone(),
+            };
+            self.server_registry.save_navigation_state(&prev_id, nav);
+        }
+
+        if let Some(path) = self.server_config_path.as_deref() {
+            if let Err(err) = self.server_registry.switch_server(&server_id, path) {
+                eprintln!("Warning: failed to switch server in config.json: {err}");
+                return;
+            }
+        } else {
+            return;
+        }
+
+        self.session = None;
+        self.pending_server_nav = self.server_registry.take_navigation_state(&server_id);
+        self.reset_workspace_for_server_switch(window, cx);
+        if let Some(nav) = self.pending_server_nav.as_ref() {
+            self.composer_drafts = nav.composer_drafts.clone();
+        }
+        if let Some(active) = self.server_registry.active_server() {
+            let url = active.url.clone();
+            self.server_input.update(cx, |state, cx| {
+                state.set_value(url, window, cx);
+            });
+        }
+
+        self.is_restoring_session = true;
+        cx.notify();
+
+        enum SwitchRestoreOutcome {
+            NoSession,
+            KeyringError(String),
+            Restored(LoginSuccess),
+            Failed(mattermost::RestoreSessionError),
+        }
+
+        let target_id = server_id;
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let target_id_bg = target_id.clone();
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let cred_store = servers::KeyringCredentialStore;
+                        let stored = match cred_store.load_server_session(&target_id_bg) {
+                            Ok(Some(stored)) => stored,
+                            Ok(None) => return SwitchRestoreOutcome::NoSession,
+                            Err(err) => return SwitchRestoreOutcome::KeyringError(err),
+                        };
+                        match mattermost::restore_session(&stored.server_url, &stored.token) {
+                            Ok(session) => SwitchRestoreOutcome::Restored(session),
+                            Err(error) => {
+                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
+                                {
+                                    let _ = cred_store.clear_server_session(&target_id_bg);
+                                }
+                                SwitchRestoreOutcome::Failed(error)
+                            }
+                        }
+                    })
+                    .await;
+
+                let _ = cx.update(|_window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.server_registry.active_server().map(|s| s.id.as_str())
+                            != Some(target_id.as_str())
+                        {
+                            return;
+                        }
+                        this.is_restoring_session = false;
+                        match outcome {
+                            SwitchRestoreOutcome::NoSession => {}
+                            SwitchRestoreOutcome::KeyringError(err) => {
+                                eprintln!(
+                                    "Warning: failed to load server session from OS keyring: {err}"
+                                );
+                            }
+                            SwitchRestoreOutcome::Restored(session) => {
+                                this.apply_authenticated_session(session, cx);
+                            }
+                            SwitchRestoreOutcome::Failed(error) => {
+                                let message = match error {
+                                    mattermost::RestoreSessionError::Unauthorized(_) => {
+                                        "Saved session expired. Please sign in again.".to_string()
+                                    }
+                                    mattermost::RestoreSessionError::Other(msg) => {
+                                        format!("Could not restore session: {msg}")
+                                    }
+                                };
+                                this.error_message = Some(message.into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
+    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_session = self.session.take();
+        let active_server_id = self.server_registry.active_server().map(|s| s.id.clone());
+        if let Some(id) = active_server_id.as_deref() {
+            self.server_registry.clear_navigation_state(id);
+        }
+        self.pending_server_nav = None;
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(session) = prev_session
+                    && let Err(err) = mattermost::logout_user(&session)
+                {
+                    eprintln!("Warning: server logout request failed: {err}");
+                }
+                if let Some(server_id) = active_server_id {
+                    if let Err(err) = session_store::clear_server_session(&server_id) {
+                        eprintln!("Warning: failed to clear session from OS keyring: {err}");
+                    }
+                } else if let Err(err) = session_store::clear_session() {
+                    eprintln!("Warning: failed to clear session from OS keyring: {err}");
+                }
+            })
+            .detach();
+        self.reset_workspace_for_server_switch(window, cx);
         cx.notify();
     }
 
@@ -6124,12 +6367,7 @@ impl LoginApp {
                 .h_full()
                 .items_center()
                 .justify_between()
-                .child(
-                    Label::new("Mattermost")
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground),
-                )
+                .child(servers::render_server_switcher_button(self, cx))
                 .child(
                     div()
                         .h_flex()
@@ -6228,13 +6466,45 @@ impl LoginApp {
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1p5()
-                    .child(Label::new("Server URL").text_sm().font_medium())
-                    .child(Input::new(&self.server_input).disabled(self.is_loading)),
-            )
+            .map(|this| match self.server_registry.active_server() {
+                Some(server) => {
+                    let display_name = if server.name.is_empty() {
+                        server.url.clone()
+                    } else {
+                        server.name.clone()
+                    };
+                    let url = server.url.clone();
+                    this.child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                Label::new("Server")
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(Label::new(display_name).text_sm().font_semibold())
+                            .child(
+                                Label::new(url)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                }
+                None => this.child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(Label::new("Server URL").text_sm().font_medium())
+                        .child(Input::new(&self.server_input).disabled(self.is_loading)),
+                ),
+            })
             .child(
                 div()
                     .v_flex()
@@ -6341,6 +6611,11 @@ impl Render for LoginApp {
             .size_full()
             .bg(cx.theme().secondary)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.server_switcher.is_open && event.keystroke.key == "escape" {
+                    this.server_switcher.close();
+                    cx.notify();
+                    return;
+                }
                 if this.session.is_none() {
                     return;
                 }
@@ -6581,6 +6856,9 @@ impl Render for LoginApp {
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))
+            })
+            .when(self.server_switcher.is_open, |this| {
+                this.child(servers::render_server_switcher_dropdown(self, cx))
             })
             .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
                 this.child(chat::render_toast(msg.clone(), *is_error, cx))
