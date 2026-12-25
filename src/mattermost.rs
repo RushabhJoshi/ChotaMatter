@@ -1522,40 +1522,6 @@ pub fn fetch_server_client_config(session: &LoginSuccess) -> Result<ServerClient
     auth_get_json(session, "/api/v4/config/client?format=old")
 }
 
-#[derive(Debug, Deserialize)]
-struct RawServerRemoteConfig {
-    #[serde(
-        rename = "Version",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
-    version: String,
-    #[serde(
-        rename = "SiteName",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
-    site_name: String,
-    #[serde(
-        rename = "SiteURL",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
-    site_url: String,
-    #[serde(
-        rename = "HelpLink",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
-    help_link: String,
-    #[serde(
-        rename = "ReportAProblemLink",
-        default,
-        deserialize_with = "deserialize_null_default"
-    )]
-    report_a_problem_link: String,
-}
-
 pub fn classify_probe_http_failure(
     status: u16,
     www_authenticate: Option<&str>,
@@ -1587,15 +1553,9 @@ pub fn classify_probe_transport_error(err_msg: &str) -> crate::servers::ProbeErr
 pub fn parse_server_remote_info_from_config_json(
     body: &str,
 ) -> Result<crate::servers::ServerRemoteInfo, crate::servers::ProbeError> {
-    let parsed: RawServerRemoteConfig =
+    let parsed: ServerClientConfig =
         serde_json::from_str(body).map_err(|_| crate::servers::ProbeError::NotMattermost)?;
-    Ok(crate::servers::ServerRemoteInfo {
-        server_version: parsed.version,
-        site_name: parsed.site_name,
-        site_url: parsed.site_url,
-        help_link: parsed.help_link,
-        report_a_problem_link: parsed.report_a_problem_link,
-    })
+    Ok(parsed.to_remote_info())
 }
 
 fn unauthenticated_probe_get(

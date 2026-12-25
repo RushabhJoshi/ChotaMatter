@@ -72,11 +72,6 @@ fn clear_session_for_account(account: &str) -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)]
-pub fn save_session(server_url: &str, token: &str) -> Result<(), String> {
-    save_session_for_account(KEYRING_ACCOUNT, server_url, token)
-}
-
 pub fn load_session() -> Result<Option<StoredSession>, String> {
     load_session_for_account(KEYRING_ACCOUNT)
 }
