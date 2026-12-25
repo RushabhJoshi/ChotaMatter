@@ -22,6 +22,10 @@ _Avoid_: Workspace switcher, server menu, account switcher
 Unauthenticated metadata fetched from a **Server** (such as server version, site name, and canonical site URL) used for onboarding validation and version compatibility checks.
 _Avoid_: Server config, server details, remote metadata
 
+**Server Runtime**:
+The multi-server coordinator that owns configured **Servers**, active and background connections, unread synchronization, and switching state behind a single interface.
+_Avoid_: Server manager, background runtime, workspace manager
+
 ### Settings
 
 **User Settings**:

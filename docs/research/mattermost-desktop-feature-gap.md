@@ -6,7 +6,7 @@
 **Local Repository Baseline**
 - **Repository**: `RushabhJoshi/ChotaMatter` (`/home/indianic/Projects/matter_most`)
 - **Cargo manifest**: `Cargo.toml#L1-L19` (`gpui-kit`, `jiff`, `keyring`, `notify-rust`, `regex`, `rodio`, `serde`, `serde_json`, `tungstenite`, `ureq`)
-- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`), all covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security). No open or closed issues currently track `mattermost/desktop` shell parity.
+- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`) covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security), and Issues `#37`–`#43` (all `CLOSED`, implemented on `feat/multi-server-management`) covering `mattermost/desktop` Section 3.1 (Multi-Server & Workspace Management).
 
 ---
 
@@ -28,22 +28,22 @@
 
 | Metric | Implemented | Partial | Pending | N/A | Total |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **All catalogued `mattermost/desktop` features** | **4** (5.7%) | **7** (10.0%) | **52** (74.3%) | **7** (10.0%) | **70** |
-| **Applicable features (excluding N/A)** | **4** (6.3%) | **7** (11.1%) | **52** (82.5%) | — | **63** |
+| **All catalogued `mattermost/desktop` features** | **9** (12.9%) | **6** (8.6%) | **48** (68.6%) | **7** (10.0%) | **70** |
+| **Applicable features (excluding N/A)** | **9** (14.3%) | **6** (9.5%) | **48** (76.2%) | — | **63** |
 
-- **Strict Implemented Parity (excluding N/A)**: **4 / 63 (6.3%)**
-- **Implemented + Partial Coverage (excluding N/A)**: **11 / 63 (17.5%)**
-- **Pending Applicable Features**: **52 / 63 (82.5%)**
+- **Strict Implemented Parity (excluding N/A)**: **9 / 63 (14.3%)**
+- **Implemented + Partial Coverage (excluding N/A)**: **15 / 63 (23.8%)**
+- **Pending Applicable Features**: **48 / 63 (76.2%)**
 
 ### Breakdown by Domain / Subsystem
 
 | # | Domain / Subsystem | Implemented | Partial | Pending | N/A | Applicable Total |
 | :-: | :--- | :---: | :---: | :---: | :---: | :---: |
-| 1 | Multi-Server & Workspace Management | 0 | 2 | 3 | 0 | 5 |
+| 1 | Multi-Server & Workspace Management | 5 | 0 | 0 | 0 | 5 |
 | 2 | Tabs, Views, Popout Windows & Navigation | 0 | 1 | 4 | 2 | 5 |
 | 3 | Window Management & App Lifecycle | 0 | 1 | 8 | 0 | 9 |
 | 4 | System Tray, Dock, Badges & Menu Bar | 0 | 0 | 4 | 0 | 4 |
-| 5 | Native Desktop Settings & Local Config | 0 | 0 | 3 | 0 | 3 |
+| 5 | Native Desktop Settings & Local Config | 0 | 1 | 2 | 0 | 3 |
 | 6 | Enterprise / MDM / Pre-configured Deployments | 0 | 0 | 3 | 1 | 3 |
 | 7 | Notifications, Mentions, DND & Sounds | 3 | 1 | 2 | 0 | 6 |
 | 8 | Authentication, Certificates, Proxy, SSO & Permissions | 1 | 0 | 5 | 2 | 6 |
@@ -64,11 +64,11 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Multi-server configuration, add/edit/remove, ordering & last-active server | `src/common/servers/serverManager.ts`, `src/common/servers/MattermostServer.ts`, `src/app/serverHub.ts#L45-L66` | **Pending** | Single active session only (`src/session_store.rs#L4-L5` `KEYRING_ACCOUNT = "default_session"`, `src/main.rs#L80` `session: Option<LoginSuccess>`). |
-| Welcome Screen & Server Hub URL validation onboarding | `src/app/serverHub.ts#L45-L66`, `src/renderer/components/WelcomeScreen/WelcomeScreen.tsx`, `src/renderer/components/NewServerModal/NewServerModal.tsx` | **Partial** | Single-server login form with `server_input` (`src/main.rs#L169-L176`, `#L6209+`); no Welcome Screen carousel or multi-server management modal. |
-| Server switcher dropdown & shortcuts (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`) | `src/app/mainWindow/serverDropdownView.ts`, `src/app/menus/appMenu/window.ts#L31-L58` | **Pending** | Not present in `src/main.rs`. |
-| Server remote info & version compatibility check (`IncompatibleErrorView`) | `src/main/server/serverInfo.ts`, `src/renderer/components/IncompatibleErrorView.tsx` | **Pending** | Not present in `src/mattermost.rs` or `src/main.rs`. |
-| Per-server session isolation & clear-data/logout | `src/app/menus/appMenu/view.ts#L12`, `src/main/app/utils.ts` (`clearDataForServer`) | **Partial** | Single-session `logout_user` (`src/mattermost.rs#L1989`) and `clear_session` (`src/session_store.rs#L68-L73`), not scoped per server. |
+| Multi-server configuration, add/edit/remove, ordering & last-active server | `src/common/servers/serverManager.ts`, `src/common/servers/MattermostServer.ts`, `src/app/serverHub.ts#L45-L66` | **Implemented** | `ServerRegistry` (`src/servers.rs#L1284+`), `config.json` persistence (`default_config_path` `#L1834`, `load_or_migrate` `#L1814`), add/edit/remove, drag-and-drop `reorder_server` (`#L1373`), and `last_active_server` tracking (`#37`–`#43`). |
+| Welcome Screen & Server Hub URL validation onboarding | `src/app/serverHub.ts#L45-L66`, `src/renderer/components/WelcomeScreen/WelcomeScreen.tsx`, `src/renderer/components/NewServerModal/NewServerModal.tsx` | **Implemented** | Direct *"Add a Server"* 0-server onboarding, Add/Edit/Remove Server modals, and full `validate_server_url` pipeline (`src/servers.rs#L504+`, `UreqServerProbe` in `src/mattermost.rs#L1597`) with scheme defaulting, duplicate check, HTTPS→HTTP fallback, path backtracking, `SiteName` auto-fill, `SiteURL` reconciliation, and `401`/`403`/client-cert errors (4-slide marketing carousel intentionally omitted per `#37`). |
+| Server switcher dropdown & shortcuts (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`) | `src/app/mainWindow/serverDropdownView.ts`, `src/app/menus/appMenu/window.ts#L31-L58` | **Implemented** | Left `TitleBar` **Server Switcher** button & dropdown (`src/servers.rs`, `src/main.rs#L7472`) with active + aggregate other-server unread/mention & `Session Expired` badges via background `fetch_teams_unread` (`src/mattermost.rs#L1513`), vertical drag-and-drop reordering, dropdown keyboard navigation, and `parse_global_server_shortcut` (`src/servers.rs#L988`, `src/main.rs#L7751`). |
+| Server remote info & version compatibility check (`IncompatibleErrorView`) | `src/main/server/serverInfo.ts`, `src/renderer/components/IncompatibleErrorView.tsx` | **Implemented** | `ServerClientConfig::to_remote_info` (`src/mattermost.rs#L673`), `UreqServerProbe` (`src/mattermost.rs#L1597`), `is_server_version_compatible` (`>= 9.4.0`, `src/servers.rs#L33`), Add/Edit `< 9.4.0` warnings, background `SiteURL` reconciliation, and `render_incompatible_error_view` (`src/main.rs#L7978`). |
+| Per-server session isolation & clear-data/logout | `src/app/menus/appMenu/view.ts#L12`, `src/main/app/utils.ts` (`clearDataForServer`) | **Implemented** | Per-server OS keyring accounts `server:<id>` (`src/session_store.rs#L43-L92`) with legacy `"default_session"` migration, per-server `logout_user`, `clear_server_data` (`src/servers.rs#L1745`), `clear_all_data` (`src/servers.rs#L1759`, preserving `config.json`), confirmation dialogs (`src/main.rs#L1905`), and isolated per-server background WebSockets/runtime/navigation state (`ADR-0001`). |
 
 ### 3.2 Tabs, Views, Popout Windows & Navigation
 
@@ -109,7 +109,7 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Pending** | Only OS keyring session is persisted (`src/session_store.rs#L4-L73`); User Settings are server-synced (`src/settings.rs`). |
+| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Partial** | `config.json` persists `version`, ordered `servers`, and `last_active_server` (`src/servers.rs#L1284+`, `#L1834`) with legacy `"default_session"` migration; local Desktop Settings preferences and V0–V3 migrations remain pending. |
 | Native Desktop Settings modal (`General`, `Notifications`, `Language`, `Servers`, `Advanced`) | `src/renderer/components/SettingsModal/index.tsx`, `src/renderer/components/SettingsModal/definition.tsx#L38-L577` | **Pending** | ChotaMatter implements server-synced `UserSettingsModal` (`src/settings.rs`), not local Desktop Settings. |
 | Custom user data directory (`--dataDir`) | `src/main/app/initialize.ts#L140-L143`, `src/main/ParseArgs.ts#L33-L35` | **Pending** | Not present. |
 
@@ -127,7 +127,7 @@
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | Native OS desktop notifications | `src/main/notifications/index.ts#L52-L150`, `src/main/notifications/Mention.ts` | **Implemented** | `notify_rust::Notification::new()` (`src/notifications.rs#L428-L448`). |
-| Notification click-to-focus & jump to channel/thread | `src/main/notifications/index.ts#L102-L115` | **Implemented** | `notification.action("default", "Open")` + `NotificationClickTarget` wake channel (`src/notifications.rs#L397-L446`). |
+| Notification click-to-focus & jump to channel/thread | `src/main/notifications/index.ts#L102-L115` | **Implemented** | `notification.action("default", "Open")` + `NotificationClickTarget` (including `server_id` for cross-server click routing and server-prefixed notification titles when >1 server is configured) (`src/notifications.rs#L397-L446`). |
 | OS Do Not Disturb (DND) suppression | `src/main/notifications/index.ts#L59-L63`, `dnd-linux.ts`, `dnd-windows.ts` | **Partial** | Linux GNOME `gsettings` DND check implemented (`src/notifications.rs#L302-L327`); non-Linux platforms return `false` (`src/notifications.rs#L324-L327`). |
 | Notification sounds & playback throttle | `src/renderer/notificationSounds.ts`, `src/common/communication.ts#L52` | **Implemented** | 6 built-in Mattermost MP3 sounds with 3s `SoundThrottle` (`src/sound.rs#L11-L150`). |
 | Taskbar flash (`flashWindow`) & macOS Dock bounce (`bounceIcon`, `bounceIconType`) | `src/common/config/defaultPreferences.ts#L38-L42`, `src/main/notifications/index.ts#L145` | **Pending** | Not present. |
@@ -137,7 +137,7 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| OS keyring / secure credential storage | `src/main/secureStorage.ts`, `src/common/constants/secureStorage.ts` | **Implemented** | OS keyring storage via `keyring` crate (`src/session_store.rs#L47-L73`). |
+| OS keyring / secure credential storage | `src/main/secureStorage.ts`, `src/common/constants/secureStorage.ts` | **Implemented** | Per-server OS keyring storage (`server:<id>`) via `keyring` crate (`src/session_store.rs#L43-L92`). |
 | Certificate error dialog & `CertificateStore` (trust/untrust/details) | `src/main/app/app.ts#L94-L150`, `src/main/security/certificateStore.ts` | **Pending** | Uses `ureq` with `rustls-tls-native-roots` (`Cargo.toml`); no custom cert store or interactive trust modal. |
 | Client certificate selection (`select-client-certificate`) | `src/main/security/preAuthManager.ts#L37` | **Pending** | Not present. |
 | HTTP Basic / Proxy authentication modal (`login` event) | `src/main/security/preAuthManager.ts#L38`, `src/renderer/modals/login/loginModal.tsx` | **Pending** | Not present. |
@@ -200,7 +200,7 @@
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | Electron DevTools & Developer Mode toggles (`browserOnly`, `disableNotificationStorage`, etc.) | `src/app/menus/appMenu/view.ts#L21-L108`, `src/main/developerMode.ts` | **N/A** | Electron/Chromium DevTools specific. |
-| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Partial** | In-app shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+F`, `Ctrl/Cmd+Shift+M`, `Ctrl+Alt+T`, `Escape`) are implemented (`src/main.rs#L6369-L6405`); desktop shell window/tab/server/reload/quit shortcuts are not. |
+| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Partial** | In-app shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+F`, `Ctrl/Cmd+Shift+M`, `Ctrl+Alt+T`, `Escape`) and server-switching shortcuts (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+...`) are implemented (`src/servers.rs#L988`, `src/main.rs#L7751`); tab/reload/quit shortcuts are not. |
 
 ### 3.16 Accessibility, Localization & Theming
 
