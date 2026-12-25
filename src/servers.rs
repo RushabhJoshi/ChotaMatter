@@ -11,7 +11,13 @@ use crate::LoginApp;
 use crate::icons::icon;
 use crate::session_store::{self, StoredSession};
 use gpui_kit::assets::IconName as AssetIconName;
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, label::Label};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    label::Label,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
@@ -150,6 +156,541 @@ pub fn derive_server_name_from_url(url: &str) -> String {
         "Primary server".to_string()
     } else {
         first_label.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRemoteInfo {
+    pub server_version: String,
+    pub site_name: String,
+    pub site_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeError {
+    BasicAuthRequired,
+    PreAuthRequired,
+    ClientCertRequired,
+    NotMattermost,
+    Unreachable(String),
+}
+
+pub trait ServerProbe: Send + Sync {
+    fn probe(&self, base_url: &str) -> Result<ServerRemoteInfo, ProbeError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlValidationStatus {
+    Missing,
+    Invalid,
+    UrlExists,
+    Insecure,
+    NotMattermost,
+    UrlNotMatched,
+    UrlUpdated,
+    BasicAuthRequired,
+    PreAuthRequired,
+    ClientCertRequired,
+    Ok,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlValidationResult {
+    pub status: UrlValidationStatus,
+    pub validated_url: Option<String>,
+    pub suggested_name: Option<String>,
+    pub server_version: Option<String>,
+    pub existing_server_name: Option<String>,
+    pub message: String,
+}
+
+impl UrlValidationResult {
+    pub fn is_connectable(&self) -> bool {
+        matches!(
+            self.status,
+            UrlValidationStatus::Ok
+                | UrlValidationStatus::Insecure
+                | UrlValidationStatus::UrlUpdated
+                | UrlValidationStatus::UrlNotMatched
+        )
+    }
+
+    pub fn is_warning(&self) -> bool {
+        matches!(
+            self.status,
+            UrlValidationStatus::Insecure | UrlValidationStatus::UrlNotMatched
+        )
+    }
+
+    pub fn is_info(&self) -> bool {
+        matches!(self.status, UrlValidationStatus::UrlUpdated)
+    }
+
+    pub fn is_error(&self) -> bool {
+        !self.is_connectable() && self.status != UrlValidationStatus::Missing
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedServerUrl {
+    scheme: String,
+    host_port: String,
+    path: String,
+}
+
+impl ParsedServerUrl {
+    fn with_scheme(&self, scheme: &str) -> String {
+        if self.path.is_empty() {
+            format!("{scheme}://{}", self.host_port)
+        } else {
+            format!("{scheme}://{}{}", self.host_port, self.path)
+        }
+    }
+
+    fn host_and_subpath_key(&self) -> String {
+        format!("{}{}", self.host_port.to_ascii_lowercase(), self.path)
+    }
+
+    fn parent_path(&self) -> Option<Self> {
+        if self.path.is_empty() {
+            return None;
+        }
+        let next_path = match self.path.rfind('/') {
+            Some(0) | None => String::new(),
+            Some(idx) => self.path[..idx].to_string(),
+        };
+        Some(Self {
+            scheme: self.scheme.clone(),
+            host_port: self.host_port.clone(),
+            path: next_path,
+        })
+    }
+
+    fn first_host_label(&self) -> String {
+        let host = self.host_port.split(':').next().unwrap_or("");
+        host.split('.').next().unwrap_or("").trim().to_string()
+    }
+}
+
+fn parse_server_url(raw: &str) -> Option<ParsedServerUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    if trimmed.contains('\0')
+        || trimmed.to_ascii_lowercase().contains("%00")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    let (scheme, rest) = if let Some(idx) = trimmed.find("://") {
+        let raw_scheme = &trimmed[..idx];
+        if raw_scheme.is_empty()
+            || !raw_scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        let lower_scheme = raw_scheme.to_ascii_lowercase();
+        let normalized_scheme = if lower_scheme == "http" {
+            "http".to_string()
+        } else {
+            "https".to_string()
+        };
+        (normalized_scheme, &trimmed[idx + 3..])
+    } else {
+        ("https".to_string(), trimmed)
+    };
+
+    // Strip query and fragment if present.
+    let without_query = rest.split(['?', '#']).next().unwrap_or("");
+    let (host_port, raw_path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+
+    // Validate host[:port].
+    if host_port.is_empty() || host_port.contains('@') {
+        return None;
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !host_port.starts_with('[') || host_port.ends_with(']') => (h, Some(p)),
+        _ => (host_port, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.starts_with(',')
+        || host.starts_with(';')
+        || host.starts_with('*')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
+    {
+        return None;
+    }
+    if let Some(p) = port
+        && (p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    // Collapse duplicate slashes and strip trailing slashes.
+    let mut segments = Vec::new();
+    for seg in raw_path.split('/') {
+        if !seg.is_empty() {
+            segments.push(seg);
+        }
+    }
+    let path = if segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+
+    Some(ParsedServerUrl {
+        scheme,
+        host_port: host_port.to_string(),
+        path,
+    })
+}
+
+fn derive_suggested_name(site_name: &str, parsed: &ParsedServerUrl) -> String {
+    let trimmed = site_name.trim();
+    if !trimmed.is_empty() && trimmed != "Mattermost" {
+        trimmed.to_string()
+    } else {
+        let label = parsed.first_host_label();
+        if label.is_empty() {
+            "Primary server".to_string()
+        } else {
+            label
+        }
+    }
+}
+
+fn probe_error_to_result(err: ProbeError, url: &str) -> UrlValidationResult {
+    match err {
+        ProbeError::BasicAuthRequired => UrlValidationResult {
+            status: UrlValidationStatus::BasicAuthRequired,
+            validated_url: Some(url.to_string()),
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "This server requires HTTP Basic authentication, which is not supported in ChotaMatter.".to_string(),
+        },
+        ProbeError::PreAuthRequired => UrlValidationResult {
+            status: UrlValidationStatus::PreAuthRequired,
+            validated_url: Some(url.to_string()),
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "This server requires a pre-authentication secret (pre-auth), which is not supported in ChotaMatter.".to_string(),
+        },
+        ProbeError::ClientCertRequired => UrlValidationResult {
+            status: UrlValidationStatus::ClientCertRequired,
+            validated_url: Some(url.to_string()),
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "This server requires a TLS client certificate, which is not supported in ChotaMatter.".to_string(),
+        },
+        ProbeError::NotMattermost | ProbeError::Unreachable(_) => UrlValidationResult {
+            status: UrlValidationStatus::NotMattermost,
+            validated_url: Some(url.to_string()),
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "Not a Mattermost server.".to_string(),
+        },
+    }
+}
+
+fn probe_https_then_http(
+    parsed: &ParsedServerUrl,
+    probe: &dyn ServerProbe,
+) -> Result<(String, bool, ServerRemoteInfo), (String, ProbeError)> {
+    let https_url = parsed.with_scheme("https");
+    match probe.probe(&https_url) {
+        Ok(info) => Ok((https_url, false, info)),
+        Err(
+            err @ (ProbeError::BasicAuthRequired
+            | ProbeError::PreAuthRequired
+            | ProbeError::ClientCertRequired),
+        ) => Err((https_url, err)),
+        Err(_) => {
+            let http_url = parsed.with_scheme("http");
+            match probe.probe(&http_url) {
+                Ok(info) => Ok((http_url, true, info)),
+                Err(err) => Err((http_url, err)),
+            }
+        }
+    }
+}
+
+pub fn validate_server_url(
+    input: &str,
+    registry: &ServerRegistry,
+    exclude_server_id: Option<&str>,
+    probe: &dyn ServerProbe,
+) -> UrlValidationResult {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return UrlValidationResult {
+            status: UrlValidationStatus::Missing,
+            validated_url: None,
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "URL is required.".to_string(),
+        };
+    }
+
+    let Some(parsed) = parse_server_url(trimmed) else {
+        return UrlValidationResult {
+            status: UrlValidationStatus::Invalid,
+            validated_url: None,
+            suggested_name: None,
+            server_version: None,
+            existing_server_name: None,
+            message: "URL is not formatted correctly.".to_string(),
+        };
+    };
+
+    let mut current = parsed;
+    loop {
+        if let Some(existing) = registry.find_duplicate_url(&current, exclude_server_id) {
+            let existing_name = if existing.name.is_empty() {
+                existing.url.clone()
+            } else {
+                existing.name.clone()
+            };
+            return UrlValidationResult {
+                status: UrlValidationStatus::UrlExists,
+                validated_url: Some(current.with_scheme(&current.scheme)),
+                suggested_name: None,
+                server_version: None,
+                existing_server_name: Some(existing_name.clone()),
+                message: format!("A server named \"{existing_name}\" already exists at this URL."),
+            };
+        }
+
+        match probe_https_then_http(&current, probe) {
+            Ok((remote_url, is_insecure, info)) => {
+                let suggested_name = derive_suggested_name(&info.site_name, &current);
+                let server_version =
+                    (!info.server_version.is_empty()).then_some(info.server_version.clone());
+                if is_insecure {
+                    return UrlValidationResult {
+                        status: UrlValidationStatus::Insecure,
+                        validated_url: Some(remote_url),
+                        suggested_name: Some(suggested_name),
+                        server_version,
+                        existing_server_name: None,
+                        message:
+                            "Insecure connection: server was reached over HTTP instead of HTTPS."
+                                .to_string(),
+                    };
+                }
+
+                if let Some(site_parsed) = parse_server_url(&info.site_url) {
+                    let site_url_norm = site_parsed.with_scheme(&site_parsed.scheme);
+                    if site_url_norm != remote_url {
+                        if let Some(existing) =
+                            registry.find_duplicate_url(&site_parsed, exclude_server_id)
+                        {
+                            let existing_name = if existing.name.is_empty() {
+                                existing.url.clone()
+                            } else {
+                                existing.name.clone()
+                            };
+                            return UrlValidationResult {
+                                status: UrlValidationStatus::UrlExists,
+                                validated_url: Some(site_url_norm),
+                                suggested_name: None,
+                                server_version: None,
+                                existing_server_name: Some(existing_name.clone()),
+                                message: format!(
+                                    "A server named \"{existing_name}\" already exists at this URL."
+                                ),
+                            };
+                        }
+
+                        match probe_https_then_http(&site_parsed, probe) {
+                            Ok((canon_url, _, canon_info)) => {
+                                let canon_name =
+                                    derive_suggested_name(&canon_info.site_name, &site_parsed);
+                                let canon_ver = (!canon_info.server_version.is_empty())
+                                    .then_some(canon_info.server_version)
+                                    .or(server_version);
+                                return UrlValidationResult {
+                                    status: UrlValidationStatus::UrlUpdated,
+                                    validated_url: Some(canon_url.clone()),
+                                    suggested_name: Some(canon_name),
+                                    server_version: canon_ver,
+                                    existing_server_name: None,
+                                    message: format!(
+                                        "Server URL updated to canonical SiteURL: {canon_url}"
+                                    ),
+                                };
+                            }
+                            Err(_) => {
+                                return UrlValidationResult {
+                                    status: UrlValidationStatus::UrlNotMatched,
+                                    validated_url: Some(remote_url.clone()),
+                                    suggested_name: Some(suggested_name),
+                                    server_version,
+                                    existing_server_name: None,
+                                    message: format!(
+                                        "The server's configured SiteURL ({site_url_norm}) could not be reached. Using {remote_url} instead."
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                }
+
+                return UrlValidationResult {
+                    status: UrlValidationStatus::Ok,
+                    validated_url: Some(remote_url),
+                    suggested_name: Some(suggested_name),
+                    server_version,
+                    existing_server_name: None,
+                    message: String::new(),
+                };
+            }
+            Err((
+                url,
+                err @ (ProbeError::BasicAuthRequired
+                | ProbeError::PreAuthRequired
+                | ProbeError::ClientCertRequired),
+            )) => return probe_error_to_result(err, &url),
+            Err(_) => {
+                if let Some(parent) = current.parent_path() {
+                    current = parent;
+                    continue;
+                }
+                return UrlValidationResult {
+                    status: UrlValidationStatus::NotMattermost,
+                    validated_url: Some(current.with_scheme(&current.scheme)),
+                    suggested_name: None,
+                    server_version: None,
+                    existing_server_name: None,
+                    message: "Not a Mattermost server.".to_string(),
+                };
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddServerFormState {
+    pub is_modal_open: bool,
+    pub url_text: String,
+    pub name_text: String,
+    pub name_manually_edited: bool,
+    pub is_validating: bool,
+    pub validation_generation: u64,
+    pub validation: Option<UrlValidationResult>,
+}
+
+impl AddServerFormState {
+    pub fn reset_fields(&mut self) {
+        self.url_text.clear();
+        self.name_text.clear();
+        self.name_manually_edited = false;
+        self.is_validating = false;
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.validation = None;
+    }
+
+    pub fn open_modal(&mut self) {
+        self.reset_fields();
+        self.is_modal_open = true;
+    }
+
+    pub fn close_modal(&mut self) {
+        self.is_modal_open = false;
+        self.reset_fields();
+    }
+
+    pub fn on_url_changed(&mut self, new_url: String) -> u64 {
+        self.url_text = new_url;
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        if self.url_text.trim().is_empty() {
+            self.is_validating = false;
+            self.validation = None;
+        } else {
+            self.is_validating = true;
+        }
+        self.validation_generation
+    }
+
+    pub fn on_name_changed(&mut self, new_name: String) {
+        self.name_manually_edited = !new_name.trim().is_empty();
+        self.name_text = new_name;
+    }
+
+    pub fn apply_validation_result(
+        &mut self,
+        generation: u64,
+        result: UrlValidationResult,
+    ) -> bool {
+        if generation != self.validation_generation {
+            return false;
+        }
+        self.is_validating = false;
+        if !self.name_manually_edited
+            && let Some(suggested) = result.suggested_name.as_ref()
+        {
+            self.name_text = suggested.clone();
+        }
+        self.validation = Some(result);
+        true
+    }
+
+    pub fn can_connect(&self) -> bool {
+        !self.is_validating
+            && self
+                .validation
+                .as_ref()
+                .is_some_and(UrlValidationResult::is_connectable)
+    }
+
+    pub fn commit_add_server(
+        &mut self,
+        registry: &mut ServerRegistry,
+        config_path: Option<&Path>,
+    ) -> Result<String, String> {
+        let Some(validation) = self.validation.as_ref() else {
+            return Err("Validate the server URL first.".to_string());
+        };
+        if !validation.is_connectable() {
+            return Err(validation.message.clone());
+        }
+        let Some(validated_url) = validation.validated_url.as_ref() else {
+            return Err("Missing validated server URL.".to_string());
+        };
+
+        let name = if !self.name_text.trim().is_empty() {
+            self.name_text.trim().to_string()
+        } else if let Some(suggested) = validation.suggested_name.as_ref() {
+            suggested.clone()
+        } else {
+            derive_server_name_from_url(validated_url)
+        };
+
+        let new_id = registry.add_server(name, validated_url.clone());
+        let new_index = registry.len().saturating_sub(1);
+        registry.set_last_active_server(new_index);
+        if let Some(path) = config_path {
+            registry.save_to_path(path)?;
+        }
+        self.close_modal();
+        Ok(new_id)
     }
 }
 
@@ -392,6 +933,29 @@ impl ServerRegistry {
 
     pub fn active_server(&self) -> Option<&ServerConfigEntry> {
         self.servers.get(self.last_active_server)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.servers.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.servers.len()
+    }
+
+    fn find_duplicate_url(
+        &self,
+        candidate: &ParsedServerUrl,
+        exclude_server_id: Option<&str>,
+    ) -> Option<&ServerConfigEntry> {
+        let target_key = candidate.host_and_subpath_key();
+        self.servers.iter().find(|s| {
+            if exclude_server_id.is_some_and(|id| id == s.id) {
+                return false;
+            }
+            parse_server_url(&s.url)
+                .is_some_and(|parsed| parsed.host_and_subpath_key() == target_key)
+        })
     }
 
     pub fn switch_server(&mut self, server_id: &str, config_path: &Path) -> Result<bool, String> {
@@ -833,9 +1397,205 @@ pub(crate) fn render_server_switcher_dropdown(
                                         ),
                                 )
                             })
-                    })),
+                    }))
+                    .child(div().h_px().w_full().my_0p5().bg(border))
+                    .child(
+                        div()
+                            .id("server-switcher-add-server")
+                            .h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(cx.theme().radius)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.server_switcher.close();
+                                this.open_add_server_modal(window, cx);
+                            }))
+                            .child(icon(AssetIconName::Plus, 14., primary, cx))
+                            .child(
+                                Label::new("Add a server")
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg),
+                            ),
+                    ),
             ),
         )
+}
+
+fn render_add_server_card(
+    app: &LoginApp,
+    is_modal: bool,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let form = &app.add_server_form;
+    let can_connect = form.can_connect();
+    let is_validating = form.is_validating;
+    let validation = form.validation.as_ref();
+
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
+    let info = cx.theme().primary;
+
+    div()
+        .id(if is_modal {
+            "add-server-modal-card"
+        } else {
+            "add-server-onboarding-card"
+        })
+        .v_flex()
+        .w(px(440.))
+        .p_6()
+        .gap_4()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .shadow_lg()
+        .when(is_modal, |this| {
+            this.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+        })
+        .child(
+            h_flex()
+                .items_start()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(Label::new("Add a Server").text_xl().font_semibold())
+                        .child(
+                            Label::new("Enter your Mattermost server URL to get started.")
+                                .text_sm()
+                                .text_color(muted),
+                        ),
+                )
+                .when(is_modal, |this| {
+                    this.child(
+                        Button::new("close-add-server-modal")
+                            .ghost()
+                            .xsmall()
+                            .label("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_add_server_modal(cx);
+                            })),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_1p5()
+                .child(Label::new("Server URL").text_sm().font_medium())
+                .child(Input::new(&app.add_server_url_input))
+                .when(is_validating, |this| {
+                    this.child(
+                        Label::new("Checking server connection...")
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                })
+                .when(!is_validating, |this| {
+                    this.when_some(validation, |this, res| {
+                        let status_color = if res.is_error() {
+                            danger
+                        } else if res.is_warning() {
+                            warning
+                        } else if res.is_info() {
+                            info
+                        } else {
+                            gpui_kit::hsla(142. / 360., 0.71, 0.40, 1.0)
+                        };
+                        let text = if res.message.is_empty() {
+                            res.validated_url
+                                .as_deref()
+                                .map(|u| format!("Connected to {u}"))
+                                .unwrap_or_else(|| "Server is reachable.".to_string())
+                        } else {
+                            res.message.clone()
+                        };
+                        this.child(Label::new(text).text_xs().text_color(status_color))
+                    })
+                }),
+        )
+        .child(
+            div()
+                .v_flex()
+                .gap_1p5()
+                .child(Label::new("Server Display Name").text_sm().font_medium())
+                .child(Input::new(&app.add_server_name_input))
+                .child(
+                    Label::new(
+                        "Shown in the Server Switcher. Auto-filled from the server if left blank.",
+                    )
+                    .text_xs()
+                    .text_color(muted),
+                ),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .when(is_modal, |this| {
+                    this.child(
+                        Button::new("cancel-add-server")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_add_server_modal(cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("connect-add-server")
+                        .primary()
+                        .label("Connect")
+                        .disabled(!can_connect)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_add_server_form(window, cx);
+                        })),
+                ),
+        )
+        .when(false, |this| this.child(Label::new("").text_color(fg)))
+}
+
+pub(crate) fn render_add_server_onboarding(
+    app: &LoginApp,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    render_add_server_card(app, false, cx)
+}
+
+pub(crate) fn render_add_server_modal(
+    app: &LoginApp,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    div()
+        .id("add-server-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui_kit::hsla(0., 0., 0., 0.5))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_add_server_modal(cx);
+            }),
+        )
+        .child(render_add_server_card(app, true, cx))
 }
 
 #[cfg(test)]
@@ -1078,6 +1838,295 @@ mod tests {
         registry.save_navigation_state(&id1, nav1);
         registry.clear_navigation_state(&id1);
         assert!(registry.take_navigation_state(&id1).is_none());
+    }
+
+    #[derive(Default)]
+    struct FakeServerProbe {
+        responses: HashMap<String, Result<ServerRemoteInfo, ProbeError>>,
+    }
+
+    impl FakeServerProbe {
+        fn with_ok(mut self, url: &str, site_name: &str, site_url: &str, version: &str) -> Self {
+            self.responses.insert(
+                normalize_server_url(url),
+                Ok(ServerRemoteInfo {
+                    server_version: version.to_string(),
+                    site_name: site_name.to_string(),
+                    site_url: site_url.to_string(),
+                }),
+            );
+            self
+        }
+
+        fn with_err(mut self, url: &str, err: ProbeError) -> Self {
+            self.responses.insert(normalize_server_url(url), Err(err));
+            self
+        }
+    }
+
+    impl ServerProbe for FakeServerProbe {
+        fn probe(&self, base_url: &str) -> Result<ServerRemoteInfo, ProbeError> {
+            self.responses
+                .get(&normalize_server_url(base_url))
+                .cloned()
+                .unwrap_or(Err(ProbeError::NotMattermost))
+        }
+    }
+
+    #[test]
+    fn validate_server_url_handles_missing_invalid_bare_host_and_duplicates() {
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Primary", "https://mm1.example.com/sub");
+        let probe = FakeServerProbe::default().with_ok(
+            "https://chat.example.com",
+            "Engineering",
+            "https://chat.example.com",
+            "10.5.0",
+        );
+
+        let missing = validate_server_url("   ", &registry, None, &probe);
+        assert_eq!(missing.status, UrlValidationStatus::Missing);
+        assert!(!missing.is_connectable());
+
+        for bad in [
+            "not a valid url",
+            ".leadingdot.com",
+            "https://bad\0host.com",
+        ] {
+            let res = validate_server_url(bad, &registry, None, &probe);
+            assert_eq!(res.status, UrlValidationStatus::Invalid, "for {bad}");
+            assert!(!res.is_connectable());
+        }
+
+        let bare = validate_server_url("chat.example.com///", &registry, None, &probe);
+        assert_eq!(bare.status, UrlValidationStatus::Ok);
+        assert_eq!(
+            bare.validated_url.as_deref(),
+            Some("https://chat.example.com")
+        );
+        assert_eq!(bare.suggested_name.as_deref(), Some("Engineering"));
+        assert!(bare.is_connectable());
+
+        let dup = validate_server_url("http://mm1.example.com/sub/", &registry, None, &probe);
+        assert_eq!(dup.status, UrlValidationStatus::UrlExists);
+        assert_eq!(dup.existing_server_name.as_deref(), Some("Primary"));
+        assert!(dup.message.contains("Primary"));
+        assert!(!dup.is_connectable());
+
+        // Excluding the server's own ID does not flag as duplicate.
+        let probe_mm1 = FakeServerProbe::default().with_ok(
+            "https://mm1.example.com/sub",
+            "Primary",
+            "https://mm1.example.com/sub",
+            "10.5.0",
+        );
+        let self_edit = validate_server_url(
+            "http://mm1.example.com/sub/",
+            &registry,
+            Some(&id1),
+            &probe_mm1,
+        );
+        assert_eq!(self_edit.status, UrlValidationStatus::Ok);
+    }
+
+    #[test]
+    fn validate_server_url_handles_http_fallback_backtracking_not_mattermost_and_auth_errors() {
+        let registry = ServerRegistry::default();
+        let probe = FakeServerProbe::default()
+            .with_err(
+                "https://legacy.example.com",
+                ProbeError::Unreachable("tls".into()),
+            )
+            .with_ok(
+                "http://legacy.example.com",
+                "Legacy",
+                "http://legacy.example.com",
+                "9.8.0",
+            )
+            .with_ok(
+                "https://mm.example.com/subpath",
+                "Mattermost",
+                "https://mm.example.com/subpath",
+                "10.1.0",
+            )
+            .with_err("https://basic.example.com", ProbeError::BasicAuthRequired)
+            .with_err("https://preauth.example.com", ProbeError::PreAuthRequired)
+            .with_err("https://cert.example.com", ProbeError::ClientCertRequired);
+
+        let insecure = validate_server_url("legacy.example.com", &registry, None, &probe);
+        assert_eq!(insecure.status, UrlValidationStatus::Insecure);
+        assert_eq!(
+            insecure.validated_url.as_deref(),
+            Some("http://legacy.example.com")
+        );
+        assert_eq!(insecure.suggested_name.as_deref(), Some("Legacy"));
+        assert!(insecure.is_connectable());
+        assert!(insecure.is_warning());
+        assert!(insecure.message.contains("Insecure connection"));
+
+        // Path backtracking + SiteName == "Mattermost" -> first hostname label "mm".
+        let deep = validate_server_url(
+            "https://mm.example.com/subpath/team/channels/town-square",
+            &registry,
+            None,
+            &probe,
+        );
+        assert_eq!(deep.status, UrlValidationStatus::Ok);
+        assert_eq!(
+            deep.validated_url.as_deref(),
+            Some("https://mm.example.com/subpath")
+        );
+        assert_eq!(deep.suggested_name.as_deref(), Some("mm"));
+
+        let not_mm = validate_server_url("https://nope.example.com/a/b", &registry, None, &probe);
+        assert_eq!(not_mm.status, UrlValidationStatus::NotMattermost);
+        assert!(!not_mm.is_connectable());
+        assert!(not_mm.message.contains("Not a Mattermost server"));
+
+        let basic = validate_server_url("https://basic.example.com", &registry, None, &probe);
+        assert_eq!(basic.status, UrlValidationStatus::BasicAuthRequired);
+        assert!(!basic.is_connectable());
+        assert!(basic.is_error());
+        assert!(basic.message.to_lowercase().contains("basic"));
+
+        let preauth = validate_server_url("https://preauth.example.com", &registry, None, &probe);
+        assert_eq!(preauth.status, UrlValidationStatus::PreAuthRequired);
+        assert!(!preauth.is_connectable());
+        assert!(preauth.message.to_lowercase().contains("pre-auth"));
+
+        let cert = validate_server_url("https://cert.example.com", &registry, None, &probe);
+        assert_eq!(cert.status, UrlValidationStatus::ClientCertRequired);
+        assert!(!cert.is_connectable());
+        assert!(cert.message.to_lowercase().contains("certificate"));
+    }
+
+    #[test]
+    fn validate_server_url_reconciles_canonical_site_url() {
+        let mut registry = ServerRegistry::default();
+        registry.add_server("Existing Canonical", "https://existing-canon.example.com");
+
+        let probe = FakeServerProbe::default()
+            // Alias -> canonical reachable
+            .with_ok(
+                "https://alias.example.com",
+                "Mattermost",
+                "https://canonical.example.com/mm",
+                "10.5.0",
+            )
+            .with_ok(
+                "https://canonical.example.com/mm",
+                "Corp Chat",
+                "https://canonical.example.com/mm",
+                "10.5.0",
+            )
+            // Alias -> canonical unreachable
+            .with_ok(
+                "https://internal.example.com",
+                "Internal",
+                "https://unreachable-canon.example.com",
+                "10.5.0",
+            )
+            // Alias -> canonical duplicates an existing server
+            .with_ok(
+                "https://dup-alias.example.com",
+                "Dup",
+                "https://existing-canon.example.com",
+                "10.5.0",
+            )
+            // Empty SiteURL -> stays Ok
+            .with_ok("https://nositeurl.example.com", "NoSite", "", "10.5.0");
+
+        let updated = validate_server_url("https://alias.example.com", &registry, None, &probe);
+        assert_eq!(updated.status, UrlValidationStatus::UrlUpdated);
+        assert_eq!(
+            updated.validated_url.as_deref(),
+            Some("https://canonical.example.com/mm")
+        );
+        assert_eq!(updated.suggested_name.as_deref(), Some("Corp Chat"));
+        assert!(updated.is_connectable());
+        assert!(updated.is_info());
+        assert!(updated.message.contains("https://canonical.example.com/mm"));
+
+        let not_matched =
+            validate_server_url("https://internal.example.com", &registry, None, &probe);
+        assert_eq!(not_matched.status, UrlValidationStatus::UrlNotMatched);
+        assert_eq!(
+            not_matched.validated_url.as_deref(),
+            Some("https://internal.example.com")
+        );
+        assert!(not_matched.is_connectable());
+        assert!(not_matched.is_warning());
+        assert!(
+            not_matched
+                .message
+                .contains("https://unreachable-canon.example.com")
+        );
+
+        let dup = validate_server_url("https://dup-alias.example.com", &registry, None, &probe);
+        assert_eq!(dup.status, UrlValidationStatus::UrlExists);
+        assert_eq!(
+            dup.existing_server_name.as_deref(),
+            Some("Existing Canonical")
+        );
+        assert!(!dup.is_connectable());
+
+        let no_site_url =
+            validate_server_url("https://nositeurl.example.com", &registry, None, &probe);
+        assert_eq!(no_site_url.status, UrlValidationStatus::Ok);
+        assert_eq!(
+            no_site_url.validated_url.as_deref(),
+            Some("https://nositeurl.example.com")
+        );
+    }
+
+    #[test]
+    fn add_server_form_state_manages_autofill_stale_generations_and_commit() {
+        let path = temp_config_path("add_server_form");
+        let mut registry = ServerRegistry::default();
+        let probe = FakeServerProbe::default().with_ok(
+            "https://chat.example.com",
+            "Engineering",
+            "https://chat.example.com",
+            "10.5.0",
+        );
+
+        let mut form = AddServerFormState::default();
+        assert!(!form.can_connect());
+
+        let gen1 = form.on_url_changed("old.example.com".to_string());
+        let gen2 = form.on_url_changed("chat.example.com".to_string());
+        assert!(form.is_validating);
+
+        // Stale result for gen1 must be ignored.
+        let stale_res = validate_server_url("old.example.com", &registry, None, &probe);
+        assert!(!form.apply_validation_result(gen1, stale_res));
+        assert!(form.is_validating);
+        assert!(!form.can_connect());
+
+        // Current result for gen2 is applied and auto-fills name_text.
+        let valid_res = validate_server_url("chat.example.com", &registry, None, &probe);
+        assert!(form.apply_validation_result(gen2, valid_res));
+        assert!(!form.is_validating);
+        assert!(form.can_connect());
+        assert_eq!(form.name_text, "Engineering");
+
+        // Manual name edit is preserved across subsequent validations.
+        form.on_name_changed("My Custom Server".to_string());
+        let gen3 = form.on_url_changed("chat.example.com".to_string());
+        let valid_res2 = validate_server_url("chat.example.com", &registry, None, &probe);
+        assert!(form.apply_validation_result(gen3, valid_res2));
+        assert_eq!(form.name_text, "My Custom Server");
+
+        let new_id = form
+            .commit_add_server(&mut registry, Some(&path))
+            .expect("commit server");
+        assert_eq!(registry.servers().len(), 1);
+        assert_eq!(registry.servers()[0].id, new_id);
+        assert_eq!(registry.servers()[0].name, "My Custom Server");
+        assert_eq!(registry.servers()[0].url, "https://chat.example.com");
+        assert_eq!(registry.last_active_server(), 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

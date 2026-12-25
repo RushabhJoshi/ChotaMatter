@@ -156,6 +156,10 @@ pub(crate) struct LoginApp {
     websocket_generation: u64,
     pub(crate) server_registry: servers::ServerRegistry,
     pub(crate) server_switcher: servers::ServerSwitcherState,
+    pub(crate) add_server_form: servers::AddServerFormState,
+    pub(crate) add_server_url_input: Entity<InputState>,
+    pub(crate) add_server_name_input: Entity<InputState>,
+    add_server_syncing_name: bool,
     server_config_path: Option<std::path::PathBuf>,
     pending_server_nav: Option<servers::ServerNavigationState>,
     _subscriptions: Vec<Subscription>,
@@ -175,6 +179,10 @@ impl LoginApp {
                 .placeholder("Enter your password")
                 .masked(true)
         });
+        let add_server_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://mattermost.example.com"));
+        let add_server_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Server display name"));
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find channels or DMs..."));
         let message_scroller =
@@ -354,6 +362,12 @@ impl LoginApp {
                 Self::on_profile_input_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
+            cx.subscribe_in(&add_server_url_input, window, Self::on_add_server_url_event),
+            cx.subscribe_in(
+                &add_server_name_input,
+                window,
+                Self::on_add_server_name_event,
+            ),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
@@ -477,6 +491,10 @@ impl LoginApp {
             websocket_generation: 0,
             server_registry: servers::ServerRegistry::default(),
             server_switcher: servers::ServerSwitcherState::default(),
+            add_server_form: servers::AddServerFormState::default(),
+            add_server_url_input,
+            add_server_name_input,
+            add_server_syncing_name: false,
             server_config_path: servers::default_config_path().ok(),
             pending_server_nav: None,
             _subscriptions: subscriptions,
@@ -984,6 +1002,186 @@ impl LoginApp {
                 self.submit_search(0, Some(window), cx);
             }
             _ => {}
+        }
+    }
+
+    fn on_add_server_url_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let url = state.read(cx).value().to_string();
+                self.schedule_add_server_validation(url, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.add_server_form.can_connect() {
+                    self.commit_add_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_add_server_name_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                if !self.add_server_syncing_name {
+                    let name = state.read(cx).value().to_string();
+                    self.add_server_form.on_name_changed(name);
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.add_server_form.can_connect() {
+                    self.commit_add_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule_add_server_validation(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.add_server_form.on_url_changed(url.clone());
+        cx.notify();
+        if url.trim().is_empty() {
+            return;
+        }
+
+        let registry_snapshot = self.server_registry.clone();
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(450))
+                    .await;
+
+                let is_current = cx
+                    .update(|_, cx| {
+                        entity
+                            .read_with(cx, |this, _| {
+                                this.add_server_form.validation_generation == generation
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !is_current {
+                    return;
+                }
+
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let probe = mattermost::UreqServerProbe;
+                        servers::validate_server_url(&url, &registry_snapshot, None, &probe)
+                    })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this
+                            .add_server_form
+                            .apply_validation_result(generation, result)
+                        {
+                            if !this.add_server_form.name_manually_edited {
+                                let suggested = this.add_server_form.name_text.clone();
+                                this.add_server_syncing_name = true;
+                                this.add_server_name_input.update(cx, |state, cx| {
+                                    state.set_value(suggested, window, cx);
+                                });
+                                this.add_server_syncing_name = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    pub(crate) fn open_add_server_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_server_form.open_modal();
+        self.add_server_syncing_name = true;
+        self.add_server_url_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        self.add_server_name_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.add_server_syncing_name = false;
+        cx.notify();
+    }
+
+    pub(crate) fn close_add_server_modal(&mut self, cx: &mut Context<Self>) {
+        self.add_server_form.close_modal();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_add_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_some()
+            && let Some(prev_id) = self.server_registry.active_server().map(|s| s.id.clone())
+        {
+            self.sync_composer_drafts(window, cx);
+            let nav = servers::ServerNavigationState {
+                active_team_id: self.active_team_id.clone(),
+                selected_channel_id: self.selected_channel_id.clone(),
+                active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+                composer_drafts: self.composer_drafts.clone(),
+            };
+            self.server_registry.save_navigation_state(&prev_id, nav);
+        }
+
+        let config_path = self.server_config_path.clone();
+        match self
+            .add_server_form
+            .commit_add_server(&mut self.server_registry, config_path.as_deref())
+        {
+            Ok(_new_id) => {
+                self.session = None;
+                self.pending_server_nav = None;
+                self.reset_workspace_for_server_switch(window, cx);
+                if let Some(active) = self.server_registry.active_server() {
+                    let url = active.url.clone();
+                    self.server_input.update(cx, |state, cx| {
+                        state.set_value(url, window, cx);
+                    });
+                }
+                self.add_server_syncing_name = true;
+                self.add_server_url_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_name_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_syncing_name = false;
+                self.login_id_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                    state.focus(window, cx);
+                });
+                self.password_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.error_message = None;
+                self.login_notice = None;
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err, true, cx);
+            }
         }
     }
 
@@ -6656,6 +6854,12 @@ impl Render for LoginApp {
             .bg(cx.theme().secondary)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                if this.add_server_form.is_modal_open {
+                    if ks.key == "escape" {
+                        this.close_add_server_modal(cx);
+                    }
+                    return;
+                }
                 if let Some(shortcut) = servers::parse_global_server_shortcut(
                     &ks.key,
                     ks.modifiers.control,
@@ -6895,7 +7099,13 @@ impl Render for LoginApp {
                         .items_center()
                         .justify_center()
                         .p_6()
-                        .child(self.render_login(cx)),
+                        .map(|container| {
+                            if self.server_registry.is_empty() && !self.is_restoring_session {
+                                container.child(servers::render_add_server_onboarding(self, cx))
+                            } else {
+                                container.child(self.render_login(cx))
+                            }
+                        }),
                 ),
             })
             .when(self.search.dropdown_open, |this| {
@@ -6936,6 +7146,9 @@ impl Render for LoginApp {
             })
             .when(self.server_switcher.is_open, |this| {
                 this.child(servers::render_server_switcher_dropdown(self, cx))
+            })
+            .when(self.add_server_form.is_modal_open, |this| {
+                this.child(servers::render_add_server_modal(self, cx))
             })
             .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
                 this.child(chat::render_toast(msg.clone(), *is_error, cx))

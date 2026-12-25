@@ -1401,6 +1401,132 @@ pub fn fetch_server_client_config(session: &LoginSuccess) -> Result<ServerClient
     auth_get_json(session, "/api/v4/config/client?format=old")
 }
 
+#[derive(Debug, Deserialize)]
+struct RawServerRemoteConfig {
+    #[serde(
+        rename = "Version",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    version: String,
+    #[serde(
+        rename = "SiteName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    site_name: String,
+    #[serde(
+        rename = "SiteURL",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    site_url: String,
+}
+
+pub fn classify_probe_http_failure(
+    status: u16,
+    www_authenticate: Option<&str>,
+    x_reject_reason: Option<&str>,
+) -> crate::servers::ProbeError {
+    if status == 401 && www_authenticate.is_some_and(|v| v.to_ascii_lowercase().contains("basic")) {
+        return crate::servers::ProbeError::BasicAuthRequired;
+    }
+    if status == 403 && x_reject_reason.is_some_and(|v| v.to_ascii_lowercase().contains("pre-auth"))
+    {
+        return crate::servers::ProbeError::PreAuthRequired;
+    }
+    crate::servers::ProbeError::NotMattermost
+}
+
+pub fn classify_probe_transport_error(err_msg: &str) -> crate::servers::ProbeError {
+    let lower = err_msg.to_ascii_lowercase();
+    if lower.contains("certificaterequired")
+        || lower.contains("certificate required")
+        || lower.contains("client cert")
+        || lower.contains("client_cert")
+        || lower.contains("err_ssl_client_auth_cert_needed")
+    {
+        return crate::servers::ProbeError::ClientCertRequired;
+    }
+    crate::servers::ProbeError::Unreachable(err_msg.to_string())
+}
+
+pub fn parse_server_remote_info_from_config_json(
+    body: &str,
+) -> Result<crate::servers::ServerRemoteInfo, crate::servers::ProbeError> {
+    let parsed: RawServerRemoteConfig =
+        serde_json::from_str(body).map_err(|_| crate::servers::ProbeError::NotMattermost)?;
+    Ok(crate::servers::ServerRemoteInfo {
+        server_version: parsed.version,
+        site_name: parsed.site_name,
+        site_url: parsed.site_url,
+    })
+}
+
+fn unauthenticated_probe_get(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<String, crate::servers::ProbeError> {
+    let mut response = agent
+        .get(url)
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|err| classify_probe_transport_error(&err.to_string()))?;
+
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let www_auth = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let reject_reason = response
+            .headers()
+            .get("x-reject-reason")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        return Err(classify_probe_http_failure(
+            status,
+            www_auth.as_deref(),
+            reject_reason.as_deref(),
+        ));
+    }
+
+    response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| classify_probe_transport_error(&err.to_string()))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UreqServerProbe;
+
+impl crate::servers::ServerProbe for UreqServerProbe {
+    fn probe(
+        &self,
+        base_url: &str,
+    ) -> Result<crate::servers::ServerRemoteInfo, crate::servers::ProbeError> {
+        let base = base_url.trim().trim_end_matches('/');
+        let agent = ureq::Agent::new_with_config(
+            Config::builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(std::time::Duration::from_secs(5)))
+                .build(),
+        );
+
+        let ping_body = unauthenticated_probe_get(&agent, &format!("{base}/api/v4/system/ping"))?;
+        let ping_json: serde_json::Value = serde_json::from_str(&ping_body)
+            .map_err(|_| crate::servers::ProbeError::NotMattermost)?;
+        if !ping_json.is_object() {
+            return Err(crate::servers::ProbeError::NotMattermost);
+        }
+
+        let config_body =
+            unauthenticated_probe_get(&agent, &format!("{base}/api/v4/config/client?format=old"))?;
+        parse_server_remote_info_from_config_json(&config_body)
+    }
+}
+
 pub fn fetch_client_license(session: &LoginSuccess) -> Result<ClientLicense, String> {
     auth_get_json(session, "/api/v4/license/client?format=old")
 }
@@ -6127,6 +6253,51 @@ mod tests {
         assert_eq!(
             user_audits_path("u/1?x").unwrap(),
             "/api/v4/users/u%2F1%3Fx/audits"
+        );
+    }
+
+    #[test]
+    fn server_probe_helpers_classify_headers_tls_errors_and_remote_info() {
+        use crate::servers::{ProbeError, ServerRemoteInfo};
+
+        assert_eq!(
+            classify_probe_http_failure(401, Some("Basic realm=\"Mattermost\""), None),
+            ProbeError::BasicAuthRequired
+        );
+        assert_eq!(
+            classify_probe_http_failure(403, None, Some("pre-auth-required")),
+            ProbeError::PreAuthRequired
+        );
+        assert_eq!(
+            classify_probe_http_failure(404, None, None),
+            ProbeError::NotMattermost
+        );
+
+        assert_eq!(
+            classify_probe_transport_error("tls handshake failed: CertificateRequired"),
+            ProbeError::ClientCertRequired
+        );
+        assert!(matches!(
+            classify_probe_transport_error("connection refused"),
+            ProbeError::Unreachable(_)
+        ));
+
+        let raw = r#"{
+            "Version": "10.5.1",
+            "SiteName": "Engineering",
+            "SiteURL": "https://chat.example.com"
+        }"#;
+        assert_eq!(
+            parse_server_remote_info_from_config_json(raw),
+            Ok(ServerRemoteInfo {
+                server_version: "10.5.1".to_string(),
+                site_name: "Engineering".to_string(),
+                site_url: "https://chat.example.com".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_server_remote_info_from_config_json("<html>not mattermost</html>"),
+            Err(ProbeError::NotMattermost)
         );
     }
 }
