@@ -1039,14 +1039,18 @@ impl LoginApp {
                 }
             }
         }
-        apply_preference_sync_events(
+        let changed = apply_preference_sync_events(
             &mut self.preferences,
             prefs,
             deleted,
             self.search.mode,
             &mut self.search.results,
             |id| cached_posts.get(id).cloned(),
-        )
+        );
+        if changed {
+            self.sync_active_runtime_state();
+        }
+        changed
     }
 
     fn server_display_name_for_notification(&self, server_id: &str, server_url: &str) -> String {
@@ -2315,10 +2319,23 @@ impl LoginApp {
             .next()
     }
 
+    fn sync_active_runtime_state(&mut self) {
+        self.server_runtime.update_active_session_state(
+            self.display_settings().collapsed_reply_threads,
+            self.own_status.clone(),
+        );
+    }
+
     fn load_initial_workspace(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
         };
+        let request_server_id = self.server_runtime.active_server_id();
+        let request_server_url = self
+            .server_runtime
+            .active_server()
+            .map(|s| s.url.clone())
+            .unwrap_or_default();
 
         self.sidebar_loading = true;
         self.sidebar_error = None;
@@ -2331,6 +2348,9 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.server_runtime.active_server_id() != request_server_id {
+                    return;
+                }
                 this.sidebar_loading = false;
                 match result {
                     Ok(workspace) => {
@@ -2338,10 +2358,10 @@ impl LoginApp {
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
-                        if let Some(active_id) = this.server_runtime.active_server_id() {
+                        if let Some(active_id) = request_server_id.as_ref() {
                             let fx = this.server_runtime.on_remote_info(
-                                &active_id,
-                                &this.server_client_config.site_url.clone(),
+                                active_id,
+                                &request_server_url,
                                 false,
                                 Ok(this.server_client_config.to_remote_info()),
                             );
@@ -2349,10 +2369,7 @@ impl LoginApp {
                         }
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
-                        this.server_runtime.update_active_session_state(
-                            this.display_settings().collapsed_reply_threads,
-                            this.own_status.clone(),
-                        );
+                        this.sync_active_runtime_state();
                         this.own_dnd_end_time = if this.own_status.as_deref() == Some("dnd") {
                             workspace.own_dnd_end_time.or(this.own_dnd_end_time)
                         } else {
@@ -2962,6 +2979,7 @@ impl LoginApp {
         let send_mode = self.advanced_settings().send_on_ctrl_enter;
         self.channel_composer.sync_submit_on_enter(send_mode, cx);
         self.thread_composer.sync_submit_on_enter(send_mode, cx);
+        self.sync_active_runtime_state();
         self.rebuild_active_timeline(true, cx);
         cx.notify();
     }
@@ -4708,6 +4726,7 @@ impl LoginApp {
         {
             return;
         }
+        self.sync_active_runtime_state();
         let prev_dnd_end_time = self.own_dnd_end_time;
         self.own_dnd_end_time = if status == account::PresenceStatus::DoNotDisturb {
             dnd_end_time
@@ -4791,6 +4810,7 @@ impl LoginApp {
                             &mut this.own_status,
                             statuses,
                         );
+                        this.sync_active_runtime_state();
                     }
                     Err(err) => {
                         this.own_dnd_end_time = prev_dnd_end_time;
@@ -4804,6 +4824,7 @@ impl LoginApp {
                             &mut this.own_status,
                             statuses,
                         );
+                        this.sync_active_runtime_state();
                         this.show_toast(format!("Failed to update status: {err}"), true, cx);
                     }
                 }
@@ -6754,6 +6775,7 @@ impl LoginApp {
                                     .statuses_by_user_id
                                     .insert(status.user_id, status.status);
                             }
+                            this.sync_active_runtime_state();
                         }
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();

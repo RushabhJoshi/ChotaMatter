@@ -5,6 +5,8 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 
+use super::validation::normalize_server_url;
+
 const KEYRING_SERVICE: &str = "matter_most";
 const LEGACY_KEYRING_ACCOUNT: &str = "default_session";
 
@@ -16,7 +18,7 @@ pub struct StoredSession {
 
 impl StoredSession {
     pub fn normalized(server_url: &str, token: &str) -> Result<Self, String> {
-        let server_url = server_url.trim().trim_end_matches('/').to_string();
+        let server_url = normalize_server_url(server_url);
         let token = token.trim().to_string();
         if server_url.is_empty() {
             return Err("Server URL is required to store a session.".to_string());
@@ -35,7 +37,7 @@ impl StoredSession {
     fn from_json(raw: &str) -> Result<Option<Self>, String> {
         let parsed: Self = serde_json::from_str(raw)
             .map_err(|err| format!("Failed to parse stored session: {err}"))?;
-        let server_url = parsed.server_url.trim().trim_end_matches('/').to_string();
+        let server_url = normalize_server_url(&parsed.server_url);
         let token = parsed.token.trim().to_string();
         if server_url.is_empty() || token.is_empty() {
             return Ok(None);

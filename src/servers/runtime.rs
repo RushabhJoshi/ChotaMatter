@@ -392,6 +392,7 @@ impl ConnectionSlot {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.ws_generation = self.ws_generation.next();
         self.sync_generation = self.sync_generation.next();
+        self.pending_canonical_origin_info = None;
         self.status = ServerConnectionStatus::Disconnected;
         if clear_badges {
             self.has_unreads = false;
@@ -406,6 +407,7 @@ impl ConnectionSlot {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.ws_generation = self.ws_generation.next();
         self.sync_generation = self.sync_generation.next();
+        self.pending_canonical_origin_info = None;
         self.status = ServerConnectionStatus::SessionExpired;
         self.has_unreads = false;
         self.mentions = 0;
@@ -549,22 +551,24 @@ impl ServerRuntime {
         }
 
         // Queue background restores for inactive Servers after the active Server.
-        for (idx, srv) in self.servers.iter().enumerate() {
-            if idx == active_idx {
-                continue;
-            }
-            let bg_id = ServerId(srv.id.clone());
-            if let Ok(Some(stored)) = self.cred_store.load_server_session(bg_id.as_str()) {
-                let slot = self.slots.entry(bg_id.clone()).or_default();
-                slot.restoring = true;
-                slot.auth_generation = slot.auth_generation.wrapping_add(1);
-                let auth_generation = slot.auth_generation;
-                effects.tasks.push(NetworkTask::ValidateStoredSession {
-                    server_id: bg_id,
-                    auth_generation,
-                    server_url: stored.server_url,
-                    token: stored.token,
-                });
+        let bg_ids: Vec<ServerId> = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != active_idx)
+            .map(|(_, srv)| ServerId(srv.id.clone()))
+            .collect();
+        for bg_id in bg_ids {
+            match self.cred_store.load_server_session(bg_id.as_str()) {
+                Ok(Some(stored)) => {
+                    self.enqueue_session_restore(&bg_id, stored, &mut effects);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    effects.warnings.push(format!(
+                        "Failed to load background session for {bg_id} from keyring: {err}"
+                    ));
+                }
             }
         }
 
@@ -779,6 +783,7 @@ impl ServerRuntime {
         let server_url = normalize_server_url(&session.server_url);
         let mut effects = RuntimeEffects::default();
 
+        let prev_active = self.last_active_server;
         let (server_id, created_new) = if let Some(id) = target_server_id {
             if !self.servers.iter().any(|s| s.id == id.0) {
                 return Err(RuntimeError::UnknownServer(id.clone()));
@@ -798,14 +803,26 @@ impl ServerRuntime {
             (new_id, true)
         };
 
-        if let Some(token) = session.token.as_deref().filter(|t| !t.trim().is_empty()) {
-            self.cred_store
-                .save_server_session(server_id.as_str(), &server_url, token)
-                .map_err(RuntimeError::CredentialStore)?;
+        if created_new && let Err(err) = self.persist_config() {
+            self.servers.pop();
+            self.last_active_server = prev_active;
+            return Err(err);
+        }
+
+        if let Some(token) = session.token.as_deref().filter(|t| !t.trim().is_empty())
+            && let Err(err) =
+                self.cred_store
+                    .save_server_session(server_id.as_str(), &server_url, token)
+        {
+            if created_new {
+                self.servers.pop();
+                self.last_active_server = prev_active;
+                let _ = self.persist_config();
+            }
+            return Err(RuntimeError::CredentialStore(err));
         }
 
         if created_new {
-            self.persist_config()?;
             effects.shell.push(ShellSignal::ServersChanged);
         }
 
@@ -944,18 +961,17 @@ impl ServerRuntime {
         };
 
         let url_changed = self.servers[idx].url != normalized_url;
-        if url_changed {
-            self.cred_store
-                .clear_server_session(server_id.as_str())
-                .map_err(RuntimeError::CredentialStore)?;
-        }
-
         let prev_entry = self.servers[idx].clone();
         self.servers[idx].name = name;
         self.servers[idx].url = normalized_url.clone();
         if let Err(err) = self.persist_config() {
             self.servers[idx] = prev_entry;
             return Err(err);
+        }
+        if url_changed {
+            self.cred_store
+                .clear_server_session(server_id.as_str())
+                .map_err(RuntimeError::CredentialStore)?;
         }
 
         let mut effects = RuntimeEffects::default();
@@ -1054,10 +1070,6 @@ impl ServerRuntime {
             return Err(RuntimeError::UnknownServer(server_id.clone()));
         };
 
-        self.cred_store
-            .clear_server_session(server_id.as_str())
-            .map_err(RuntimeError::CredentialStore)?;
-
         let prev_servers = self.servers.clone();
         let prev_active = self.last_active_server;
         let active_id = self
@@ -1088,6 +1100,10 @@ impl ServerRuntime {
             self.last_active_server = prev_active;
             return Err(err);
         }
+
+        self.cred_store
+            .clear_server_session(server_id.as_str())
+            .map_err(RuntimeError::CredentialStore)?;
 
         self.navigation_states.remove(server_id);
         self.remote_infos.remove(server_id);
@@ -1291,18 +1307,7 @@ impl ServerRuntime {
                 }
             }
             Err(RestoreSessionError::Unauthorized(_)) => {
-                if let Err(err) = self.cred_store.clear_server_session(server_id.as_str()) {
-                    effects.warnings.push(format!(
-                        "Failed to clear expired session for {server_id}: {err}"
-                    ));
-                }
-                slot.mark_expired();
-                effects.ws.push(WebSocketEffect::Disconnect {
-                    server_id: server_id.clone(),
-                });
-                effects.shell.push(ShellSignal::ServerSessionExpired {
-                    server_id: server_id.clone(),
-                });
+                self.evict_expired_server(server_id, &mut effects);
                 if is_active {
                     effects.workspace = Some(WorkspaceTransition::ShowSignIn {
                         server_url: entry.url,
@@ -1439,18 +1444,7 @@ impl ServerRuntime {
                 slot.mentions = summary.mentions.max(0);
             }
             Err(RestoreSessionError::Unauthorized(_)) if !is_active => {
-                if let Err(err) = self.cred_store.clear_server_session(server_id.as_str()) {
-                    effects.warnings.push(format!(
-                        "Failed to clear expired session for {server_id}: {err}"
-                    ));
-                }
-                slot.mark_expired();
-                effects.ws.push(WebSocketEffect::Disconnect {
-                    server_id: server_id.clone(),
-                });
-                effects.shell.push(ShellSignal::ServerSessionExpired {
-                    server_id: server_id.clone(),
-                });
+                self.evict_expired_server(server_id, &mut effects);
             }
             Err(RestoreSessionError::Unauthorized(_)) | Err(RestoreSessionError::Other(_)) => {}
         }
@@ -1480,17 +1474,18 @@ impl ServerRuntime {
         };
 
         if is_canonical_check {
-            let origin_info = self
+            let Some(orig) = self
                 .slots
                 .get_mut(server_id)
-                .and_then(|s| s.pending_canonical_origin_info.take());
-            if let Some(orig) = origin_info {
-                if info.help_link.is_empty() {
-                    info.help_link = orig.help_link;
-                }
-                if info.report_a_problem_link.is_empty() {
-                    info.report_a_problem_link = orig.report_a_problem_link;
-                }
+                .and_then(|s| s.pending_canonical_origin_info.take())
+            else {
+                return effects;
+            };
+            if info.help_link.is_empty() {
+                info.help_link = orig.help_link;
+            }
+            if info.report_a_problem_link.is_empty() {
+                info.report_a_problem_link = orig.report_a_problem_link;
             }
             let normalized = normalize_server_url(probed_url);
             let prev_compat = self.active_is_compatible();
@@ -1516,6 +1511,12 @@ impl ServerRuntime {
             return effects;
         }
 
+        if !probed_url.is_empty()
+            && !normalize_server_url(probed_url).eq_ignore_ascii_case(&current_url)
+        {
+            return effects;
+        }
+
         let prev_compat = self.active_is_compatible();
         self.remote_infos.insert(server_id.clone(), info.clone());
         if is_active && prev_compat != self.active_is_compatible() {
@@ -1526,7 +1527,7 @@ impl ServerRuntime {
 
         if let Some(site_parsed) = parse_server_url(&info.site_url) {
             let site_url_norm = site_parsed.with_scheme(&site_parsed.scheme);
-            if site_url_norm != current_url
+            if !site_url_norm.eq_ignore_ascii_case(&current_url)
                 && find_duplicate_url(&self.servers, &site_parsed, Some(server_id.as_str()))
                     .is_none()
             {
@@ -1543,6 +1544,41 @@ impl ServerRuntime {
     }
 
     // --- Internal helpers ---
+
+    fn enqueue_session_restore(
+        &mut self,
+        server_id: &ServerId,
+        stored: super::credentials::StoredSession,
+        effects: &mut RuntimeEffects,
+    ) {
+        let slot = self.slots.entry(server_id.clone()).or_default();
+        slot.restoring = true;
+        slot.auth_generation = slot.auth_generation.wrapping_add(1);
+        let auth_generation = slot.auth_generation;
+        effects.tasks.push(NetworkTask::ValidateStoredSession {
+            server_id: server_id.clone(),
+            auth_generation,
+            server_url: stored.server_url,
+            token: stored.token,
+        });
+    }
+
+    fn evict_expired_server(&mut self, server_id: &ServerId, effects: &mut RuntimeEffects) {
+        if let Err(err) = self.cred_store.clear_server_session(server_id.as_str()) {
+            effects.warnings.push(format!(
+                "Failed to clear expired session for {server_id}: {err}"
+            ));
+        }
+        if let Some(slot) = self.slots.get_mut(server_id) {
+            slot.mark_expired();
+        }
+        effects.ws.push(WebSocketEffect::Disconnect {
+            server_id: server_id.clone(),
+        });
+        effects.shell.push(ShellSignal::ServerSessionExpired {
+            server_id: server_id.clone(),
+        });
+    }
 
     fn active_is_compatible(&self) -> bool {
         let Some(active_id) = self.active_server_id() else {
