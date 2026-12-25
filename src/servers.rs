@@ -874,12 +874,85 @@ impl ServerSwitcherState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ServerRowBadge {
+    #[default]
+    None,
+    UnreadDot,
+    Mentions(String),
+    SessionExpired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerConnectionStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    SessionExpired,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerRuntimeState {
+    pub status: ServerConnectionStatus,
+    pub has_unreads: bool,
+    pub mentions: i64,
+}
+
+impl ServerRuntimeState {
+    pub fn row_badge(&self) -> ServerRowBadge {
+        badge_from_parts(
+            self.status == ServerConnectionStatus::SessionExpired,
+            self.mentions,
+            self.has_unreads,
+        )
+    }
+}
+
+pub fn format_mention_badge(mentions: i64) -> String {
+    if mentions > 99 {
+        "99+".to_string()
+    } else {
+        mentions.max(0).to_string()
+    }
+}
+
+fn badge_from_parts(session_expired: bool, mentions: i64, has_unreads: bool) -> ServerRowBadge {
+    if session_expired {
+        ServerRowBadge::SessionExpired
+    } else if mentions > 0 {
+        ServerRowBadge::Mentions(format_mention_badge(mentions))
+    } else if has_unreads {
+        ServerRowBadge::UnreadDot
+    } else {
+        ServerRowBadge::None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerSwitcherAggregateBadges {
+    pub active_badge: ServerRowBadge,
+    pub other_has_session_expired: bool,
+    pub other_mentions: i64,
+    pub other_has_unreads: bool,
+}
+
+impl ServerSwitcherAggregateBadges {
+    pub fn other_badge(&self) -> ServerRowBadge {
+        badge_from_parts(
+            self.other_has_session_expired,
+            self.other_mentions,
+            self.other_has_unreads,
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSwitcherRow {
     pub id: String,
     pub name: String,
     pub url: String,
     pub is_active: bool,
+    pub badge: ServerRowBadge,
     pub shortcut_number: Option<usize>,
 }
 
@@ -892,10 +965,53 @@ pub struct ServerNavigationState {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct UnreadSyncDebouncer {
+    generations: HashMap<String, u64>,
+}
+
+impl UnreadSyncDebouncer {
+    pub fn request_sync(&mut self, server_id: &str) -> u64 {
+        let next = self
+            .generations
+            .get(server_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.generations.insert(server_id.to_string(), next);
+        next
+    }
+
+    pub fn should_run(&self, server_id: &str, generation: u64) -> bool {
+        self.generations.get(server_id).copied() == Some(generation)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationNavigationPlan {
+    SwitchServer { server_id: String },
+    NavigateCurrentServer,
+}
+
+pub fn plan_notification_navigation(
+    active_server_id: Option<&str>,
+    target: &crate::notifications::NotificationClickTarget,
+) -> NotificationNavigationPlan {
+    let target_id = target.server_id.trim();
+    if !target_id.is_empty() && active_server_id != Some(target_id) {
+        NotificationNavigationPlan::SwitchServer {
+            server_id: target_id.to_string(),
+        }
+    } else {
+        NotificationNavigationPlan::NavigateCurrentServer
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ServerRegistry {
     servers: Vec<ServerConfigEntry>,
     last_active_server: usize,
     navigation_states: HashMap<String, ServerNavigationState>,
+    runtime_states: HashMap<String, ServerRuntimeState>,
 }
 
 impl ServerRegistry {
@@ -956,6 +1072,19 @@ impl ServerRegistry {
             parse_server_url(&s.url)
                 .is_some_and(|parsed| parsed.host_and_subpath_key() == target_key)
         })
+    }
+
+    pub fn server_by_id(&self, server_id: &str) -> Option<&ServerConfigEntry> {
+        self.servers.iter().find(|s| s.id == server_id)
+    }
+
+    pub fn other_servers(&self) -> Vec<ServerConfigEntry> {
+        self.servers
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != self.last_active_server)
+            .map(|(_, s)| s.clone())
+            .collect()
     }
 
     pub fn switch_server(&mut self, server_id: &str, config_path: &Path) -> Result<bool, String> {
@@ -1047,14 +1176,98 @@ impl ServerRegistry {
         self.servers
             .iter()
             .enumerate()
-            .map(|(idx, s)| ServerSwitcherRow {
-                id: s.id.clone(),
-                name: s.name.clone(),
-                url: s.url.clone(),
-                is_active: idx == self.last_active_server,
-                shortcut_number: (idx < 9).then_some(idx + 1),
+            .map(|(idx, s)| {
+                let badge = self
+                    .runtime_states
+                    .get(&s.id)
+                    .map(ServerRuntimeState::row_badge)
+                    .unwrap_or_default();
+                ServerSwitcherRow {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    url: s.url.clone(),
+                    is_active: idx == self.last_active_server,
+                    badge,
+                    shortcut_number: (idx < 9).then_some(idx + 1),
+                }
             })
             .collect()
+    }
+
+    pub fn set_server_unreads(&mut self, server_id: &str, has_unreads: bool, mentions: i64) {
+        let state = self
+            .runtime_states
+            .entry(server_id.to_string())
+            .or_default();
+        state.has_unreads = has_unreads;
+        state.mentions = mentions.max(0);
+    }
+
+    pub fn set_server_connected(&mut self, server_id: &str) {
+        let state = self
+            .runtime_states
+            .entry(server_id.to_string())
+            .or_default();
+        state.status = ServerConnectionStatus::Connected;
+    }
+
+    pub fn mark_server_session_expired(&mut self, server_id: &str) {
+        let state = self
+            .runtime_states
+            .entry(server_id.to_string())
+            .or_default();
+        state.status = ServerConnectionStatus::SessionExpired;
+        state.has_unreads = false;
+        state.mentions = 0;
+    }
+
+    #[cfg(test)]
+    pub fn runtime_state(&self, server_id: &str) -> Option<&ServerRuntimeState> {
+        self.runtime_states.get(server_id)
+    }
+
+    pub fn handle_background_auth_error(
+        &mut self,
+        server_id: &str,
+        error: &crate::mattermost::RestoreSessionError,
+        cred_store: &dyn CredentialStore,
+    ) -> bool {
+        if self
+            .active_server()
+            .is_some_and(|active| active.id == server_id)
+        {
+            return false;
+        }
+        if matches!(
+            error,
+            crate::mattermost::RestoreSessionError::Unauthorized(_)
+        ) {
+            let _ = cred_store.clear_server_session(server_id);
+            self.mark_server_session_expired(server_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn switcher_aggregate_badges(&self) -> ServerSwitcherAggregateBadges {
+        let mut agg = ServerSwitcherAggregateBadges::default();
+        for (idx, srv) in self.servers.iter().enumerate() {
+            let state = self.runtime_states.get(&srv.id);
+            if idx == self.last_active_server {
+                agg.active_badge = state.map(ServerRuntimeState::row_badge).unwrap_or_default();
+            } else if let Some(st) = state {
+                if st.status == ServerConnectionStatus::SessionExpired {
+                    agg.other_has_session_expired = true;
+                } else {
+                    if st.has_unreads {
+                        agg.other_has_unreads = true;
+                    }
+                    agg.other_mentions = agg.other_mentions.saturating_add(st.mentions.max(0));
+                }
+            }
+        }
+        agg
     }
 
     pub fn save_navigation_state(&mut self, server_id: &str, state: ServerNavigationState) {
@@ -1109,6 +1322,7 @@ impl ServerRegistry {
             servers: parsed.servers,
             last_active_server,
             navigation_states: HashMap::new(),
+            runtime_states: HashMap::new(),
         }))
     }
 
@@ -1167,6 +1381,53 @@ pub fn default_config_path() -> Result<PathBuf, String> {
     }
 }
 
+fn render_badge_pill(
+    badge: &ServerRowBadge,
+    primary: gpui_kit::Hsla,
+    danger: gpui_kit::Hsla,
+    fg_on_accent: gpui_kit::Hsla,
+) -> Option<gpui_kit::AnyElement> {
+    match badge {
+        ServerRowBadge::None => None,
+        ServerRowBadge::UnreadDot => Some(
+            div()
+                .w(px(7.))
+                .h(px(7.))
+                .rounded_full()
+                .bg(primary)
+                .into_any_element(),
+        ),
+        ServerRowBadge::Mentions(count) => Some(
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded_full()
+                .bg(danger)
+                .child(
+                    Label::new(count.clone())
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg_on_accent),
+                )
+                .into_any_element(),
+        ),
+        ServerRowBadge::SessionExpired => Some(
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded_full()
+                .bg(danger)
+                .child(
+                    Label::new("Session Expired")
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(fg_on_accent),
+                )
+                .into_any_element(),
+        ),
+    }
+}
+
 pub(crate) fn render_server_switcher_button(
     app: &LoginApp,
     cx: &mut Context<LoginApp>,
@@ -1175,11 +1436,18 @@ pub(crate) fn render_server_switcher_button(
         .server_switcher
         .active_label(&app.server_registry)
         .to_string();
+    let agg = app.server_registry.switcher_aggregate_badges();
     let is_open = app.server_switcher.is_open;
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let hover_bg = cx.theme().secondary_hover;
     let active_bg = cx.theme().secondary;
+    let primary = cx.theme().primary;
+    let danger = cx.theme().danger;
+    let fg_on_accent = cx.theme().primary_foreground;
+
+    let active_indicator = render_badge_pill(&agg.active_badge, primary, danger, fg_on_accent);
+    let other_indicator = render_badge_pill(&agg.other_badge(), primary, danger, fg_on_accent);
 
     div()
         .id("server-switcher-button")
@@ -1205,6 +1473,18 @@ pub(crate) fn render_server_switcher_button(
         }))
         .child(icon(AssetIconName::Globe, 13., muted, cx))
         .child(Label::new(label).text_xs().font_medium().text_color(fg))
+        .children(active_indicator)
+        .when_some(other_indicator, |this, indicator| {
+            this.child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .pl_1()
+                    .border_l_1()
+                    .border_color(cx.theme().border)
+                    .child(indicator),
+            )
+        })
         .child(icon(AssetIconName::ChevronDown, 12., muted, cx))
 }
 
@@ -1248,6 +1528,8 @@ pub(crate) fn render_server_switcher_dropdown(
     let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
     let primary = cx.theme().primary;
+    let danger = cx.theme().danger;
+    let fg_on_accent = cx.theme().primary_foreground;
     let hover_bg = cx.theme().secondary_hover;
     let active_row_bg = cx.theme().secondary;
     let shortcut_hint = if cfg!(target_os = "macos") {
@@ -1319,6 +1601,7 @@ pub(crate) fn render_server_switcher_dropdown(
                         };
                         let drag_label = display_name.clone();
                         let is_active = row.is_active;
+                        let badge_el = render_badge_pill(&row.badge, primary, danger, fg_on_accent);
                         let is_selected = selected_index == Some(idx);
                         div()
                             .id(SharedString::from(format!("server-row-{}", row.id)))
@@ -1383,6 +1666,7 @@ pub(crate) fn render_server_switcher_dropdown(
                                     )
                                     .child(Label::new(row.url).text_xs().text_color(muted)),
                             )
+                            .children(badge_el)
                             .when_some(row.shortcut_number, |this, num| {
                                 this.child(
                                     div()
@@ -2127,6 +2411,134 @@ mod tests {
         assert_eq!(registry.last_active_server(), 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn badge_priority_and_aggregate_switcher_badges_follow_spec() {
+        assert_eq!(format_mention_badge(1), "1");
+        assert_eq!(format_mention_badge(99), "99");
+        assert_eq!(format_mention_badge(100), "99+");
+        assert_eq!(format_mention_badge(250), "99+");
+
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Alpha", "https://alpha.example.com");
+        let id2 = registry.add_server("Beta", "https://beta.example.com");
+        let id3 = registry.add_server("Gamma", "https://gamma.example.com");
+        registry.set_last_active_server(0); // Alpha is active
+
+        // Alpha has unread dot, Beta has 105 mentions, Gamma has SessionExpired + stale mentions
+        registry.set_server_unreads(&id1, true, 0);
+        registry.set_server_unreads(&id2, true, 105);
+        registry.set_server_unreads(&id3, true, 4);
+        registry.mark_server_session_expired(&id3);
+
+        let rows = registry.switcher_rows();
+        assert_eq!(rows[0].badge, ServerRowBadge::UnreadDot);
+        assert_eq!(rows[1].badge, ServerRowBadge::Mentions("99+".to_string()));
+        assert_eq!(rows[2].badge, ServerRowBadge::SessionExpired);
+
+        // Priority order on a single server: SessionExpired > Mentions > UnreadDot > None
+        let agg = registry.switcher_aggregate_badges();
+        assert_eq!(agg.active_badge, ServerRowBadge::UnreadDot);
+        assert!(agg.other_has_session_expired);
+        assert_eq!(agg.other_mentions, 105);
+        assert!(agg.other_has_unreads);
+        assert_eq!(agg.other_badge(), ServerRowBadge::SessionExpired);
+
+        // When Gamma is connected with 0 unreads, Beta's 105 mentions win over unread dot
+        registry.set_server_connected(&id3);
+        registry.set_server_unreads(&id3, false, 0);
+        let agg2 = registry.switcher_aggregate_badges();
+        assert!(!agg2.other_has_session_expired);
+        assert_eq!(
+            agg2.other_badge(),
+            ServerRowBadge::Mentions("99+".to_string())
+        );
+
+        // When Beta only has unread dot (0 mentions), other_badge is UnreadDot
+        registry.set_server_unreads(&id2, true, 0);
+        let agg3 = registry.switcher_aggregate_badges();
+        assert_eq!(agg3.other_badge(), ServerRowBadge::UnreadDot);
+    }
+
+    #[test]
+    fn inactive_unauthorized_clears_only_that_token_and_marks_session_expired() {
+        let store = InMemoryCredentialStore::default();
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Alpha", "https://alpha.example.com");
+        let id2 = registry.add_server("Beta", "https://beta.example.com");
+        registry.set_last_active_server(0); // Alpha is active
+        registry.set_server_connected(&id1);
+        registry.set_server_connected(&id2);
+        registry.set_server_unreads(&id2, true, 3);
+
+        store
+            .save_server_session(&id1, "https://alpha.example.com", "tok-1")
+            .unwrap();
+        store
+            .save_server_session(&id2, "https://beta.example.com", "tok-2")
+            .unwrap();
+
+        // Transient network error on inactive Beta must NOT clear token or mark SessionExpired
+        let should_stop_ws_transient = registry.handle_background_auth_error(
+            &id2,
+            &crate::mattermost::RestoreSessionError::Other("timeout".to_string()),
+            &store,
+        );
+        assert!(!should_stop_ws_transient);
+        assert!(store.load_server_session(&id2).unwrap().is_some());
+        assert_eq!(
+            registry.runtime_state(&id2).map(|s| s.status),
+            Some(ServerConnectionStatus::Connected)
+        );
+
+        // 401 Unauthorized on inactive Beta clears ONLY Beta's token, stops WS, marks SessionExpired
+        let should_stop_ws_unauth = registry.handle_background_auth_error(
+            &id2,
+            &crate::mattermost::RestoreSessionError::Unauthorized("invalid token".to_string()),
+            &store,
+        );
+        assert!(should_stop_ws_unauth);
+        assert_eq!(store.load_server_session(&id2).unwrap(), None);
+        assert!(store.load_server_session(&id1).unwrap().is_some());
+        assert_eq!(
+            registry.runtime_state(&id2).map(|s| s.status),
+            Some(ServerConnectionStatus::SessionExpired)
+        );
+        assert_eq!(
+            registry.runtime_state(&id1).map(|s| s.status),
+            Some(ServerConnectionStatus::Connected)
+        );
+        assert_eq!(
+            registry.switcher_rows()[1].badge,
+            ServerRowBadge::SessionExpired
+        );
+    }
+
+    #[test]
+    fn unread_sync_debouncer_coalesces_rapid_events_and_routes_cross_server_notifications() {
+        let mut debouncer = UnreadSyncDebouncer::default();
+        let gen1 = debouncer.request_sync("srv-2");
+        let gen2 = debouncer.request_sync("srv-2");
+        assert!(!debouncer.should_run("srv-2", gen1));
+        assert!(debouncer.should_run("srv-2", gen2));
+
+        let target_other = crate::notifications::NotificationClickTarget {
+            server_id: "srv-2".to_string(),
+            team_id: "t2".to_string(),
+            channel_id: "c2".to_string(),
+            root_post_id: Some("p2".to_string()),
+        };
+        assert_eq!(
+            plan_notification_navigation(Some("srv-1"), &target_other),
+            NotificationNavigationPlan::SwitchServer {
+                server_id: "srv-2".to_string(),
+            }
+        );
+        assert_eq!(
+            plan_notification_navigation(Some("srv-2"), &target_other),
+            NotificationNavigationPlan::NavigateCurrentServer
+        );
     }
 
     #[test]
