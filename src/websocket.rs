@@ -119,9 +119,18 @@ fn run_websocket_loop(
                                         ..
                                     } => {
                                         if !conn_id.is_empty() {
-                                            connection_id = Some(conn_id);
+                                            connection_id = Some(conn_id.clone());
                                         }
                                         attempt = 0;
+                                        if tx
+                                            .send(WebSocketEvent::Hello {
+                                                connection_id: conn_id,
+                                            })
+                                            .is_err()
+                                        {
+                                            let _ = socket.close(None);
+                                            return;
+                                        }
                                     }
                                     ev @ (WebSocketEvent::Posted(_)
                                     | WebSocketEvent::StatusChange { .. }
@@ -130,7 +139,10 @@ fn run_websocket_loop(
                                     | WebSocketEvent::PreferencesChanged(_)
                                     | WebSocketEvent::PreferencesDeleted(_)
                                     | WebSocketEvent::PostEdited(_)
-                                    | WebSocketEvent::PostDeleted(_)) => {
+                                    | WebSocketEvent::PostDeleted(_)
+                                    | WebSocketEvent::ChannelViewed { .. }
+                                    | WebSocketEvent::MultipleChannelsViewed
+                                    | WebSocketEvent::ChannelMemberUpdated) => {
                                         if tx.send(ev).is_err() {
                                             let _ = socket.close(None);
                                             return;
@@ -202,6 +214,9 @@ pub enum WebSocketEvent {
     PreferencesDeleted(Vec<Preference>),
     PostEdited(Post),
     PostDeleted(Post),
+    ChannelViewed { channel_id: String },
+    MultipleChannelsViewed,
+    ChannelMemberUpdated,
     Other,
 }
 
@@ -282,6 +297,12 @@ struct RawPreferencesBatchData {
 struct RawPostEventData {
     #[serde(default)]
     post: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct RawChannelViewedData {
+    #[serde(default)]
+    channel_id: String,
 }
 
 fn parse_preferences_batch_data(
@@ -384,6 +405,15 @@ pub fn parse_websocket_message(raw: &str) -> Result<Option<ParsedWebSocketMessag
         "post_deleted" => {
             WebSocketEvent::PostDeleted(parse_post_event_data("post_deleted", envelope.data)?)
         }
+        "channel_viewed" => {
+            let viewed: RawChannelViewedData =
+                serde_json::from_value(envelope.data).unwrap_or_default();
+            WebSocketEvent::ChannelViewed {
+                channel_id: viewed.channel_id,
+            }
+        }
+        "multiple_channels_viewed" => WebSocketEvent::MultipleChannelsViewed,
+        "channel_member_updated" => WebSocketEvent::ChannelMemberUpdated,
         _ => WebSocketEvent::Other,
     };
 
@@ -807,5 +837,38 @@ mod tests {
             }
             other => panic!("expected PreferencesChanged, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_websocket_message_handles_unread_sync_events() {
+        let viewed = parse_websocket_message(
+            r#"{"event":"channel_viewed","seq":40,"data":{"channel_id":"c1"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            viewed.event,
+            WebSocketEvent::ChannelViewed { ref channel_id } if channel_id == "c1"
+        ));
+
+        let multi_viewed = parse_websocket_message(
+            r#"{"event":"multiple_channels_viewed","seq":41,"data":{"channel_times":{"c1":100,"c2":200}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            multi_viewed.event,
+            WebSocketEvent::MultipleChannelsViewed
+        ));
+
+        let member_updated = parse_websocket_message(
+            r#"{"event":"channel_member_updated","seq":42,"data":{"channelMember":"{}"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            member_updated.event,
+            WebSocketEvent::ChannelMemberUpdated
+        ));
     }
 }

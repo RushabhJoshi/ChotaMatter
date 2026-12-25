@@ -69,6 +69,14 @@ struct PendingJump {
     thread_root_id: Option<String>,
 }
 
+struct BackgroundServerRuntime {
+    session: LoginSuccess,
+    crt_enabled: bool,
+    own_status: Option<String>,
+    websocket_handle: Option<websocket::WebSocketClientHandle>,
+    generation: u64,
+}
+
 pub(crate) struct LoginApp {
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
@@ -158,6 +166,8 @@ pub(crate) struct LoginApp {
     pub(crate) server_switcher: servers::ServerSwitcherState,
     server_config_path: Option<std::path::PathBuf>,
     pending_server_nav: Option<servers::ServerNavigationState>,
+    background_servers: HashMap<String, BackgroundServerRuntime>,
+    unread_sync_debouncer: servers::UnreadSyncDebouncer,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -479,6 +489,8 @@ impl LoginApp {
             server_switcher: servers::ServerSwitcherState::default(),
             server_config_path: servers::default_config_path().ok(),
             pending_server_nav: None,
+            background_servers: HashMap::new(),
+            unread_sync_debouncer: servers::UnreadSyncDebouncer::default(),
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -492,6 +504,11 @@ impl LoginApp {
         self.session = Some(session);
         self.sidebar_loading = true;
         self.sidebar_error = None;
+        if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone()) {
+            self.stop_background_server(&active_id);
+            self.server_registry.set_server_connected(&active_id);
+            self.schedule_teams_unread_sync(active_id, cx);
+        }
         self.ensure_avatar_loaded(&user_id, cx);
         self.start_websocket(cx);
         self.load_initial_workspace(cx);
@@ -607,6 +624,10 @@ impl LoginApp {
                     &mut self.search.results,
                     &posted.post,
                 );
+                if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone())
+                {
+                    self.schedule_teams_unread_sync(active_id, cx);
+                }
                 true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
@@ -655,7 +676,17 @@ impl LoginApp {
                     },
                     cx,
                 ),
-            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
+            websocket::WebSocketEvent::Hello { .. }
+            | websocket::WebSocketEvent::ChannelViewed { .. }
+            | websocket::WebSocketEvent::MultipleChannelsViewed
+            | websocket::WebSocketEvent::ChannelMemberUpdated => {
+                if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone())
+                {
+                    self.schedule_teams_unread_sync(active_id, cx);
+                }
+                false
+            }
+            websocket::WebSocketEvent::Other => false,
         }
     }
 
@@ -718,69 +749,75 @@ impl LoginApp {
         )
     }
 
-    fn handle_posted_notification(
-        &mut self,
-        posted: &websocket::PostedEvent,
-        _cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let current_user = &session.user;
-        let member = self
-            .sidebar_data
-            .as_ref()
-            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
-        let crt_enabled = self.display_settings().collapsed_reply_threads;
-        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
-
-        let decision =
-            notifications::should_skip_notification(&notifications::NotificationContext {
-                post: &posted.post,
-                current_user,
-                member,
-                channel_type: &posted.channel_type,
-                own_status: self.own_status.as_deref(),
-                mentions: &posted.mentions,
-                followers: &posted.followers,
-                crt_enabled,
-                window_is_active: self.window_is_active,
-                active_channel_id: self.selected_channel_id.as_deref(),
-                active_thread_root_id,
-            });
-        if decision != notifications::NotificationDecision::Notify {
-            return;
+    fn server_display_name_for_notification(&self, server_id: &str, server_url: &str) -> String {
+        if let Some(entry) = self.server_registry.server_by_id(server_id)
+            && !entry.name.trim().is_empty()
+        {
+            return entry.name.trim().to_string();
         }
-
-        let server_name = session
-            .server_url
+        server_url
             .trim()
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .split('/')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Mattermost");
+            .unwrap_or("Mattermost")
+            .to_string()
+    }
+
+    fn dispatch_posted_notification_for_server(
+        &self,
+        server_id: &str,
+        session: &LoginSuccess,
+        member: Option<&ChannelMember>,
+        own_status: Option<&str>,
+        crt_enabled: bool,
+        window_is_active: bool,
+        active_channel_id: Option<&str>,
+        active_thread_root_id: Option<&str>,
+        fallback_channel_display_name: &str,
+        fallback_sender_name: &str,
+        posted: &websocket::PostedEvent,
+    ) {
+        let current_user = &session.user;
+        let decision =
+            notifications::should_skip_notification(&notifications::NotificationContext {
+                post: &posted.post,
+                current_user,
+                member,
+                channel_type: &posted.channel_type,
+                own_status,
+                mentions: &posted.mentions,
+                followers: &posted.followers,
+                crt_enabled,
+                window_is_active,
+                active_channel_id,
+                active_thread_root_id,
+            });
+        if decision != notifications::NotificationDecision::Notify {
+            return;
+        }
+
+        let display_name =
+            self.server_display_name_for_notification(server_id, &session.server_url);
+        let server_label = notifications::notification_server_label(
+            self.server_registry.server_count(),
+            &display_name,
+        );
         let channel_display_name = if !posted.channel_display_name.trim().is_empty() {
             posted.channel_display_name.as_str()
         } else {
-            self.sidebar_data
-                .as_ref()
-                .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
-                .map(|c| c.display_name.as_str())
-                .unwrap_or("")
+            fallback_channel_display_name
         };
         let sender_name = if !posted.sender_name.trim().is_empty() {
             posted.sender_name.as_str()
         } else {
-            self.users_by_id
-                .get(&posted.post.user_id)
-                .map(|u| u.username.as_str())
-                .unwrap_or("")
+            fallback_sender_name
         };
 
         let formatted = notifications::format_notification(
-            server_name,
+            server_label,
             channel_display_name,
             &posted.channel_type,
             sender_name,
@@ -799,11 +836,58 @@ impl LoginApp {
             sound_enabled,
             sound,
             notifications::NotificationClickTarget {
+                server_id: server_id.to_string(),
                 team_id: posted.team_id.clone(),
                 channel_id: posted.post.channel_id.clone(),
                 root_post_id,
             },
             self.notification_click_tx.clone(),
+        );
+    }
+
+    fn handle_posted_notification(
+        &mut self,
+        posted: &websocket::PostedEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let server_id = self
+            .server_registry
+            .active_server()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+        let member = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
+        let fallback_channel_display_name = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
+            .map(|c| c.display_name.as_str())
+            .unwrap_or("");
+        let fallback_sender_name = self
+            .users_by_id
+            .get(&posted.post.user_id)
+            .map(|u| u.username.as_str())
+            .unwrap_or("");
+
+        self.dispatch_posted_notification_for_server(
+            &server_id,
+            session,
+            member,
+            self.own_status.as_deref(),
+            crt_enabled,
+            self.window_is_active,
+            self.selected_channel_id.as_deref(),
+            active_thread_root_id,
+            fallback_channel_display_name,
+            fallback_sender_name,
+            posted,
         );
     }
 
@@ -813,6 +897,29 @@ impl LoginApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let active_server_id = self.server_registry.active_server().map(|s| s.id.as_str());
+        match servers::plan_notification_navigation(active_server_id, &target) {
+            servers::NotificationNavigationPlan::SwitchServer { server_id } => {
+                if let Some(window) = window {
+                    self.switch_to_server(server_id, window, cx);
+                    let drafts = self
+                        .pending_server_nav
+                        .take()
+                        .map(|n| n.composer_drafts)
+                        .unwrap_or_default();
+                    self.pending_server_nav = Some(servers::ServerNavigationState {
+                        active_team_id: (!target.team_id.is_empty()).then_some(target.team_id),
+                        selected_channel_id: Some(target.channel_id),
+                        active_thread_root_id: target.root_post_id,
+                        composer_drafts: drafts,
+                    });
+                    cx.notify();
+                }
+                return;
+            }
+            servers::NotificationNavigationPlan::NavigateCurrentServer => {}
+        }
+
         if self.session.is_none() {
             return;
         }
@@ -915,6 +1022,12 @@ impl LoginApp {
                                 this.apply_authenticated_session(session, cx);
                             }
                             RestoreOutcome::Failed { server_url, error } => {
+                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
+                                    && let Some(active_id) =
+                                        this.server_registry.active_server().map(|s| s.id.clone())
+                                {
+                                    this.server_registry.mark_server_session_expired(&active_id);
+                                }
                                 this.server_input.update(cx, |state, cx| {
                                     state.set_value(server_url, window, cx);
                                 });
@@ -929,11 +1042,271 @@ impl LoginApp {
                                 this.error_message = Some(message.into());
                             }
                         }
+                        this.start_background_servers(cx);
                         cx.notify();
                     });
                 });
             })
             .detach();
+    }
+
+    fn start_background_servers(&mut self, cx: &mut Context<Self>) {
+        let others = self.server_registry.other_servers();
+        for server in others {
+            self.restore_background_server(server.id, cx);
+        }
+    }
+
+    fn restore_background_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        use servers::CredentialStore as _;
+
+        cx.spawn(async move |this, cx| {
+            let server_id_bg = server_id.clone();
+            enum BgRestoreOutcome {
+                NoSession,
+                Restored(LoginSuccess),
+                Failed(mattermost::RestoreSessionError),
+            }
+
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let cred_store = servers::KeyringCredentialStore;
+                    let stored = match cred_store.load_server_session(&server_id_bg) {
+                        Ok(Some(stored)) => stored,
+                        Ok(None) | Err(_) => return BgRestoreOutcome::NoSession,
+                    };
+                    match mattermost::restore_session(&stored.server_url, &stored.token) {
+                        Ok(session) => BgRestoreOutcome::Restored(session),
+                        Err(err) => BgRestoreOutcome::Failed(err),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .server_registry
+                    .active_server()
+                    .is_some_and(|s| s.id == server_id)
+                {
+                    return;
+                }
+                match outcome {
+                    BgRestoreOutcome::NoSession => {}
+                    BgRestoreOutcome::Restored(session) => {
+                        this.activate_background_server(server_id, session, false, None, cx);
+                    }
+                    BgRestoreOutcome::Failed(err) => {
+                        this.handle_background_server_auth_error(&server_id, &err, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn activate_background_server(
+        &mut self,
+        server_id: String,
+        session: LoginSuccess,
+        crt_enabled: bool,
+        own_status: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_background_server(&server_id);
+        let generation = 1;
+        self.server_registry.set_server_connected(&server_id);
+        self.background_servers.insert(
+            server_id.clone(),
+            BackgroundServerRuntime {
+                session,
+                crt_enabled,
+                own_status,
+                websocket_handle: None,
+                generation,
+            },
+        );
+        self.start_background_websocket(server_id.clone(), cx);
+        self.schedule_teams_unread_sync(server_id, cx);
+        cx.notify();
+    }
+
+    fn stop_background_server(&mut self, server_id: &str) {
+        if let Some(mut runtime) = self.background_servers.remove(server_id) {
+            runtime.generation = runtime.generation.wrapping_add(1);
+            if let Some(mut handle) = runtime.websocket_handle.take() {
+                handle.shutdown();
+            }
+        }
+    }
+
+    fn start_background_websocket(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let Some(runtime) = self.background_servers.get_mut(&server_id) else {
+            return;
+        };
+        if let Some(mut prev) = runtime.websocket_handle.take() {
+            prev.shutdown();
+        }
+        runtime.generation = runtime.generation.wrapping_add(1);
+        let generation = runtime.generation;
+        let Some(token) = runtime.session.token.clone().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let server_url = runtime.session.server_url.clone();
+        let (handle, rx) = websocket::start_websocket_client(server_url, token);
+        runtime.websocket_handle = Some(handle);
+
+        cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.recv_batch().await {
+                let mut should_continue = true;
+                let _ = this.update(cx, |this, cx| {
+                    let is_current = this
+                        .background_servers
+                        .get(&server_id)
+                        .is_some_and(|rt| rt.generation == generation);
+                    if !is_current {
+                        should_continue = false;
+                        return;
+                    }
+                    for event in batch {
+                        this.handle_background_websocket_event(&server_id, event, cx);
+                    }
+                });
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_background_websocket_event(
+        &mut self,
+        server_id: &str,
+        event: websocket::WebSocketEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            websocket::WebSocketEvent::Hello { .. }
+            | websocket::WebSocketEvent::ChannelViewed { .. }
+            | websocket::WebSocketEvent::MultipleChannelsViewed
+            | websocket::WebSocketEvent::ChannelMemberUpdated => {
+                self.schedule_teams_unread_sync(server_id.to_string(), cx);
+            }
+            websocket::WebSocketEvent::StatusChange { user_id, status } => {
+                if let Some(rt) = self.background_servers.get_mut(server_id)
+                    && rt.session.user.id == user_id
+                {
+                    rt.own_status = Some(status);
+                }
+            }
+            websocket::WebSocketEvent::Posted(posted) => {
+                self.schedule_teams_unread_sync(server_id.to_string(), cx);
+                if let Some(rt) = self.background_servers.get(server_id) {
+                    self.dispatch_posted_notification_for_server(
+                        server_id,
+                        &rt.session,
+                        None,
+                        rt.own_status.as_deref(),
+                        rt.crt_enabled,
+                        false,
+                        None,
+                        None,
+                        "",
+                        "",
+                        &posted,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_background_server_auth_error(
+        &mut self,
+        server_id: &str,
+        error: &mattermost::RestoreSessionError,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let should_stop = self.server_registry.handle_background_auth_error(
+            server_id,
+            error,
+            &servers::KeyringCredentialStore,
+        );
+        if should_stop {
+            self.stop_background_server(server_id);
+            cx.notify();
+        }
+        should_stop
+    }
+
+    fn schedule_teams_unread_sync(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let generation = self.unread_sync_debouncer.request_sync(&server_id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+
+            let maybe_session = this
+                .update(cx, |this, _cx| {
+                    if !this
+                        .unread_sync_debouncer
+                        .should_run(&server_id, generation)
+                    {
+                        return None;
+                    }
+                    let is_active = this
+                        .server_registry
+                        .active_server()
+                        .is_some_and(|s| s.id == server_id);
+                    if is_active {
+                        this.session
+                            .clone()
+                            .map(|s| (s, this.display_settings().collapsed_reply_threads, true))
+                    } else {
+                        this.background_servers
+                            .get(&server_id)
+                            .map(|rt| (rt.session.clone(), rt.crt_enabled, false))
+                    }
+                })
+                .ok()
+                .flatten();
+
+            let Some((session, crt_enabled, is_active)) = maybe_session else {
+                return;
+            };
+
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_teams_unread(&session) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .unread_sync_debouncer
+                    .should_run(&server_id, generation)
+                {
+                    return;
+                }
+                match result {
+                    Ok(unreads) => {
+                        let summary = mattermost::aggregate_team_unreads(&unreads, crt_enabled);
+                        this.server_registry.set_server_unreads(
+                            &server_id,
+                            summary.has_unreads,
+                            summary.mentions,
+                        );
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if !is_active {
+                            this.handle_background_server_auth_error(&server_id, &err, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_input_event(
@@ -4174,8 +4547,11 @@ impl LoginApp {
             return;
         }
 
+        let prev_active = self.server_registry.active_server().map(|s| s.id.clone());
+        let prev_crt = self.display_settings().collapsed_reply_threads;
+        let prev_own_status = self.own_status.clone();
         if self.session.is_some()
-            && let Some(prev_id) = self.server_registry.active_server().map(|s| s.id.clone())
+            && let Some(prev_id) = prev_active.as_ref()
         {
             self.sync_composer_drafts(window, cx);
             let nav = servers::ServerNavigationState {
@@ -4184,7 +4560,7 @@ impl LoginApp {
                 active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
                 composer_drafts: self.composer_drafts.clone(),
             };
-            self.server_registry.save_navigation_state(&prev_id, nav);
+            self.server_registry.save_navigation_state(prev_id, nav);
         }
 
         if let Some(path) = self.server_config_path.as_deref() {
@@ -4196,9 +4572,13 @@ impl LoginApp {
             return;
         }
 
-        self.session = None;
+        let prev_session = self.session.take();
+        self.stop_background_server(&server_id);
         self.pending_server_nav = self.server_registry.take_navigation_state(&server_id);
         self.reset_workspace_for_server_switch(window, cx);
+        if let (Some(prev_id), Some(prev_session)) = (prev_active, prev_session) {
+            self.activate_background_server(prev_id, prev_session, prev_crt, prev_own_status, cx);
+        }
         if let Some(nav) = self.pending_server_nav.as_ref() {
             self.composer_drafts = nav.composer_drafts.clone();
         }
@@ -4265,6 +4645,10 @@ impl LoginApp {
                                 this.apply_authenticated_session(session, cx);
                             }
                             SwitchRestoreOutcome::Failed(error) => {
+                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
+                                {
+                                    this.server_registry.mark_server_session_expired(&target_id);
+                                }
                                 let message = match error {
                                     mattermost::RestoreSessionError::Unauthorized(_) => {
                                         "Saved session expired. Please sign in again.".to_string()

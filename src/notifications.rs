@@ -347,6 +347,17 @@ fn extract_attachment_summary(post: &Post) -> Option<String> {
     None
 }
 
+pub fn notification_server_label(
+    configured_server_count: usize,
+    server_display_name: &str,
+) -> &str {
+    if configured_server_count > 1 {
+        server_display_name.trim()
+    } else {
+        ""
+    }
+}
+
 pub fn format_notification(
     server_name: &str,
     channel_display_name: &str,
@@ -396,6 +407,7 @@ pub fn format_notification(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationClickTarget {
+    pub server_id: String,
     pub team_id: String,
     pub channel_id: String,
     pub root_post_id: Option<String>,
@@ -898,5 +910,36 @@ mod tests {
         release_tx.send(()).unwrap();
         allowed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let _ = handle.join();
+    }
+
+    #[test]
+    fn multi_server_notification_includes_server_name_only_when_more_than_one_configured() {
+        let post = base_post();
+
+        let single_server_label = notification_server_label(1, "Work");
+        assert_eq!(
+            format_notification(single_server_label, "Town Square", "O", "@bob", &post),
+            FormattedNotification {
+                title: "Town Square".to_string(),
+                body: "@bob: hello team".to_string(),
+            }
+        );
+
+        let multi_server_label = notification_server_label(2, "Work");
+        assert_eq!(
+            format_notification(multi_server_label, "Town Square", "O", "@bob", &post),
+            FormattedNotification {
+                title: "Work: Town Square".to_string(),
+                body: "@bob: hello team".to_string(),
+            }
+        );
+
+        let target = NotificationClickTarget {
+            server_id: "srv-2".to_string(),
+            team_id: "t1".to_string(),
+            channel_id: "c1".to_string(),
+            root_post_id: Some("p1".to_string()),
+        };
+        assert_eq!(target.server_id, "srv-2");
     }
 }
