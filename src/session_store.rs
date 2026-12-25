@@ -11,7 +11,7 @@ pub struct StoredSession {
 }
 
 impl StoredSession {
-    fn normalized(server_url: &str, token: &str) -> Result<Self, String> {
+    pub(crate) fn normalized(server_url: &str, token: &str) -> Result<Self, String> {
         let server_url = server_url.trim().trim_end_matches('/').to_string();
         let token = token.trim().to_string();
         if server_url.is_empty() {
@@ -40,32 +40,61 @@ impl StoredSession {
     }
 }
 
-fn keyring_entry() -> Result<Entry, String> {
-    Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+pub fn server_keyring_account(server_id: &str) -> String {
+    format!("server:{}", server_id.trim())
+}
+
+fn keyring_entry_for_account(account: &str) -> Result<Entry, String> {
+    Entry::new(KEYRING_SERVICE, account)
         .map_err(|err| format!("Failed to access OS keyring: {err}"))
 }
 
-pub fn save_session(server_url: &str, token: &str) -> Result<(), String> {
+fn save_session_for_account(account: &str, server_url: &str, token: &str) -> Result<(), String> {
     let session = StoredSession::normalized(server_url, token)?;
     let payload = session.to_json()?;
-    keyring_entry()?
+    keyring_entry_for_account(account)?
         .set_password(&payload)
         .map_err(|err| format!("Failed to save session in OS keyring: {err}"))
 }
 
-pub fn load_session() -> Result<Option<StoredSession>, String> {
-    match keyring_entry()?.get_password() {
+fn load_session_for_account(account: &str) -> Result<Option<StoredSession>, String> {
+    match keyring_entry_for_account(account)?.get_password() {
         Ok(raw) => StoredSession::from_json(&raw),
         Err(KeyringError::NoEntry) => Ok(None),
         Err(err) => Err(format!("Failed to load session from OS keyring: {err}")),
     }
 }
 
-pub fn clear_session() -> Result<(), String> {
-    match keyring_entry()?.delete_credential() {
+fn clear_session_for_account(account: &str) -> Result<(), String> {
+    match keyring_entry_for_account(account)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
         Err(err) => Err(format!("Failed to clear session from OS keyring: {err}")),
     }
+}
+
+#[allow(dead_code)]
+pub fn save_session(server_url: &str, token: &str) -> Result<(), String> {
+    save_session_for_account(KEYRING_ACCOUNT, server_url, token)
+}
+
+pub fn load_session() -> Result<Option<StoredSession>, String> {
+    load_session_for_account(KEYRING_ACCOUNT)
+}
+
+pub fn clear_session() -> Result<(), String> {
+    clear_session_for_account(KEYRING_ACCOUNT)
+}
+
+pub fn save_server_session(server_id: &str, server_url: &str, token: &str) -> Result<(), String> {
+    save_session_for_account(&server_keyring_account(server_id), server_url, token)
+}
+
+pub fn load_server_session(server_id: &str) -> Result<Option<StoredSession>, String> {
+    load_session_for_account(&server_keyring_account(server_id))
+}
+
+pub fn clear_server_session(server_id: &str) -> Result<(), String> {
+    clear_session_for_account(&server_keyring_account(server_id))
 }
 
 #[cfg(test)]
@@ -99,5 +128,10 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn server_keyring_account_formats_per_server_key() {
+        assert_eq!(super::server_keyring_account("srv-123"), "server:srv-123");
     }
 }
