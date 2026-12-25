@@ -9,7 +9,6 @@ mod notifications;
 mod profile;
 mod search;
 mod servers;
-mod session_store;
 mod settings;
 mod sidebar;
 mod sound;
@@ -67,14 +66,6 @@ fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_
 struct PendingJump {
     channel_id: String,
     thread_root_id: Option<String>,
-}
-
-struct BackgroundServerRuntime {
-    session: LoginSuccess,
-    crt_enabled: bool,
-    own_status: Option<String>,
-    websocket_handle: Option<websocket::WebSocketClientHandle>,
-    generation: u64,
 }
 
 pub(crate) struct LoginApp {
@@ -160,9 +151,8 @@ pub(crate) struct LoginApp {
     pub(crate) own_dnd_end_time: Option<i64>,
     window_is_active: bool,
     notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
-    websocket_handle: Option<websocket::WebSocketClientHandle>,
-    websocket_generation: u64,
-    pub(crate) server_registry: servers::ServerRegistry,
+    pub(crate) server_runtime: servers::ServerRuntime,
+    ws_handles: HashMap<servers::ServerId, websocket::WebSocketClientHandle>,
     pub(crate) server_switcher: servers::ServerSwitcherState,
     pub(crate) add_server_form: servers::AddServerFormState,
     pub(crate) add_server_url_input: Entity<InputState>,
@@ -173,10 +163,7 @@ pub(crate) struct LoginApp {
     pub(crate) edit_server_name_input: Entity<InputState>,
     edit_server_syncing_name: bool,
     pub(crate) server_confirm_action: Option<servers::ServerConfirmAction>,
-    server_config_path: Option<std::path::PathBuf>,
     pending_server_nav: Option<servers::ServerNavigationState>,
-    background_servers: HashMap<String, BackgroundServerRuntime>,
-    unread_sync_debouncer: servers::UnreadSyncDebouncer,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -516,9 +503,11 @@ impl LoginApp {
             own_dnd_end_time: None,
             window_is_active: window.is_window_active(),
             notification_click_tx,
-            websocket_handle: None,
-            websocket_generation: 0,
-            server_registry: servers::ServerRegistry::default(),
+            server_runtime: servers::ServerRuntime::empty(
+                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
+                Box::new(servers::KeyringCredentialStore),
+            ),
+            ws_handles: HashMap::new(),
             server_switcher: servers::ServerSwitcherState::default(),
             add_server_form: servers::AddServerFormState::default(),
             add_server_url_input,
@@ -529,76 +518,355 @@ impl LoginApp {
             edit_server_name_input,
             edit_server_syncing_name: false,
             server_confirm_action: None,
-            server_config_path: servers::default_config_path().ok(),
             pending_server_nav: None,
-            background_servers: HashMap::new(),
-            unread_sync_debouncer: servers::UnreadSyncDebouncer::default(),
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
         app
     }
 
-    fn apply_authenticated_session(&mut self, session: LoginSuccess, cx: &mut Context<Self>) {
-        let user_id = session.user.id.clone();
-        self.error_message = None;
-        self.login_notice = None;
-        self.session = Some(session);
-        self.sidebar_loading = true;
-        self.sidebar_error = None;
-        if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone()) {
-            self.stop_background_server(&active_id);
-            self.server_registry.set_server_connected(&active_id);
-            self.schedule_teams_unread_sync(active_id, cx);
+    fn apply_runtime_effects(
+        &mut self,
+        effects: servers::RuntimeEffects,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        for warning in effects.warnings {
+            eprintln!("Warning: {warning}");
         }
-        self.ensure_avatar_loaded(&user_id, cx);
-        self.start_websocket(cx);
-        self.load_initial_workspace(cx);
+
+        for ws_op in effects.ws {
+            match ws_op {
+                servers::WebSocketEffect::Connect {
+                    server_id,
+                    generation,
+                    server_url,
+                    token,
+                } => {
+                    self.connect_server_websocket(server_id, generation, server_url, token, cx);
+                }
+                servers::WebSocketEffect::Disconnect { server_id } => {
+                    if let Some(mut handle) = self.ws_handles.remove(&server_id) {
+                        handle.shutdown();
+                    }
+                }
+            }
+        }
+
+        if let Some(transition) = effects.workspace {
+            match transition {
+                servers::WorkspaceTransition::Activate {
+                    server_id: _,
+                    server_url,
+                    session,
+                    own_status,
+                    restore_nav,
+                } => {
+                    let user_id = session.user.id.clone();
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    self.pending_server_nav = restore_nav;
+                    if let Some(nav) = self.pending_server_nav.as_ref() {
+                        self.composer_drafts = nav.composer_drafts.clone();
+                    }
+                    self.error_message = None;
+                    self.login_notice = None;
+                    self.is_restoring_session = false;
+                    self.session = Some(session);
+                    self.own_status = own_status;
+                    self.sidebar_loading = true;
+                    self.sidebar_error = None;
+                    self.ensure_avatar_loaded(&user_id, cx);
+                    self.load_initial_workspace(cx);
+                }
+                servers::WorkspaceTransition::AwaitRestore {
+                    server_url,
+                    restore_nav,
+                    ..
+                } => {
+                    self.session = None;
+                    self.pending_server_nav = restore_nav;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    if let Some(nav) = self.pending_server_nav.as_ref() {
+                        self.composer_drafts = nav.composer_drafts.clone();
+                    }
+                    self.is_restoring_session = true;
+                }
+                servers::WorkspaceTransition::ShowSignIn {
+                    server_url,
+                    notice,
+                    error,
+                    ..
+                } => {
+                    self.session = None;
+                    self.pending_server_nav = None;
+                    self.is_restoring_session = false;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                        self.login_id_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                            state.focus(w, cx);
+                        });
+                        self.password_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                        });
+                    }
+                    self.login_notice = notice.map(Into::into);
+                    self.error_message = error.map(Into::into);
+                }
+                servers::WorkspaceTransition::ShowOnboarding => {
+                    self.session = None;
+                    self.pending_server_nav = None;
+                    self.is_restoring_session = false;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.add_server_form.reset_fields();
+                        self.add_server_syncing_name = true;
+                        self.add_server_url_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                            state.focus(w, cx);
+                        });
+                        self.add_server_name_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                        });
+                        self.add_server_syncing_name = false;
+                    }
+                }
+                servers::WorkspaceTransition::NavigateActive {
+                    team_id,
+                    channel_id,
+                    root_post_id,
+                } => {
+                    if self.session.is_some() {
+                        if let Some(tid) = team_id
+                            && self.active_team_id.as_deref() != Some(tid.as_str())
+                        {
+                            self.switch_team(tid, cx);
+                        }
+                        if let Some(ch_id) = channel_id
+                            && self.selected_channel_id.as_deref() != Some(ch_id.as_str())
+                        {
+                            self.select_channel(ch_id, cx);
+                        }
+                        if let Some(root_id) = root_post_id {
+                            self.open_thread(root_id, window.as_deref_mut(), cx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for task in effects.tasks {
+            self.spawn_network_task(task, cx);
+        }
+
+        for timer in effects.timers {
+            self.spawn_unread_timer(timer, cx);
+        }
+
+        for notif in effects.notifications {
+            self.dispatch_posted_notification_for_server(
+                notif.server_id.as_str(),
+                &notif.session,
+                None,
+                notif.own_status.as_deref(),
+                notif.crt_enabled,
+                false,
+                None,
+                None,
+                "",
+                "",
+                &notif.posted,
+            );
+        }
+
+        let mut active_dirty = false;
+        for event in effects.active_ws_events {
+            if self.handle_websocket_event(event, cx) {
+                active_dirty = true;
+            }
+        }
+        if active_dirty {
+            cx.notify();
+        }
+
+        for signal in effects.shell {
+            match signal {
+                servers::ShellSignal::ActiveServerUrlChanged { server_url, .. } => {
+                    if self.session.is_none()
+                        && let Some(w) = window.as_deref_mut()
+                    {
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+                servers::ShellSignal::ServersChanged
+                | servers::ShellSignal::BadgesChanged(_)
+                | servers::ShellSignal::ServerSessionExpired { .. }
+                | servers::ShellSignal::ActiveServerCompatibilityChanged => cx.notify(),
+            }
+        }
     }
 
-    fn stop_websocket(&mut self) {
-        self.websocket_generation = self.websocket_generation.wrapping_add(1);
-        if let Some(mut handle) = self.websocket_handle.take() {
-            handle.shutdown();
+    fn connect_server_websocket(
+        &mut self,
+        server_id: servers::ServerId,
+        generation: servers::WsGeneration,
+        server_url: String,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut prev) = self.ws_handles.remove(&server_id) {
+            prev.shutdown();
         }
-    }
-
-    fn start_websocket(&mut self, cx: &mut Context<Self>) {
-        self.stop_websocket();
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let Some(token) = session.token.clone().filter(|t| !t.is_empty()) else {
-            return;
-        };
-
-        let server_url = session.server_url.clone();
-        let generation = self.websocket_generation;
         let (handle, rx) = websocket::start_websocket_client(server_url, token);
-        self.websocket_handle = Some(handle);
+        self.ws_handles.insert(server_id.clone(), handle);
 
         cx.spawn(async move |this, cx| {
             while let Some(batch) = rx.recv_batch().await {
                 let mut should_continue = true;
                 let _ = this.update(cx, |this, cx| {
-                    if this.websocket_generation != generation || this.session.is_none() {
-                        should_continue = false;
-                        return;
-                    }
-                    let mut should_notify = false;
                     for event in batch {
-                        if this.handle_websocket_event(event, cx) {
-                            should_notify = true;
+                        let Some(fx) = this
+                            .server_runtime
+                            .on_ws_event(&server_id, generation, event)
+                        else {
+                            should_continue = false;
+                            return;
+                        };
+                        if !fx.is_empty() {
+                            this.apply_runtime_effects(fx, None, cx);
                         }
-                    }
-                    if should_notify {
-                        cx.notify();
                     }
                 });
                 if !should_continue {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    fn spawn_network_task(&mut self, task: servers::NetworkTask, cx: &mut Context<Self>) {
+        match task {
+            servers::NetworkTask::ValidateStoredSession {
+                server_id,
+                auth_generation,
+                server_url,
+                token,
+                ..
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { mattermost::restore_session(&server_url, &token) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this.server_runtime.on_session_restored(
+                            &server_id,
+                            auth_generation,
+                            result,
+                        );
+                        this.apply_runtime_effects(fx, None, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::FetchTeamsUnread {
+                server_id,
+                generation,
+                session,
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { mattermost::fetch_teams_unread(&session) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this
+                            .server_runtime
+                            .finish_unread_sync(&server_id, generation, result);
+                        this.apply_runtime_effects(fx, None, cx);
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::FetchRemoteInfo {
+                server_id,
+                server_url,
+                is_canonical_check,
+            } => {
+                cx.spawn(async move |this, cx| {
+                    let url_for_probe = server_url.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            use servers::ServerProbe as _;
+                            mattermost::UreqServerProbe.probe(&url_for_probe)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this.server_runtime.on_remote_info(
+                            &server_id,
+                            &server_url,
+                            is_canonical_check,
+                            result,
+                        );
+                        this.apply_runtime_effects(fx, None, cx);
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::LogoutRemote { session } => {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(err) = mattermost::logout_user(&session) {
+                            eprintln!("Warning: server logout request failed: {err}");
+                        }
+                    })
+                    .detach();
+            }
+        }
+    }
+
+    fn spawn_unread_timer(&mut self, timer: servers::TimerEffect, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timer.delay).await;
+            let maybe_req = this
+                .update(cx, |this, _cx| {
+                    this.server_runtime
+                        .begin_unread_sync(&timer.server_id, timer.generation)
+                })
+                .ok()
+                .flatten();
+            let Some(req) = maybe_req else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { mattermost::fetch_teams_unread(&req.session) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let fx =
+                    this.server_runtime
+                        .finish_unread_sync(&req.server_id, req.generation, result);
+                this.apply_runtime_effects(fx, None, cx);
+            });
         })
         .detach();
     }
@@ -666,10 +934,6 @@ impl LoginApp {
                     &mut self.search.results,
                     &posted.post,
                 );
-                if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone())
-                {
-                    self.schedule_teams_unread_sync(active_id, cx);
-                }
                 true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
@@ -721,14 +985,8 @@ impl LoginApp {
             websocket::WebSocketEvent::Hello { .. }
             | websocket::WebSocketEvent::ChannelViewed
             | websocket::WebSocketEvent::MultipleChannelsViewed
-            | websocket::WebSocketEvent::ChannelMemberUpdated => {
-                if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone())
-                {
-                    self.schedule_teams_unread_sync(active_id, cx);
-                }
-                false
-            }
-            websocket::WebSocketEvent::Other => false,
+            | websocket::WebSocketEvent::ChannelMemberUpdated
+            | websocket::WebSocketEvent::Other => false,
         }
     }
 
@@ -792,7 +1050,8 @@ impl LoginApp {
     }
 
     fn server_display_name_for_notification(&self, server_id: &str, server_url: &str) -> String {
-        if let Some(entry) = self.server_registry.server_by_id(server_id)
+        let id = servers::ServerId(server_id.to_string());
+        if let Some(entry) = self.server_runtime.server_by_id(&id)
             && !entry.name.trim().is_empty()
         {
             return entry.name.trim().to_string();
@@ -843,10 +1102,8 @@ impl LoginApp {
 
         let display_name =
             self.server_display_name_for_notification(server_id, &session.server_url);
-        let server_label = notifications::notification_server_label(
-            self.server_registry.server_count(),
-            &display_name,
-        );
+        let server_label =
+            notifications::notification_server_label(self.server_runtime.len(), &display_name);
         let channel_display_name = if !posted.channel_display_name.trim().is_empty() {
             posted.channel_display_name.as_str()
         } else {
@@ -896,9 +1153,9 @@ impl LoginApp {
             return;
         };
         let server_id = self
-            .server_registry
-            .active_server()
-            .map(|s| s.id.clone())
+            .server_runtime
+            .active_server_id()
+            .map(|id| id.0)
             .unwrap_or_default();
         let member = self
             .sidebar_data
@@ -936,422 +1193,56 @@ impl LoginApp {
     fn navigate_to_notification(
         &mut self,
         target: notifications::NotificationClickTarget,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let active_server_id = self.server_registry.active_server().map(|s| s.id.as_str());
-        match servers::plan_notification_navigation(active_server_id, &target) {
-            servers::NotificationNavigationPlan::SwitchServer { server_id } => {
-                if let Some(window) = window {
-                    self.switch_to_server(server_id, window, cx);
-                    let drafts = self
-                        .pending_server_nav
-                        .take()
-                        .map(|n| n.composer_drafts)
-                        .unwrap_or_default();
-                    self.pending_server_nav = Some(servers::ServerNavigationState {
-                        active_team_id: (!target.team_id.is_empty()).then_some(target.team_id),
-                        selected_channel_id: Some(target.channel_id),
-                        active_thread_root_id: target.root_post_id,
-                        composer_drafts: drafts,
-                    });
-                    cx.notify();
-                }
-                return;
+        let leaving = window
+            .as_deref_mut()
+            .and_then(|w| self.capture_active_session_context(w, cx));
+        match self.server_runtime.on_notification_click(target, leaving) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, window, cx);
+                cx.notify();
             }
-            servers::NotificationNavigationPlan::NavigateCurrentServer => {}
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
         }
-
-        if self.session.is_none() {
-            return;
-        }
-        if !target.team_id.is_empty()
-            && self.active_team_id.as_deref() != Some(target.team_id.as_str())
-        {
-            self.switch_team(target.team_id, cx);
-        }
-        if self.selected_channel_id.as_deref() != Some(target.channel_id.as_str()) {
-            self.select_channel(target.channel_id, cx);
-        }
-        if let Some(root_post_id) = target.root_post_id
-            && !root_post_id.is_empty()
-        {
-            self.open_thread(root_post_id, window, cx);
-        }
-        cx.notify();
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use servers::CredentialStore as _;
-
-        enum RestoreOutcome {
-            NoSession,
-            KeyringError(String),
-            Restored(LoginSuccess),
-            Failed {
-                server_url: String,
-                error: mattermost::RestoreSessionError,
-            },
-        }
-
-        let config_path = self.server_config_path.clone();
+        let config_path = servers::default_config_path().ok();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let (registry, outcome) = cx
+                let opened = cx
                     .background_executor()
                     .spawn(async move {
-                        let cred_store = servers::KeyringCredentialStore;
-                        let registry = match config_path.as_deref() {
-                            Some(path) => {
-                                match servers::ServerRegistry::load_or_migrate(path, &cred_store) {
-                                    Ok(reg) => reg,
-                                    Err(err) => {
-                                        eprintln!("Warning: failed to load server config: {err}");
-                                        servers::ServerRegistry::default()
-                                    }
-                                }
-                            }
-                            None => servers::ServerRegistry::default(),
-                        };
-
-                        let Some(active) = registry.active_server().cloned() else {
-                            return (registry, RestoreOutcome::NoSession);
-                        };
-
-                        let stored = match cred_store.load_server_session(&active.id) {
-                            Ok(Some(stored)) => stored,
-                            Ok(None) => return (registry, RestoreOutcome::NoSession),
-                            Err(err) => return (registry, RestoreOutcome::KeyringError(err)),
-                        };
-
-                        let outcome =
-                            match mattermost::restore_session(&stored.server_url, &stored.token) {
-                                Ok(session) => RestoreOutcome::Restored(session),
-                                Err(error) => {
-                                    if matches!(
-                                        error,
-                                        mattermost::RestoreSessionError::Unauthorized(_)
-                                    ) {
-                                        let _ = cred_store.clear_server_session(&active.id);
-                                    }
-                                    RestoreOutcome::Failed {
-                                        server_url: stored.server_url,
-                                        error,
-                                    }
-                                }
-                            };
-                        (registry, outcome)
+                        servers::ServerRuntime::open(
+                            servers::RuntimeConfig::with_path(config_path),
+                            Box::new(servers::KeyringCredentialStore),
+                        )
                     })
                     .await;
 
                 let _ = cx.update(|window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_restoring_session = false;
-                        this.server_registry = registry;
-                        if let Some(active) = this.server_registry.active_server().cloned() {
-                            let url = active.url.clone();
-                            this.server_input.update(cx, |state, cx| {
-                                state.set_value(url, window, cx);
-                            });
-                            this.refresh_server_remote_info_in_background(
-                                active.id, active.url, window, cx,
-                            );
-                        }
-                        match outcome {
-                            RestoreOutcome::NoSession => {}
-                            RestoreOutcome::KeyringError(err) => {
-                                eprintln!("Warning: failed to load session from OS keyring: {err}");
+                        match opened {
+                            Ok((rt, effects)) => {
+                                this.server_runtime = rt;
+                                this.apply_runtime_effects(effects, Some(window), cx);
                             }
-                            RestoreOutcome::Restored(session) => {
-                                this.apply_authenticated_session(session, cx);
-                            }
-                            RestoreOutcome::Failed { server_url, error } => {
-                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
-                                    && let Some(active_id) =
-                                        this.server_registry.active_server().map(|s| s.id.clone())
-                                {
-                                    this.server_registry.mark_server_session_expired(&active_id);
-                                }
-                                this.server_input.update(cx, |state, cx| {
-                                    state.set_value(server_url, window, cx);
-                                });
-                                let message = match error {
-                                    mattermost::RestoreSessionError::Unauthorized(_) => {
-                                        "Saved session expired. Please sign in again.".to_string()
-                                    }
-                                    mattermost::RestoreSessionError::Other(msg) => {
-                                        format!("Could not restore session: {msg}")
-                                    }
-                                };
-                                this.error_message = Some(message.into());
+                            Err(err) => {
+                                eprintln!("Warning: failed to load server config: {err}");
+                                this.error_message = Some(err.to_string().into());
                             }
                         }
-                        this.start_background_servers(cx);
                         cx.notify();
                     });
                 });
             })
             .detach();
-    }
-
-    fn start_background_servers(&mut self, cx: &mut Context<Self>) {
-        let others = self.server_registry.other_servers();
-        for server in others {
-            self.restore_background_server(server.id, cx);
-        }
-    }
-
-    fn restore_background_server(&mut self, server_id: String, cx: &mut Context<Self>) {
-        use servers::CredentialStore as _;
-
-        cx.spawn(async move |this, cx| {
-            let server_id_bg = server_id.clone();
-            enum BgRestoreOutcome {
-                NoSession,
-                Restored(LoginSuccess),
-                Failed(mattermost::RestoreSessionError),
-            }
-
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let cred_store = servers::KeyringCredentialStore;
-                    let stored = match cred_store.load_server_session(&server_id_bg) {
-                        Ok(Some(stored)) => stored,
-                        Ok(None) | Err(_) => return BgRestoreOutcome::NoSession,
-                    };
-                    match mattermost::restore_session(&stored.server_url, &stored.token) {
-                        Ok(session) => BgRestoreOutcome::Restored(session),
-                        Err(err) => BgRestoreOutcome::Failed(err),
-                    }
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .server_registry
-                    .active_server()
-                    .is_some_and(|s| s.id == server_id)
-                {
-                    return;
-                }
-                match outcome {
-                    BgRestoreOutcome::NoSession => {}
-                    BgRestoreOutcome::Restored(session) => {
-                        this.activate_background_server(server_id, session, false, None, cx);
-                    }
-                    BgRestoreOutcome::Failed(err) => {
-                        this.handle_background_server_auth_error(&server_id, &err, cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn activate_background_server(
-        &mut self,
-        server_id: String,
-        session: LoginSuccess,
-        crt_enabled: bool,
-        own_status: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.stop_background_server(&server_id);
-        let generation = 1;
-        self.server_registry.set_server_connected(&server_id);
-        self.background_servers.insert(
-            server_id.clone(),
-            BackgroundServerRuntime {
-                session,
-                crt_enabled,
-                own_status,
-                websocket_handle: None,
-                generation,
-            },
-        );
-        self.start_background_websocket(server_id.clone(), cx);
-        self.schedule_teams_unread_sync(server_id, cx);
-        cx.notify();
-    }
-
-    fn stop_background_server(&mut self, server_id: &str) {
-        if let Some(mut runtime) = self.background_servers.remove(server_id) {
-            runtime.generation = runtime.generation.wrapping_add(1);
-            if let Some(mut handle) = runtime.websocket_handle.take() {
-                handle.shutdown();
-            }
-        }
-    }
-
-    fn start_background_websocket(&mut self, server_id: String, cx: &mut Context<Self>) {
-        let Some(runtime) = self.background_servers.get_mut(&server_id) else {
-            return;
-        };
-        if let Some(mut prev) = runtime.websocket_handle.take() {
-            prev.shutdown();
-        }
-        runtime.generation = runtime.generation.wrapping_add(1);
-        let generation = runtime.generation;
-        let Some(token) = runtime.session.token.clone().filter(|t| !t.is_empty()) else {
-            return;
-        };
-        let server_url = runtime.session.server_url.clone();
-        let (handle, rx) = websocket::start_websocket_client(server_url, token);
-        runtime.websocket_handle = Some(handle);
-
-        cx.spawn(async move |this, cx| {
-            while let Some(batch) = rx.recv_batch().await {
-                let mut should_continue = true;
-                let _ = this.update(cx, |this, cx| {
-                    let is_current = this
-                        .background_servers
-                        .get(&server_id)
-                        .is_some_and(|rt| rt.generation == generation);
-                    if !is_current {
-                        should_continue = false;
-                        return;
-                    }
-                    for event in batch {
-                        this.handle_background_websocket_event(&server_id, event, cx);
-                    }
-                });
-                if !should_continue {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn handle_background_websocket_event(
-        &mut self,
-        server_id: &str,
-        event: websocket::WebSocketEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            websocket::WebSocketEvent::Hello { .. }
-            | websocket::WebSocketEvent::ChannelViewed
-            | websocket::WebSocketEvent::MultipleChannelsViewed
-            | websocket::WebSocketEvent::ChannelMemberUpdated => {
-                self.schedule_teams_unread_sync(server_id.to_string(), cx);
-            }
-            websocket::WebSocketEvent::StatusChange { user_id, status } => {
-                if let Some(rt) = self.background_servers.get_mut(server_id)
-                    && rt.session.user.id == user_id
-                {
-                    rt.own_status = Some(status);
-                }
-            }
-            websocket::WebSocketEvent::Posted(posted) => {
-                self.schedule_teams_unread_sync(server_id.to_string(), cx);
-                if let Some(rt) = self.background_servers.get(server_id) {
-                    self.dispatch_posted_notification_for_server(
-                        server_id,
-                        &rt.session,
-                        None,
-                        rt.own_status.as_deref(),
-                        rt.crt_enabled,
-                        false,
-                        None,
-                        None,
-                        "",
-                        "",
-                        &posted,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_background_server_auth_error(
-        &mut self,
-        server_id: &str,
-        error: &mattermost::RestoreSessionError,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let should_stop = self.server_registry.handle_background_auth_error(
-            server_id,
-            error,
-            &servers::KeyringCredentialStore,
-        );
-        if should_stop {
-            self.stop_background_server(server_id);
-            cx.notify();
-        }
-        should_stop
-    }
-
-    fn schedule_teams_unread_sync(&mut self, server_id: String, cx: &mut Context<Self>) {
-        let generation = self.unread_sync_debouncer.request_sync(&server_id);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(300))
-                .await;
-
-            let maybe_session = this
-                .update(cx, |this, _cx| {
-                    if !this
-                        .unread_sync_debouncer
-                        .should_run(&server_id, generation)
-                    {
-                        return None;
-                    }
-                    let is_active = this
-                        .server_registry
-                        .active_server()
-                        .is_some_and(|s| s.id == server_id);
-                    if is_active {
-                        this.session
-                            .clone()
-                            .map(|s| (s, this.display_settings().collapsed_reply_threads, true))
-                    } else {
-                        this.background_servers
-                            .get(&server_id)
-                            .map(|rt| (rt.session.clone(), rt.crt_enabled, false))
-                    }
-                })
-                .ok()
-                .flatten();
-
-            let Some((session, crt_enabled, is_active)) = maybe_session else {
-                return;
-            };
-
-            let result = cx
-                .background_executor()
-                .spawn(async move { mattermost::fetch_teams_unread(&session) })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                if !this
-                    .unread_sync_debouncer
-                    .should_run(&server_id, generation)
-                {
-                    return;
-                }
-                match result {
-                    Ok(unreads) => {
-                        let summary = mattermost::aggregate_team_unreads(&unreads, crt_enabled);
-                        this.server_registry.set_server_unreads(
-                            &server_id,
-                            summary.has_unreads,
-                            summary.mentions,
-                        );
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        if !is_active {
-                            this.handle_background_server_auth_error(&server_id, &err, cx);
-                        }
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
     fn on_input_event(
@@ -1461,7 +1352,7 @@ impl LoginApp {
             return;
         }
 
-        let registry_snapshot = self.server_registry.clone();
+        let entries = self.server_runtime.config_snapshot();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1486,7 +1377,7 @@ impl LoginApp {
                     .background_executor()
                     .spawn(async move {
                         let probe = mattermost::UreqServerProbe;
-                        servers::validate_server_url(&url, &registry_snapshot, None, &probe)
+                        servers::validate_server_url_against_entries(&url, &entries, None, &probe)
                     })
                     .await;
 
@@ -1526,115 +1417,37 @@ impl LoginApp {
         cx.notify();
     }
 
-    pub(crate) fn refresh_server_remote_info_in_background(
-        &self,
-        server_id: String,
-        server_url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use servers::ServerProbe as _;
-        let registry_snapshot = self.server_registry.clone();
-        let config_path = self.server_config_path.clone();
-        let entity = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let outcome = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let probe = mattermost::UreqServerProbe;
-                        let info = probe.probe(&server_url).ok()?;
-                        let mut temp_reg = registry_snapshot;
-                        let reconciled = temp_reg.apply_remote_info_with_reconciliation(
-                            &server_id,
-                            info,
-                            &probe,
-                            config_path.as_deref(),
-                        );
-                        let updated_info = temp_reg.remote_info(&server_id).cloned()?;
-                        let updated_url = temp_reg
-                            .switcher_rows()
-                            .into_iter()
-                            .find(|r| r.id == server_id)
-                            .map(|r| r.url);
-                        Some((server_id, updated_info, reconciled, updated_url))
-                    })
-                    .await;
-
-                let Some((server_id, updated_info, reconciled, updated_url)) = outcome else {
-                    return;
-                };
-                let _ = cx.update(|window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.server_registry
-                            .set_remote_info(&server_id, updated_info.clone());
-                        if reconciled && let Some(new_url) = updated_url {
-                            let path = this.server_config_path.as_deref();
-                            if let Err(err) = this.server_registry.reconcile_server_url(
-                                &server_id,
-                                new_url.clone(),
-                                updated_info,
-                                path,
-                            ) {
-                                eprintln!(
-                                    "Warning: failed to apply reconciled server URL for {server_id}: {err}"
-                                );
-                            }
-                            if this
-                                .server_registry
-                                .active_server()
-                                .is_some_and(|s| s.id == server_id)
-                                && this.session.is_none()
-                            {
-                                this.server_input.update(cx, |state, cx| {
-                                    state.set_value(new_url, window, cx);
-                                });
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
-    }
-
     pub(crate) fn close_add_server_modal(&mut self, cx: &mut Context<Self>) {
         self.add_server_form.close_modal();
         cx.notify();
     }
 
-    fn capture_active_navigation_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.is_some()
-            && let Some(prev_id) = self.server_registry.active_server().map(|s| s.id.clone())
-        {
-            self.sync_composer_drafts(window, cx);
-            let nav = servers::ServerNavigationState {
+    fn capture_active_session_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<servers::ActiveSessionContext> {
+        self.session.as_ref()?;
+        self.sync_composer_drafts(window, cx);
+        Some(servers::ActiveSessionContext {
+            crt_enabled: self.display_settings().collapsed_reply_threads,
+            own_status: self.own_status.clone(),
+            navigation: servers::ServerNavigationState {
                 active_team_id: self.active_team_id.clone(),
                 selected_channel_id: self.selected_channel_id.clone(),
                 active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
                 composer_drafts: self.composer_drafts.clone(),
-            };
-            self.server_registry.save_navigation_state(&prev_id, nav);
-        }
+            },
+        })
     }
 
     pub(crate) fn commit_add_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.capture_active_navigation_state(window, cx);
-
-        let config_path = self.server_config_path.clone();
+        let leaving = self.capture_active_session_context(window, cx);
         match self
             .add_server_form
-            .commit_add_server(&mut self.server_registry, config_path.as_deref())
+            .commit(&mut self.server_runtime, leaving)
         {
-            Ok(saved_id) => {
-                let new_url = self
-                    .server_registry
-                    .switcher_rows()
-                    .into_iter()
-                    .find(|r| r.id == saved_id)
-                    .map(|r| r.url)
-                    .unwrap_or_default();
-
+            Ok((_saved_id, effects)) => {
                 self.add_server_syncing_name = true;
                 self.add_server_url_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
@@ -1643,32 +1456,11 @@ impl LoginApp {
                     state.set_value("", window, cx);
                 });
                 self.add_server_syncing_name = false;
-
-                self.session = None;
-                self.pending_server_nav = None;
-                self.reset_workspace_for_server_switch(window, cx);
-                if let Some(active) = self.server_registry.active_server() {
-                    let url = active.url.clone();
-                    self.server_input.update(cx, |state, cx| {
-                        state.set_value(url, window, cx);
-                    });
-                }
-                self.login_id_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                    state.focus(window, cx);
-                });
-                self.password_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-                self.error_message = None;
-                self.login_notice = None;
-                if !new_url.is_empty() {
-                    self.refresh_server_remote_info_in_background(saved_id, new_url, window, cx);
-                }
+                self.apply_runtime_effects(effects, Some(window), cx);
                 cx.notify();
             }
             Err(err) => {
-                self.show_toast(err, true, cx);
+                self.show_toast(err.to_string(), true, cx);
             }
         }
     }
@@ -1729,8 +1521,12 @@ impl LoginApp {
         };
         cx.notify();
 
-        let exclude_id = self.edit_server_form.editing_server_id.clone();
-        let registry_snapshot = self.server_registry.clone();
+        let exclude_id = self
+            .edit_server_form
+            .editing_server_id
+            .as_ref()
+            .map(|id| id.0.clone());
+        let entries = self.server_runtime.config_snapshot();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1755,9 +1551,9 @@ impl LoginApp {
                     .background_executor()
                     .spawn(async move {
                         let probe = mattermost::UreqServerProbe;
-                        servers::validate_server_url(
+                        servers::validate_server_url_against_entries(
                             &url,
-                            &registry_snapshot,
+                            &entries,
                             exclude_id.as_deref(),
                             &probe,
                         )
@@ -1788,14 +1584,14 @@ impl LoginApp {
 
     pub(crate) fn open_edit_server_modal(
         &mut self,
-        server_id: &str,
+        server_id: &servers::ServerId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(server) = self.server_registry.server_by_id(server_id).cloned() else {
+        let Some(server) = self.server_runtime.server_by_id(server_id).cloned() else {
             return;
         };
-        let remote_info = self.server_registry.remote_info(server_id).cloned();
+        let remote_info = self.server_runtime.remote_info(server_id).cloned();
         self.edit_server_form
             .open_for_server(&server, remote_info.as_ref());
         self.edit_server_syncing_name = true;
@@ -1816,49 +1612,23 @@ impl LoginApp {
     }
 
     pub(crate) fn commit_edit_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config_path = self.server_config_path.clone();
-        let cred_store = servers::KeyringCredentialStore;
-        match self.edit_server_form.commit_edit(
-            &mut self.server_registry,
-            &cred_store,
-            config_path.as_deref(),
-        ) {
-            Ok((edited_id, outcome)) => {
-                let is_active = self
-                    .server_registry
-                    .active_server()
-                    .is_some_and(|s| s.id == edited_id);
-                if outcome.url_changed {
-                    self.stop_background_server(&edited_id);
-                    if is_active {
-                        self.session = None;
-                        self.pending_server_nav = None;
-                        self.reset_workspace_for_server_switch(window, cx);
-                        if let Some(active) = self.server_registry.active_server() {
-                            let url = active.url.clone();
-                            self.server_input.update(cx, |state, cx| {
-                                state.set_value(url.clone(), window, cx);
-                            });
-                            self.refresh_server_remote_info_in_background(
-                                edited_id, url, window, cx,
-                            );
-                        }
-                        self.login_id_input.update(cx, |state, cx| {
-                            state.set_value("", window, cx);
-                            state.focus(window, cx);
-                        });
-                    }
-                }
+        match self.edit_server_form.commit(&mut self.server_runtime) {
+            Ok((_edited_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
                 cx.notify();
             }
             Err(err) => {
-                self.show_toast(err, true, cx);
+                self.show_toast(err.to_string(), true, cx);
             }
         }
     }
 
-    pub(crate) fn prompt_remove_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
-        let Some(server) = self.server_registry.server_by_id(server_id) else {
+    pub(crate) fn prompt_remove_server(
+        &mut self,
+        server_id: &servers::ServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server_runtime.server_by_id(server_id) else {
             return;
         };
         let server_name = if server.name.is_empty() {
@@ -1867,7 +1637,7 @@ impl LoginApp {
             server.name.clone()
         };
         self.server_confirm_action = Some(servers::ServerConfirmAction::RemoveServer {
-            server_id: server.id.clone(),
+            server_id: server_id.clone(),
             server_name,
         });
         cx.notify();
@@ -1877,7 +1647,7 @@ impl LoginApp {
         let Some(server_id) = self.edit_server_form.editing_server_id.clone() else {
             return;
         };
-        let Some(server) = self.server_registry.server_by_id(&server_id) else {
+        let Some(server) = self.server_runtime.server_by_id(&server_id) else {
             return;
         };
         let server_name = if server.name.is_empty() {
@@ -1910,109 +1680,38 @@ impl LoginApp {
         let Some(action) = self.server_confirm_action.take() else {
             return;
         };
-        let cred_store = servers::KeyringCredentialStore;
-        let config_path = self.server_config_path.clone();
-
-        match action {
-            servers::ServerConfirmAction::RemoveServer { server_id, .. } => {
-                match self.server_registry.remove_server(
-                    &server_id,
-                    &cred_store,
-                    config_path.as_deref(),
-                ) {
-                    Ok(outcome) => {
-                        self.stop_background_server(&server_id);
-                        if self.edit_server_form.editing_server_id.as_deref()
-                            == Some(server_id.as_str())
-                        {
-                            self.edit_server_form.close_modal();
-                        }
-                        if outcome.removed_was_active {
-                            self.session = None;
-                            self.pending_server_nav = None;
-                            self.reset_workspace_for_server_switch(window, cx);
-                            if let Some(next_id) = outcome.next_active_server_id {
-                                let next_url = self
-                                    .server_registry
-                                    .active_server()
-                                    .map(|s| s.url.clone())
-                                    .unwrap_or_default();
-                                self.server_input.update(cx, |state, cx| {
-                                    state.set_value(next_url.clone(), window, cx);
-                                });
-                                self.restore_active_server_session(next_id, next_url, window, cx);
-                            } else {
-                                self.add_server_form.reset_fields();
-                                self.add_server_syncing_name = true;
-                                self.add_server_url_input.update(cx, |state, cx| {
-                                    state.set_value("", window, cx);
-                                    state.focus(window, cx);
-                                });
-                                self.add_server_name_input.update(cx, |state, cx| {
-                                    state.set_value("", window, cx);
-                                });
-                                self.add_server_syncing_name = false;
-                            }
-                        }
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        self.show_toast(err, true, cx);
-                    }
-                }
-            }
+        let toast = match &action {
             servers::ServerConfirmAction::ClearServerData { server_id, .. } => {
-                if let Err(err) = self
-                    .server_registry
-                    .clear_server_data(&server_id, &cred_store)
-                {
-                    self.show_toast(err, true, cx);
-                    return;
-                }
-                self.stop_background_server(&server_id);
                 if self.edit_server_form.is_modal_open
-                    && self.edit_server_form.editing_server_id.as_deref()
-                        == Some(server_id.as_str())
+                    && self.edit_server_form.editing_server_id.as_ref() == Some(server_id)
                 {
                     self.edit_server_form.close_modal();
                 }
-                let is_active = self
-                    .server_registry
-                    .active_server()
-                    .is_some_and(|s| s.id == server_id);
-                if is_active {
-                    self.session = None;
-                    self.pending_server_nav = None;
-                    self.reset_workspace_for_server_switch(window, cx);
-                    self.login_id_input.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                        state.focus(window, cx);
-                    });
-                }
-                self.show_toast("Cleared server data.", false, cx);
-                cx.notify();
+                Some("Cleared server data.")
             }
             servers::ServerConfirmAction::ClearAllData => {
-                if let Err(err) = self.server_registry.clear_all_data(&cred_store) {
-                    self.show_toast(err, true, cx);
-                    return;
-                }
-                let bg_ids: Vec<String> = self.background_servers.keys().cloned().collect();
-                for bg_id in bg_ids {
-                    self.stop_background_server(&bg_id);
-                }
                 if self.edit_server_form.is_modal_open {
                     self.edit_server_form.close_modal();
                 }
-                self.session = None;
-                self.pending_server_nav = None;
-                self.reset_workspace_for_server_switch(window, cx);
-                self.login_id_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                    state.focus(window, cx);
-                });
-                self.show_toast("Cleared all server data.", false, cx);
+                Some("Cleared all server data.")
+            }
+            servers::ServerConfirmAction::RemoveServer { server_id, .. } => {
+                if self.edit_server_form.editing_server_id.as_ref() == Some(server_id) {
+                    self.edit_server_form.close_modal();
+                }
+                None
+            }
+        };
+        match self.server_runtime.execute_confirm(action) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                if let Some(msg) = toast {
+                    self.show_toast(msg, false, cx);
+                }
                 cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
             }
         }
     }
@@ -2540,9 +2239,9 @@ impl LoginApp {
             return;
         }
 
-        let target_server_id = self.server_registry.active_server().map(|s| s.id.clone());
+        let target_server_id = self.server_runtime.active_server_id();
         let server_url = self
-            .server_registry
+            .server_runtime
             .active_server()
             .map(|s| s.url.clone())
             .unwrap_or_else(|| self.server_input.read(cx).value().to_string());
@@ -2562,47 +2261,21 @@ impl LoginApp {
                     .spawn(async move { mattermost::login(&server_url, &login_id, &password) })
                     .await;
 
-                let _ = cx.update(|_window, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_loading = false;
                         match result {
-                            Ok(session) => {
-                                let server_id = if let Some(id) = target_server_id {
-                                    id
-                                } else {
-                                    let name = servers::derive_server_name_from_url(
-                                        &session.server_url,
-                                    );
-                                    let id = this
-                                        .server_registry
-                                        .add_server(name, &session.server_url);
-                                    this.server_registry.set_last_active_server(0);
-                                    if let Some(path) = this.server_config_path.as_deref()
-                                        && let Err(err) = this.server_registry.save_to_path(path)
-                                    {
-                                        eprintln!("Warning: failed to save config.json: {err}");
-                                    }
-                                    id
-                                };
-
-                                if let Some(token) = session.token.clone() {
-                                    let server_url = session.server_url.clone();
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            if let Err(err) = session_store::save_server_session(
-                                                &server_id,
-                                                &server_url,
-                                                &token,
-                                            ) {
-                                                eprintln!(
-                                                    "Warning: failed to save session to OS keyring: {err}"
-                                                );
-                                            }
-                                        })
-                                        .detach();
+                            Ok(session) => match this
+                                .server_runtime
+                                .sign_in(target_server_id.as_ref(), session)
+                            {
+                                Ok((_id, effects)) => {
+                                    this.apply_runtime_effects(effects, Some(window), cx);
                                 }
-                                this.apply_authenticated_session(session, cx);
-                            }
+                                Err(err) => {
+                                    this.error_message = Some(err.to_string().into());
+                                }
+                            },
                             Err(err) => {
                                 this.error_message = Some(err.into());
                             }
@@ -2665,16 +2338,21 @@ impl LoginApp {
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
-                        if let Some(active_id) =
-                            this.server_registry.active_server().map(|s| s.id.clone())
-                        {
-                            this.server_registry.set_remote_info(
+                        if let Some(active_id) = this.server_runtime.active_server_id() {
+                            let fx = this.server_runtime.on_remote_info(
                                 &active_id,
-                                this.server_client_config.to_remote_info(),
+                                &this.server_client_config.site_url.clone(),
+                                false,
+                                Ok(this.server_client_config.to_remote_info()),
                             );
+                            this.apply_runtime_effects(fx, None, cx);
                         }
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
+                        this.server_runtime.update_active_session_state(
+                            this.display_settings().collapsed_reply_threads,
+                            this.own_status.clone(),
+                        );
                         this.own_dnd_end_time = if this.own_status.as_deref() == Some("dnd") {
                             workspace.own_dnd_end_time.or(this.own_dnd_end_time)
                         } else {
@@ -5136,7 +4814,6 @@ impl LoginApp {
     }
 
     fn reset_workspace_for_server_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_websocket();
         self.account_menu = account::AccountMenuState::default();
         self.custom_status_modal = None;
         self.own_status = None;
@@ -5198,25 +4875,18 @@ impl LoginApp {
 
     pub(crate) fn reorder_server_by_id(
         &mut self,
-        dragged_id: &str,
-        target_id: &str,
+        dragged_id: &servers::ServerId,
+        target_id: &servers::ServerId,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.server_config_path.as_deref() else {
-            return;
-        };
-        match self
-            .server_registry
-            .move_server(dragged_id, target_id, path)
-        {
-            Ok(true) => {
+        match self.server_runtime.move_server(dragged_id, target_id) {
+            Ok(effects) => {
                 if self.server_switcher.is_open {
-                    self.server_switcher.selected_index =
-                        self.server_registry.active_server_index();
+                    self.server_switcher.selected_index = self.server_runtime.active_server_index();
                 }
+                self.apply_runtime_effects(effects, None, cx);
                 cx.notify();
             }
-            Ok(false) => {}
             Err(err) => {
                 eprintln!("Warning: failed to reorder servers in config.json: {err}");
             }
@@ -5229,11 +4899,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(server_id) = self
-            .server_registry
-            .server_id_at_shortcut_number(number)
-            .map(str::to_string)
-        else {
+        let Some(server_id) = self.server_runtime.server_id_at_shortcut_number(number) else {
             return;
         };
         self.server_switcher.close();
@@ -5242,174 +4908,33 @@ impl LoginApp {
 
     pub(crate) fn switch_to_server(
         &mut self,
-        server_id: String,
+        server_id: servers::ServerId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .server_registry
-            .active_server()
-            .is_some_and(|s| s.id == server_id)
-        {
-            return;
-        }
-
-        let prev_active = self.server_registry.active_server().map(|s| s.id.clone());
-        let prev_crt = self.display_settings().collapsed_reply_threads;
-        let prev_own_status = self.own_status.clone();
-        self.capture_active_navigation_state(window, cx);
-
-        if let Some(path) = self.server_config_path.as_deref() {
-            if let Err(err) = self.server_registry.switch_server(&server_id, path) {
-                eprintln!("Warning: failed to switch server in config.json: {err}");
-                return;
+        let leaving = self.capture_active_session_context(window, cx);
+        match self.server_runtime.switch_to(&server_id, leaving) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
             }
-        } else {
-            return;
+            Err(err) => {
+                eprintln!("Warning: failed to switch server: {err}");
+                self.show_toast(err.to_string(), true, cx);
+            }
         }
-
-        let prev_session = self.session.take();
-        self.stop_background_server(&server_id);
-        self.pending_server_nav = self.server_registry.take_navigation_state(&server_id);
-        self.reset_workspace_for_server_switch(window, cx);
-        if let (Some(prev_id), Some(prev_session)) = (prev_active, prev_session) {
-            self.activate_background_server(prev_id, prev_session, prev_crt, prev_own_status, cx);
-        }
-        if let Some(nav) = self.pending_server_nav.as_ref() {
-            self.composer_drafts = nav.composer_drafts.clone();
-        }
-        let active_url = if let Some(active) = self.server_registry.active_server() {
-            let url = active.url.clone();
-            self.server_input.update(cx, |state, cx| {
-                state.set_value(url.clone(), window, cx);
-            });
-            url
-        } else {
-            String::new()
-        };
-
-        self.restore_active_server_session(server_id, active_url, window, cx);
-    }
-
-    pub(crate) fn restore_active_server_session(
-        &mut self,
-        target_id: String,
-        server_url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !server_url.is_empty() {
-            self.refresh_server_remote_info_in_background(
-                target_id.clone(),
-                server_url,
-                window,
-                cx,
-            );
-        }
-
-        self.is_restoring_session = true;
-        cx.notify();
-
-        enum SwitchRestoreOutcome {
-            NoSession,
-            KeyringError(String),
-            Restored(LoginSuccess),
-            Failed(mattermost::RestoreSessionError),
-        }
-
-        let entity = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let target_id_bg = target_id.clone();
-                let outcome = cx
-                    .background_executor()
-                    .spawn(async move {
-                        use servers::CredentialStore as _;
-                        let cred_store = servers::KeyringCredentialStore;
-                        let stored = match cred_store.load_server_session(&target_id_bg) {
-                            Ok(Some(stored)) => stored,
-                            Ok(None) => return SwitchRestoreOutcome::NoSession,
-                            Err(err) => return SwitchRestoreOutcome::KeyringError(err),
-                        };
-                        match mattermost::restore_session(&stored.server_url, &stored.token) {
-                            Ok(session) => SwitchRestoreOutcome::Restored(session),
-                            Err(error) => {
-                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
-                                {
-                                    let _ = cred_store.clear_server_session(&target_id_bg);
-                                }
-                                SwitchRestoreOutcome::Failed(error)
-                            }
-                        }
-                    })
-                    .await;
-
-                let _ = cx.update(|_window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.server_registry.active_server().map(|s| s.id.as_str())
-                            != Some(target_id.as_str())
-                        {
-                            return;
-                        }
-                        this.is_restoring_session = false;
-                        match outcome {
-                            SwitchRestoreOutcome::NoSession => {}
-                            SwitchRestoreOutcome::KeyringError(err) => {
-                                eprintln!(
-                                    "Warning: failed to load server session from OS keyring: {err}"
-                                );
-                            }
-                            SwitchRestoreOutcome::Restored(session) => {
-                                this.apply_authenticated_session(session, cx);
-                            }
-                            SwitchRestoreOutcome::Failed(error) => {
-                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
-                                {
-                                    this.server_registry.mark_server_session_expired(&target_id);
-                                }
-                                let message = match error {
-                                    mattermost::RestoreSessionError::Unauthorized(_) => {
-                                        "Saved session expired. Please sign in again.".to_string()
-                                    }
-                                    mattermost::RestoreSessionError::Other(msg) => {
-                                        format!("Could not restore session: {msg}")
-                                    }
-                                };
-                                this.error_message = Some(message.into());
-                            }
-                        }
-                        cx.notify();
-                    });
-                });
-            })
-            .detach();
     }
 
     pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prev_session = self.session.take();
-        let active_server_id = self.server_registry.active_server().map(|s| s.id.clone());
-        if let Some(id) = active_server_id.as_deref() {
-            self.server_registry.clear_navigation_state(id);
+        match self.server_runtime.sign_out() {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
         }
-        self.pending_server_nav = None;
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(session) = prev_session
-                    && let Err(err) = mattermost::logout_user(&session)
-                {
-                    eprintln!("Warning: server logout request failed: {err}");
-                }
-                if let Some(server_id) = active_server_id {
-                    if let Err(err) = session_store::clear_server_session(&server_id) {
-                        eprintln!("Warning: failed to clear session from OS keyring: {err}");
-                    }
-                } else if let Err(err) = session_store::clear_session() {
-                    eprintln!("Warning: failed to clear session from OS keyring: {err}");
-                }
-            })
-            .detach();
-        self.reset_workspace_for_server_switch(window, cx);
-        cx.notify();
     }
 
     pub(crate) fn show_toast(
@@ -7568,9 +7093,9 @@ impl LoginApp {
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .map(|this| match self.server_registry.active_server() {
+            .map(|this| match self.server_runtime.active_server() {
                 Some(server) => {
-                    let server_id = server.id.clone();
+                    let server_id = servers::ServerId(server.id.clone());
                     let display_name = if server.name.is_empty() {
                         server.url.clone()
                     } else {
@@ -7759,8 +7284,8 @@ impl Render for LoginApp {
                     match shortcut {
                         servers::GlobalServerShortcut::ToggleSwitcher => {
                             this.server_switcher.toggle_with_active(
-                                this.server_registry.active_server_index(),
-                                this.server_registry.server_count(),
+                                this.server_runtime.active_server_index(),
+                                this.server_runtime.len(),
                             );
                             cx.notify();
                         }
@@ -7773,7 +7298,7 @@ impl Render for LoginApp {
                 match this.server_switcher.handle_key_down(
                     &ks.key,
                     ks.modifiers.modified(),
-                    &this.server_registry,
+                    &this.server_runtime,
                 ) {
                     servers::ServerSwitcherKeyAction::Handled => {
                         cx.notify();
@@ -7974,7 +7499,7 @@ impl Render for LoginApp {
             }))
             .child(self.render_title_bar(cx))
             .map(|this| {
-                if let Some(incompat) = self.server_registry.incompatible_view_state_for_active() {
+                if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
                 } else {
                     match &self.session {
@@ -7992,7 +7517,7 @@ impl Render for LoginApp {
                                 .justify_center()
                                 .p_6()
                                 .map(|container| {
-                                    if self.server_registry.is_empty() && !self.is_restoring_session
+                                    if self.server_runtime.is_empty() && !self.is_restoring_session
                                     {
                                         container
                                             .child(servers::render_add_server_onboarding(self, cx))

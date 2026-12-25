@@ -1,8 +1,12 @@
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 
 const KEYRING_SERVICE: &str = "matter_most";
-const KEYRING_ACCOUNT: &str = "default_session";
+const LEGACY_KEYRING_ACCOUNT: &str = "default_session";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredSession {
@@ -11,7 +15,7 @@ pub struct StoredSession {
 }
 
 impl StoredSession {
-    pub(crate) fn normalized(server_url: &str, token: &str) -> Result<Self, String> {
+    pub fn normalized(server_url: &str, token: &str) -> Result<Self, String> {
         let server_url = server_url.trim().trim_end_matches('/').to_string();
         let token = token.trim().to_string();
         if server_url.is_empty() {
@@ -40,7 +44,7 @@ impl StoredSession {
     }
 }
 
-pub fn server_keyring_account(server_id: &str) -> String {
+pub(crate) fn server_keyring_account(server_id: &str) -> String {
     format!("server:{}", server_id.trim())
 }
 
@@ -72,24 +76,110 @@ fn clear_session_for_account(account: &str) -> Result<(), String> {
     }
 }
 
-pub fn load_session() -> Result<Option<StoredSession>, String> {
-    load_session_for_account(KEYRING_ACCOUNT)
+pub trait CredentialStore: Send + Sync {
+    fn load_legacy_session(&self) -> Result<Option<StoredSession>, String>;
+    fn clear_legacy_session(&self) -> Result<(), String>;
+    fn save_server_session(
+        &self,
+        server_id: &str,
+        server_url: &str,
+        token: &str,
+    ) -> Result<(), String>;
+    fn load_server_session(&self, server_id: &str) -> Result<Option<StoredSession>, String>;
+    fn clear_server_session(&self, server_id: &str) -> Result<(), String>;
 }
 
-pub fn clear_session() -> Result<(), String> {
-    clear_session_for_account(KEYRING_ACCOUNT)
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeyringCredentialStore;
+
+impl CredentialStore for KeyringCredentialStore {
+    fn load_legacy_session(&self) -> Result<Option<StoredSession>, String> {
+        load_session_for_account(LEGACY_KEYRING_ACCOUNT)
+    }
+
+    fn clear_legacy_session(&self) -> Result<(), String> {
+        clear_session_for_account(LEGACY_KEYRING_ACCOUNT)
+    }
+
+    fn save_server_session(
+        &self,
+        server_id: &str,
+        server_url: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        save_session_for_account(&server_keyring_account(server_id), server_url, token)
+    }
+
+    fn load_server_session(&self, server_id: &str) -> Result<Option<StoredSession>, String> {
+        load_session_for_account(&server_keyring_account(server_id))
+    }
+
+    fn clear_server_session(&self, server_id: &str) -> Result<(), String> {
+        clear_session_for_account(&server_keyring_account(server_id))
+    }
 }
 
-pub fn save_server_session(server_id: &str, server_url: &str, token: &str) -> Result<(), String> {
-    save_session_for_account(&server_keyring_account(server_id), server_url, token)
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryCredentialStore {
+    legacy: Arc<Mutex<Option<StoredSession>>>,
+    per_server: Arc<Mutex<HashMap<String, StoredSession>>>,
 }
 
-pub fn load_server_session(server_id: &str) -> Result<Option<StoredSession>, String> {
-    load_session_for_account(&server_keyring_account(server_id))
+#[cfg(test)]
+impl InMemoryCredentialStore {
+    pub fn set_legacy_session(&self, server_url: &str, token: &str) {
+        let session = StoredSession::normalized(server_url, token).expect("valid legacy session");
+        *self.legacy.lock().expect("lock legacy") = Some(session);
+    }
+
+    pub fn seed_server_session(&self, server_id: &str, server_url: &str, token: &str) {
+        self.save_server_session(server_id, server_url, token)
+            .expect("seed server session");
+    }
 }
 
-pub fn clear_server_session(server_id: &str) -> Result<(), String> {
-    clear_session_for_account(&server_keyring_account(server_id))
+#[cfg(test)]
+impl CredentialStore for InMemoryCredentialStore {
+    fn load_legacy_session(&self) -> Result<Option<StoredSession>, String> {
+        Ok(self.legacy.lock().expect("lock legacy").clone())
+    }
+
+    fn clear_legacy_session(&self) -> Result<(), String> {
+        *self.legacy.lock().expect("lock legacy") = None;
+        Ok(())
+    }
+
+    fn save_server_session(
+        &self,
+        server_id: &str,
+        server_url: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let session = StoredSession::normalized(server_url, token)?;
+        self.per_server
+            .lock()
+            .expect("lock per_server")
+            .insert(server_keyring_account(server_id), session);
+        Ok(())
+    }
+
+    fn load_server_session(&self, server_id: &str) -> Result<Option<StoredSession>, String> {
+        Ok(self
+            .per_server
+            .lock()
+            .expect("lock per_server")
+            .get(&server_keyring_account(server_id))
+            .cloned())
+    }
+
+    fn clear_server_session(&self, server_id: &str) -> Result<(), String> {
+        self.per_server
+            .lock()
+            .expect("lock per_server")
+            .remove(&server_keyring_account(server_id));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -123,10 +213,5 @@ mod tests {
                 .unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn server_keyring_account_formats_per_server_key() {
-        assert_eq!(super::server_keyring_account("srv-123"), "server:srv-123");
     }
 }

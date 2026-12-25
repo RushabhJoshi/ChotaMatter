@@ -1,0 +1,115 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use super::validation::normalize_server_url;
+
+pub const CONFIG_VERSION: u32 = 4;
+
+static SERVER_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn generate_server_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SERVER_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("srv-{nanos:x}-{seq}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerConfigEntry {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppConfig {
+    pub version: u32,
+    #[serde(default)]
+    pub servers: Vec<ServerConfigEntry>,
+    #[serde(default)]
+    pub last_active_server: usize,
+}
+
+pub(crate) fn save_config(
+    path: &Path,
+    servers: &[ServerConfigEntry],
+    last_active_server: usize,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create config directory: {err}"))?;
+    }
+    let config = AppConfig {
+        version: CONFIG_VERSION,
+        servers: servers.to_vec(),
+        last_active_server,
+    };
+    let payload = serde_json::to_string_pretty(&config)
+        .map_err(|err| format!("Failed to serialize config.json: {err}"))?;
+    std::fs::write(path, payload)
+        .map_err(|err| format!("Failed to write {}: {err}", path.display()))
+}
+
+pub(crate) fn load_config(path: &Path) -> Result<Option<(Vec<ServerConfigEntry>, usize)>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
+    let mut parsed: AppConfig = serde_json::from_str(&raw)
+        .map_err(|err| format!("Failed to parse {}: {err}", path.display()))?;
+    parsed.servers.sort_by_key(|s| s.order);
+    for (idx, srv) in parsed.servers.iter_mut().enumerate() {
+        srv.order = idx;
+        srv.url = normalize_server_url(&srv.url);
+    }
+    let last_active_server = if parsed.servers.is_empty() {
+        0
+    } else {
+        parsed.last_active_server.min(parsed.servers.len() - 1)
+    };
+    Ok(Some((parsed.servers, last_active_server)))
+}
+
+pub fn default_config_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("ChotaMatter")
+            .join("config.json"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var_os("APPDATA")
+            .ok_or_else(|| "APPDATA environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(appdata)
+            .join("ChotaMatter")
+            .join("config.json"));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("ChotaMatter").join("config.json"));
+        }
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".config")
+            .join("ChotaMatter")
+            .join("config.json"))
+    }
+}
