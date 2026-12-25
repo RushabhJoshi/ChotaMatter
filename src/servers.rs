@@ -14,8 +14,9 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TITLE_BAR_HEIGHT, label::Label};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px,
 };
 
 pub const CONFIG_VERSION: u32 = 4;
@@ -169,18 +170,153 @@ pub struct AppConfig {
     pub last_active_server: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalServerShortcut {
+    ToggleSwitcher,
+    SwitchToNumber(usize),
+}
+
+pub fn parse_shortcut_digit(key: &str) -> Option<usize> {
+    match key {
+        "1" | "!" => Some(1),
+        "2" | "@" => Some(2),
+        "3" | "#" => Some(3),
+        "4" | "$" => Some(4),
+        "5" | "%" => Some(5),
+        "6" | "^" => Some(6),
+        "7" | "&" => Some(7),
+        "8" | "*" => Some(8),
+        "9" | "(" => Some(9),
+        _ => None,
+    }
+}
+
+pub fn parse_global_server_shortcut(
+    key: &str,
+    control: bool,
+    shift: bool,
+    alt: bool,
+    platform: bool,
+    is_macos: bool,
+) -> Option<GlobalServerShortcut> {
+    let modifiers_match = if is_macos {
+        platform && control && !alt && !shift
+    } else {
+        control && shift && !alt && !platform
+    };
+    if !modifiers_match {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("s") {
+        return Some(GlobalServerShortcut::ToggleSwitcher);
+    }
+    parse_shortcut_digit(key).map(GlobalServerShortcut::SwitchToNumber)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSwitcherKeyAction {
+    Ignored,
+    Handled,
+    SwitchToServer(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerSwitcherState {
     pub is_open: bool,
+    pub selected_index: Option<usize>,
 }
 
 impl ServerSwitcherState {
+    #[cfg(test)]
     pub fn toggle(&mut self) {
-        self.is_open = !self.is_open;
+        if self.is_open {
+            self.close();
+        } else {
+            self.is_open = true;
+        }
+    }
+
+    pub fn toggle_with_active(&mut self, active_index: Option<usize>, server_count: usize) {
+        if self.is_open {
+            self.close();
+        } else {
+            self.is_open = true;
+            self.selected_index = if server_count == 0 {
+                None
+            } else {
+                Some(active_index.unwrap_or(0).min(server_count - 1))
+            };
+        }
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.selected_index = None;
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        key: &str,
+        has_modifiers: bool,
+        registry: &ServerRegistry,
+    ) -> ServerSwitcherKeyAction {
+        if !self.is_open {
+            return ServerSwitcherKeyAction::Ignored;
+        }
+        if key == "escape" {
+            self.close();
+            return ServerSwitcherKeyAction::Handled;
+        }
+        if has_modifiers {
+            return ServerSwitcherKeyAction::Ignored;
+        }
+        let count = registry.server_count();
+        match key {
+            "down" => {
+                if count > 0 {
+                    let next = match self.selected_index {
+                        Some(idx) => (idx + 1).min(count - 1),
+                        None => 0,
+                    };
+                    self.selected_index = Some(next);
+                }
+                ServerSwitcherKeyAction::Handled
+            }
+            "up" => {
+                if count > 0 {
+                    let next = match self.selected_index {
+                        Some(idx) => idx.saturating_sub(1),
+                        None => count - 1,
+                    };
+                    self.selected_index = Some(next);
+                }
+                ServerSwitcherKeyAction::Handled
+            }
+            "enter" => {
+                let target = self
+                    .selected_index
+                    .and_then(|idx| registry.server_id_at_index(idx.min(count.saturating_sub(1))))
+                    .map(str::to_string);
+                self.close();
+                match target {
+                    Some(id) => ServerSwitcherKeyAction::SwitchToServer(id),
+                    None => ServerSwitcherKeyAction::Handled,
+                }
+            }
+            other => {
+                if let Some(num) = parse_shortcut_digit(other)
+                    && matches!(other, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+                {
+                    if let Some(id) = registry.server_id_at_shortcut_number(num) {
+                        let id = id.to_string();
+                        self.close();
+                        return ServerSwitcherKeyAction::SwitchToServer(id);
+                    }
+                    return ServerSwitcherKeyAction::Handled;
+                }
+                ServerSwitcherKeyAction::Ignored
+            }
+        }
     }
 
     pub fn active_label<'a>(&self, registry: &'a ServerRegistry) -> &'a str {
@@ -276,6 +412,7 @@ pub struct ServerSwitcherRow {
     pub url: String,
     pub is_active: bool,
     pub badge: ServerRowBadge,
+    pub shortcut_number: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -402,6 +539,79 @@ impl ServerRegistry {
         Ok(true)
     }
 
+    pub fn reorder_server(
+        &mut self,
+        from_index: usize,
+        to_index: usize,
+        config_path: &Path,
+    ) -> Result<bool, String> {
+        if from_index >= self.servers.len() {
+            return Err(format!(
+                "Server index {from_index} out of bounds (len {})",
+                self.servers.len()
+            ));
+        }
+        let clamped_to = to_index.min(self.servers.len() - 1);
+        if from_index == clamped_to {
+            return Ok(false);
+        }
+
+        let active_id = self
+            .servers
+            .get(self.last_active_server)
+            .map(|s| s.id.clone());
+
+        let moved = self.servers.remove(from_index);
+        self.servers.insert(clamped_to, moved);
+
+        for (idx, srv) in self.servers.iter_mut().enumerate() {
+            srv.order = idx;
+        }
+
+        if let Some(active_id) = active_id
+            && let Some(new_active_idx) = self.servers.iter().position(|s| s.id == active_id)
+        {
+            self.last_active_server = new_active_idx;
+        }
+
+        self.save_to_path(config_path)?;
+        Ok(true)
+    }
+
+    pub fn move_server(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        config_path: &Path,
+    ) -> Result<bool, String> {
+        let Some(from_idx) = self.servers.iter().position(|s| s.id == dragged_id) else {
+            return Err(format!("Unknown dragged server id: {dragged_id}"));
+        };
+        let Some(to_idx) = self.servers.iter().position(|s| s.id == target_id) else {
+            return Err(format!("Unknown target server id: {target_id}"));
+        };
+        self.reorder_server(from_idx, to_idx, config_path)
+    }
+
+    pub fn server_id_at_shortcut_number(&self, number: usize) -> Option<&str> {
+        if !(1..=9).contains(&number) {
+            return None;
+        }
+        self.servers.get(number - 1).map(|s| s.id.as_str())
+    }
+
+    pub fn server_count(&self) -> usize {
+        self.servers.len()
+    }
+
+    pub fn active_server_index(&self) -> Option<usize> {
+        (!self.servers.is_empty()).then_some(self.last_active_server.min(self.servers.len() - 1))
+    }
+
+    pub fn server_id_at_index(&self, index: usize) -> Option<&str> {
+        self.servers.get(index).map(|s| s.id.as_str())
+    }
+
     pub fn switcher_rows(&self) -> Vec<ServerSwitcherRow> {
         self.servers
             .iter()
@@ -418,6 +628,7 @@ impl ServerRegistry {
                     url: s.url.clone(),
                     is_active: idx == self.last_active_server,
                     badge,
+                    shortcut_number: (idx < 9).then_some(idx + 1),
                 }
             })
             .collect()
@@ -693,7 +904,10 @@ pub(crate) fn render_server_switcher_button(
             cx.stop_propagation();
         })
         .on_click(cx.listener(|this, _, _, cx| {
-            this.server_switcher.toggle();
+            this.server_switcher.toggle_with_active(
+                this.server_registry.active_server_index(),
+                this.server_registry.server_count(),
+            );
             cx.notify();
         }))
         .child(icon(AssetIconName::Globe, 13., muted, cx))
@@ -713,11 +927,41 @@ pub(crate) fn render_server_switcher_button(
         .child(icon(AssetIconName::ChevronDown, 12., muted, cx))
 }
 
+#[derive(Clone)]
+struct DraggedServerRow {
+    server_id: String,
+    label: String,
+}
+
+struct DraggedServerPreview {
+    label: String,
+}
+
+impl Render for DraggedServerPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1p5()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().primary)
+            .bg(cx.theme().background)
+            .shadow_md()
+            .child(
+                Label::new(self.label.clone())
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().foreground),
+            )
+    }
+}
+
 pub(crate) fn render_server_switcher_dropdown(
     app: &LoginApp,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let rows = app.server_registry.switcher_rows();
+    let selected_index = app.server_switcher.selected_index;
     let bg = cx.theme().background;
     let border = cx.theme().border;
     let fg = cx.theme().foreground;
@@ -727,6 +971,11 @@ pub(crate) fn render_server_switcher_dropdown(
     let fg_on_accent = cx.theme().primary_foreground;
     let hover_bg = cx.theme().secondary_hover;
     let active_row_bg = cx.theme().secondary;
+    let shortcut_hint = if cfg!(target_os = "macos") {
+        "⌘⌃1–9"
+    } else {
+        "Ctrl+Shift+1–9"
+    };
 
     div()
         .id("server-switcher-backdrop")
@@ -744,7 +993,7 @@ pub(crate) fn render_server_switcher_dropdown(
                 div()
                     .id("server-switcher-menu")
                     .v_flex()
-                    .w(px(260.))
+                    .w(px(280.))
                     .p_1p5()
                     .gap_1()
                     .rounded(cx.theme().radius_lg)
@@ -756,12 +1005,19 @@ pub(crate) fn render_server_switcher_dropdown(
                         cx.stop_propagation();
                     })
                     .child(
-                        div().px_2().py_1().child(
-                            Label::new("Servers")
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted),
-                        ),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .py_1()
+                            .child(
+                                Label::new("Servers")
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(muted),
+                            )
+                            .child(Label::new(shortcut_hint).text_xs().text_color(muted)),
                     )
                     .when(rows.is_empty(), |this| {
                         this.child(
@@ -772,15 +1028,20 @@ pub(crate) fn render_server_switcher_dropdown(
                             ),
                         )
                     })
-                    .children(rows.into_iter().map(|row| {
+                    .children(rows.into_iter().enumerate().map(|(idx, row)| {
                         let server_id = row.id.clone();
+                        let drag_server_id = row.id.clone();
+                        let drag_over_server_id = row.id.clone();
+                        let drop_target_id = row.id.clone();
                         let display_name = if row.name.is_empty() {
                             row.url.clone()
                         } else {
                             row.name.clone()
                         };
+                        let drag_label = display_name.clone();
                         let is_active = row.is_active;
                         let badge_el = render_badge_pill(&row.badge, primary, danger, fg_on_accent);
+                        let is_selected = selected_index == Some(idx);
                         div()
                             .id(SharedString::from(format!("server-row-{}", row.id)))
                             .h_flex()
@@ -790,9 +1051,38 @@ pub(crate) fn render_server_switcher_dropdown(
                             .px_2()
                             .py_1p5()
                             .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(gpui_kit::transparent_black())
                             .cursor_pointer()
                             .when(is_active, |s| s.bg(active_row_bg))
+                            .when(is_selected, |s| s.bg(hover_bg).border_color(primary))
                             .hover(move |s| s.bg(hover_bg))
+                            .on_drag(
+                                DraggedServerRow {
+                                    server_id: drag_server_id,
+                                    label: drag_label,
+                                },
+                                |dragged, _, _, cx| {
+                                    let label = dragged.label.clone();
+                                    cx.new(|_| DraggedServerPreview { label })
+                                },
+                            )
+                            .drag_over::<DraggedServerRow>(move |style, dragged, _, _cx| {
+                                if dragged.server_id == drag_over_server_id {
+                                    style
+                                } else {
+                                    style.border_t_2().border_color(primary)
+                                }
+                            })
+                            .on_drop(cx.listener(
+                                move |this, dragged: &DraggedServerRow, _window, cx| {
+                                    this.reorder_server_by_id(
+                                        &dragged.server_id,
+                                        &drop_target_id,
+                                        cx,
+                                    );
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.server_switcher.close();
                                 this.switch_to_server(server_id.clone(), window, cx);
@@ -816,6 +1106,20 @@ pub(crate) fn render_server_switcher_dropdown(
                                     .child(Label::new(row.url).text_xs().text_color(muted)),
                             )
                             .children(badge_el)
+                            .when_some(row.shortcut_number, |this, num| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(cx.theme().radius)
+                                        .bg(active_row_bg)
+                                        .child(
+                                            Label::new(format!("{num}"))
+                                                .text_xs()
+                                                .text_color(muted),
+                                        ),
+                                )
+                            })
                     })),
             ),
         )
@@ -1189,5 +1493,249 @@ mod tests {
             plan_notification_navigation(Some("srv-2"), &target_other),
             NotificationNavigationPlan::NavigateCurrentServer
         );
+    }
+
+    #[test]
+    fn reordering_servers_updates_order_tracks_active_server_clamps_and_persists() {
+        let path = temp_config_path("slice5_reorder");
+        let mut registry = ServerRegistry::default();
+        let id_a = registry.add_server("Alpha", "https://alpha.example.com");
+        let id_b = registry.add_server("Beta", "https://beta.example.com");
+        let id_c = registry.add_server("Gamma", "https://gamma.example.com");
+        registry.set_last_active_server(1); // Beta is active
+        registry.save_to_path(&path).expect("save initial");
+
+        // No-op move returns Ok(false)
+        assert!(!registry.reorder_server(1, 1, &path).expect("no-op"));
+
+        // Move Gamma (2) to index 0 -> [Gamma, Alpha, Beta]; Beta moves from 1 -> 2
+        assert!(registry.reorder_server(2, 0, &path).expect("move 2->0"));
+        assert_eq!(
+            registry
+                .servers()
+                .iter()
+                .map(|s| (s.id.as_str(), s.order))
+                .collect::<Vec<_>>(),
+            vec![(id_c.as_str(), 0), (id_a.as_str(), 1), (id_b.as_str(), 2),]
+        );
+        assert_eq!(registry.last_active_server(), 2);
+        assert_eq!(
+            registry.active_server().map(|s| s.id.as_str()),
+            Some(id_b.as_str())
+        );
+
+        // Move active server Beta (2) to clamped out-of-bounds target 99 -> stays at 2 (no-op)
+        assert!(
+            !registry
+                .reorder_server(2, 99, &path)
+                .expect("clamped no-op")
+        );
+
+        // Move Alpha (1) to clamped out-of-bounds target 99 -> moves to 2 -> [Gamma, Beta, Alpha]
+        assert!(registry.reorder_server(1, 99, &path).expect("clamped move"));
+        assert_eq!(
+            registry
+                .servers()
+                .iter()
+                .map(|s| (s.id.as_str(), s.order))
+                .collect::<Vec<_>>(),
+            vec![(id_c.as_str(), 0), (id_b.as_str(), 1), (id_a.as_str(), 2),]
+        );
+        assert_eq!(registry.last_active_server(), 1); // Beta is now at index 1
+
+        // Out-of-bounds from_index returns Err
+        assert!(registry.reorder_server(99, 0, &path).is_err());
+
+        // Persisted to config.json
+        let reloaded = ServerRegistry::load_from_path(&path)
+            .expect("reload")
+            .expect("exists");
+        assert_eq!(reloaded.servers(), registry.servers());
+        assert_eq!(reloaded.last_active_server(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn move_server_by_id_updates_shortcut_numbers_and_lookup() {
+        let path = temp_config_path("slice6_shortcut_numbers");
+        let mut registry = ServerRegistry::default();
+        let mut ids = Vec::new();
+        for i in 1..=10 {
+            ids.push(registry.add_server(format!("Srv{i}"), format!("https://s{i}.example.com")));
+        }
+        registry.save_to_path(&path).expect("save");
+
+        assert_eq!(registry.server_id_at_shortcut_number(0), None);
+        assert_eq!(
+            registry.server_id_at_shortcut_number(1),
+            Some(ids[0].as_str())
+        );
+        assert_eq!(
+            registry.server_id_at_shortcut_number(9),
+            Some(ids[8].as_str())
+        );
+        assert_eq!(registry.server_id_at_shortcut_number(10), None);
+
+        // Move Srv10 (index 9) onto Srv1 (index 0)
+        assert!(
+            registry
+                .move_server(&ids[9], &ids[0], &path)
+                .expect("move by id")
+        );
+        assert_eq!(
+            registry.server_id_at_shortcut_number(1),
+            Some(ids[9].as_str())
+        );
+        assert_eq!(
+            registry.server_id_at_shortcut_number(2),
+            Some(ids[0].as_str())
+        );
+
+        let rows = registry.switcher_rows();
+        assert_eq!(rows[0].shortcut_number, Some(1));
+        assert_eq!(rows[8].shortcut_number, Some(9));
+        assert_eq!(rows[9].shortcut_number, None);
+
+        // Unknown id returns Err
+        assert!(registry.move_server("missing", &ids[0], &path).is_err());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn global_server_shortcut_matches_platform_modifiers_and_digits() {
+        // Linux/Windows: Ctrl+Shift+S and Ctrl+Shift+1..9
+        assert_eq!(
+            parse_global_server_shortcut("s", true, true, false, false, false),
+            Some(GlobalServerShortcut::ToggleSwitcher)
+        );
+        assert_eq!(
+            parse_global_server_shortcut("S", true, true, false, false, false),
+            Some(GlobalServerShortcut::ToggleSwitcher)
+        );
+        assert_eq!(
+            parse_global_server_shortcut("1", true, true, false, false, false),
+            Some(GlobalServerShortcut::SwitchToNumber(1))
+        );
+        assert_eq!(
+            parse_global_server_shortcut("!", true, true, false, false, false),
+            Some(GlobalServerShortcut::SwitchToNumber(1))
+        );
+        assert_eq!(
+            parse_global_server_shortcut("9", true, true, false, false, false),
+            Some(GlobalServerShortcut::SwitchToNumber(9))
+        );
+        assert_eq!(
+            parse_global_server_shortcut("0", true, true, false, false, false),
+            None
+        );
+        // Missing Shift on Linux/Windows
+        assert_eq!(
+            parse_global_server_shortcut("s", true, false, false, false, false),
+            None
+        );
+        // Extra Alt on Linux/Windows
+        assert_eq!(
+            parse_global_server_shortcut("s", true, true, true, false, false),
+            None
+        );
+
+        // macOS: Cmd+Ctrl+S and Cmd+Ctrl+1..9 (platform=true, control=true, shift=false)
+        assert_eq!(
+            parse_global_server_shortcut("s", true, false, false, true, true),
+            Some(GlobalServerShortcut::ToggleSwitcher)
+        );
+        assert_eq!(
+            parse_global_server_shortcut("3", true, false, false, true, true),
+            Some(GlobalServerShortcut::SwitchToNumber(3))
+        );
+        // Cmd+S without Ctrl on macOS should not match
+        assert_eq!(
+            parse_global_server_shortcut("s", false, false, false, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn dropdown_keyboard_navigation_handles_arrows_enter_escape_digits_and_clamping() {
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Alpha", "https://alpha.example.com");
+        let id2 = registry.add_server("Beta", "https://beta.example.com");
+        let id3 = registry.add_server("Gamma", "https://gamma.example.com");
+        registry.set_last_active_server(1); // Beta
+
+        let mut switcher = ServerSwitcherState::default();
+        assert_eq!(
+            switcher.handle_key_down("down", false, &registry),
+            ServerSwitcherKeyAction::Ignored
+        );
+
+        switcher.toggle_with_active(Some(1), 3);
+        assert!(switcher.is_open);
+        assert_eq!(switcher.selected_index, Some(1));
+
+        // ArrowDown moves to 2, then clamps at 2
+        assert_eq!(
+            switcher.handle_key_down("down", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert_eq!(switcher.selected_index, Some(2));
+        assert_eq!(
+            switcher.handle_key_down("down", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert_eq!(switcher.selected_index, Some(2));
+
+        // ArrowUp moves to 1, then 0, then clamps at 0
+        assert_eq!(
+            switcher.handle_key_down("up", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert_eq!(switcher.selected_index, Some(1));
+        assert_eq!(
+            switcher.handle_key_down("up", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert_eq!(switcher.selected_index, Some(0));
+        assert_eq!(
+            switcher.handle_key_down("up", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert_eq!(switcher.selected_index, Some(0));
+
+        // Enter selects the highlighted server (Alpha) and closes
+        assert_eq!(
+            switcher.handle_key_down("enter", false, &registry),
+            ServerSwitcherKeyAction::SwitchToServer(id1.clone())
+        );
+        assert!(!switcher.is_open);
+        assert_eq!(switcher.selected_index, None);
+
+        // Digit key 3 switches to Gamma and closes
+        switcher.toggle_with_active(Some(0), 3);
+        assert_eq!(
+            switcher.handle_key_down("3", false, &registry),
+            ServerSwitcherKeyAction::SwitchToServer(id3.clone())
+        );
+        assert!(!switcher.is_open);
+
+        // Digit key 9 (no 9th server) is swallowed while open
+        switcher.toggle_with_active(Some(0), 3);
+        assert_eq!(
+            switcher.handle_key_down("9", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert!(switcher.is_open);
+
+        // Escape closes without switching
+        assert_eq!(
+            switcher.handle_key_down("escape", false, &registry),
+            ServerSwitcherKeyAction::Handled
+        );
+        assert!(!switcher.is_open);
+        assert_eq!(switcher.selected_index, None);
+
+        let _ = id2;
     }
 }
