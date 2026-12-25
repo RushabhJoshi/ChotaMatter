@@ -4158,6 +4158,50 @@ impl LoginApp {
         self.clear_profile_password_inputs(window, cx);
     }
 
+    pub(crate) fn reorder_server_by_id(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.server_config_path.as_deref() else {
+            return;
+        };
+        match self
+            .server_registry
+            .move_server(dragged_id, target_id, path)
+        {
+            Ok(true) => {
+                if self.server_switcher.is_open {
+                    self.server_switcher.selected_index =
+                        self.server_registry.active_server_index();
+                }
+                cx.notify();
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("Warning: failed to reorder servers in config.json: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn switch_to_server_by_number(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self
+            .server_registry
+            .server_id_at_shortcut_number(number)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        self.server_switcher.close();
+        self.switch_to_server(server_id, window, cx);
+    }
+
     pub(crate) fn switch_to_server(
         &mut self,
         server_id: String,
@@ -6611,15 +6655,48 @@ impl Render for LoginApp {
             .size_full()
             .bg(cx.theme().secondary)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.server_switcher.is_open && event.keystroke.key == "escape" {
-                    this.server_switcher.close();
-                    cx.notify();
+                let ks = &event.keystroke;
+                if let Some(shortcut) = servers::parse_global_server_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    match shortcut {
+                        servers::GlobalServerShortcut::ToggleSwitcher => {
+                            this.server_switcher.toggle_with_active(
+                                this.server_registry.active_server_index(),
+                                this.server_registry.server_count(),
+                            );
+                            cx.notify();
+                        }
+                        servers::GlobalServerShortcut::SwitchToNumber(number) => {
+                            this.switch_to_server_by_number(number, window, cx);
+                        }
+                    }
                     return;
+                }
+                match this.server_switcher.handle_key_down(
+                    &ks.key,
+                    ks.modifiers.modified(),
+                    &this.server_registry,
+                ) {
+                    servers::ServerSwitcherKeyAction::Handled => {
+                        cx.notify();
+                        return;
+                    }
+                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
+                        this.switch_to_server(server_id, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    servers::ServerSwitcherKeyAction::Ignored => {}
                 }
                 if this.session.is_none() {
                     return;
                 }
-                let ks = &event.keystroke;
                 if let Some(modal) = this.profile_modal.as_ref() {
                     if ks.key == "escape" {
                         if modal.expanded_section.is_some() && !modal.is_busy() {
