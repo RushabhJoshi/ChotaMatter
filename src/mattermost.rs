@@ -229,6 +229,56 @@ impl Team {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct TeamUnread {
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub msg_count: i64,
+    #[serde(default)]
+    pub mention_count: i64,
+    #[serde(default)]
+    pub mention_count_root: i64,
+    #[serde(default)]
+    pub msg_count_root: i64,
+    #[serde(default)]
+    pub thread_count: i64,
+    #[serde(default)]
+    pub thread_mention_count: i64,
+    #[serde(default)]
+    pub thread_urgent_mention_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerUnreadSummary {
+    pub has_unreads: bool,
+    pub mentions: i64,
+}
+
+pub fn aggregate_team_unreads(unreads: &[TeamUnread], crt_enabled: bool) -> ServerUnreadSummary {
+    let mut total_msgs: i64 = 0;
+    let mut total_mentions: i64 = 0;
+
+    for team in unreads {
+        if crt_enabled {
+            total_msgs = total_msgs
+                .saturating_add(team.msg_count_root.max(0))
+                .saturating_add(team.thread_count.max(0));
+            total_mentions = total_mentions
+                .saturating_add(team.mention_count_root.max(0))
+                .saturating_add(team.thread_mention_count.max(0));
+        } else {
+            total_msgs = total_msgs.saturating_add(team.msg_count.max(0));
+            total_mentions = total_mentions.saturating_add(team.mention_count.max(0));
+        }
+    }
+
+    ServerUnreadSummary {
+        has_unreads: total_msgs > 0 || total_mentions > 0,
+        mentions: total_mentions,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Channel {
     pub id: String,
@@ -1326,32 +1376,53 @@ fn require_token(session: &LoginSuccess) -> Result<&str, String> {
         .ok_or_else(|| "Missing session token.".to_string())
 }
 
-fn parse_json_response<T: DeserializeOwned>(
+fn parse_json_response_with_status<T: DeserializeOwned>(
     mut response: ureq::http::Response<ureq::Body>,
-) -> Result<T, String> {
+) -> Result<T, RestoreSessionError> {
     let status = response.status().as_u16();
     let response_text = response
         .body_mut()
         .with_config()
         .limit(50 * 1024 * 1024)
         .read_to_string()
-        .map_err(|err| format!("Failed to read server response: {err}"))?;
+        .map_err(|err| {
+            RestoreSessionError::Other(format!("Failed to read server response: {err}"))
+        })?;
 
     if (200..300).contains(&status) {
         serde_json::from_str::<T>(&response_text)
-            .map_err(|err| format!("Unexpected server response: {err}"))
+            .map_err(|err| RestoreSessionError::Other(format!("Unexpected server response: {err}")))
     } else {
         let message = serde_json::from_str::<ApiErrorBody>(&response_text)
             .ok()
             .map(|e| e.message)
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| format!("Request failed with HTTP {status}"));
-        Err(message)
+        if status == 401 || status == 403 {
+            Err(RestoreSessionError::Unauthorized(message))
+        } else {
+            Err(RestoreSessionError::Other(message))
+        }
     }
 }
 
-fn auth_get_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> Result<T, String> {
-    let token = require_token(session)?;
+fn parse_json_response<T: DeserializeOwned>(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<T, String> {
+    parse_json_response_with_status(response).map_err(|err| match err {
+        RestoreSessionError::Unauthorized(m) | RestoreSessionError::Other(m) => m,
+    })
+}
+
+fn auth_get_json_with_status<T: DeserializeOwned>(
+    session: &LoginSuccess,
+    path: &str,
+) -> Result<T, RestoreSessionError> {
+    let token = session
+        .token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| RestoreSessionError::Unauthorized("Missing session token.".to_string()))?;
     let url = format!("{}{}", session.server_url, path);
     let agent = build_agent();
     let response = agent
@@ -1361,9 +1432,15 @@ fn auth_get_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> Res
         .header("Origin", &session.server_url)
         .header("X-Requested-With", "XMLHttpRequest")
         .call()
-        .map_err(|err| format!("Network error: {err}"))?;
+        .map_err(|err| RestoreSessionError::Other(format!("Network error: {err}")))?;
 
-    parse_json_response(response)
+    parse_json_response_with_status(response)
+}
+
+fn auth_get_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> Result<T, String> {
+    auth_get_json_with_status(session, path).map_err(|err| match err {
+        RestoreSessionError::Unauthorized(m) | RestoreSessionError::Other(m) => m,
+    })
 }
 
 fn auth_post_json<B: Serialize, T: DeserializeOwned>(
@@ -1431,6 +1508,10 @@ fn auth_delete_json<T: DeserializeOwned>(session: &LoginSuccess, path: &str) -> 
 pub fn fetch_teams(session: &LoginSuccess) -> Result<Vec<Team>, String> {
     let teams: Vec<Team> = auth_get_json(session, "/api/v4/users/me/teams")?;
     Ok(teams.into_iter().filter(|t| t.delete_at == 0).collect())
+}
+
+pub fn fetch_teams_unread(session: &LoginSuccess) -> Result<Vec<TeamUnread>, RestoreSessionError> {
+    auth_get_json_with_status(session, "/api/v4/users/me/teams/unread")
 }
 
 pub fn fetch_preferences(session: &LoginSuccess) -> Result<Vec<Preference>, String> {
@@ -6365,6 +6446,65 @@ mod tests {
         assert_eq!(
             parse_server_remote_info_from_config_json("<html>not mattermost</html>"),
             Err(ProbeError::NotMattermost)
+        );
+    }
+
+    #[test]
+    fn team_unread_deserializes_and_aggregates_with_and_without_crt() {
+        let payload = r#"[
+            {
+                "team_id": "t1",
+                "msg_count": 4,
+                "mention_count": 2,
+                "mention_count_root": 1,
+                "msg_count_root": 3,
+                "thread_count": 1,
+                "thread_mention_count": 2,
+                "thread_urgent_mention_count": 0
+            },
+            {
+                "team_id": "t2",
+                "msg_count": 0,
+                "mention_count": 0,
+                "mention_count_root": 0,
+                "msg_count_root": 0,
+                "thread_count": 0,
+                "thread_mention_count": 0,
+                "thread_urgent_mention_count": 0
+            }
+        ]"#;
+
+        let unreads: Vec<TeamUnread> = serde_json::from_str(payload).expect("parse TeamUnread");
+        assert_eq!(unreads.len(), 2);
+        assert_eq!(unreads[0].team_id, "t1");
+
+        // CRT disabled: uses msg_count and mention_count
+        let summary_no_crt = aggregate_team_unreads(&unreads, false);
+        assert_eq!(
+            summary_no_crt,
+            ServerUnreadSummary {
+                has_unreads: true,
+                mentions: 2,
+            }
+        );
+
+        // CRT enabled: uses msg_count_root + thread_count and mention_count_root + thread_mention_count
+        let summary_crt = aggregate_team_unreads(&unreads, true);
+        assert_eq!(
+            summary_crt,
+            ServerUnreadSummary {
+                has_unreads: true,
+                mentions: 3,
+            }
+        );
+
+        // Empty or all-zero unreads
+        assert_eq!(
+            aggregate_team_unreads(&unreads[1..], false),
+            ServerUnreadSummary {
+                has_unreads: false,
+                mentions: 0,
+            }
         );
     }
 }
