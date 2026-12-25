@@ -770,7 +770,7 @@ impl LoginApp {
         &self,
         server_id: &str,
         session: &LoginSuccess,
-        member: Option<&ChannelMember>,
+        member: Option<&mattermost::ChannelMember>,
         own_status: Option<&str>,
         crt_enabled: bool,
         window_is_active: bool,

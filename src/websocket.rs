@@ -119,18 +119,9 @@ fn run_websocket_loop(
                                         ..
                                     } => {
                                         if !conn_id.is_empty() {
-                                            connection_id = Some(conn_id.clone());
+                                            connection_id = Some(conn_id);
                                         }
                                         attempt = 0;
-                                        if tx
-                                            .send(WebSocketEvent::Hello {
-                                                connection_id: conn_id,
-                                            })
-                                            .is_err()
-                                        {
-                                            let _ = socket.close(None);
-                                            return;
-                                        }
                                     }
                                     ev @ (WebSocketEvent::Posted(_)
                                     | WebSocketEvent::StatusChange { .. }
@@ -205,16 +196,24 @@ pub struct PostedEvent {
 
 #[derive(Debug, Clone)]
 pub enum WebSocketEvent {
-    Hello { connection_id: String },
+    Hello {
+        connection_id: String,
+    },
     Posted(PostedEvent),
-    StatusChange { user_id: String, status: String },
+    StatusChange {
+        user_id: String,
+        status: String,
+    },
     UserUpdated(MattermostUser),
     PreferenceChanged(Preference),
     PreferencesChanged(Vec<Preference>),
     PreferencesDeleted(Vec<Preference>),
     PostEdited(Post),
     PostDeleted(Post),
-    ChannelViewed { channel_id: String },
+    ChannelViewed {
+        #[allow(dead_code)]
+        channel_id: String,
+    },
     MultipleChannelsViewed,
     ChannelMemberUpdated,
     Other,

@@ -510,10 +510,6 @@ impl ServerRegistry {
         self.servers.get(self.last_active_server)
     }
 
-    pub fn server_count(&self) -> usize {
-        self.servers.len()
-    }
-
     pub fn server_by_id(&self, server_id: &str) -> Option<&ServerConfigEntry> {
         self.servers.iter().find(|s| s.id == server_id)
     }
@@ -661,6 +657,7 @@ impl ServerRegistry {
         state.mentions = 0;
     }
 
+    #[cfg(test)]
     pub fn runtime_state(&self, server_id: &str) -> Option<&ServerRuntimeState> {
         self.runtime_states.get(server_id)
     }
