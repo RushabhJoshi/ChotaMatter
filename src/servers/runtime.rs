@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::composer::ComposerDraft;
-use crate::mattermost::{LoginSuccess, RestoreSessionError, TeamUnread, aggregate_team_unreads};
+use crate::mattermost::{LoginSuccess, MattermostError, TeamUnread, aggregate_team_unreads};
 use crate::notifications::NotificationClickTarget;
 use crate::websocket::{PostedEvent, WebSocketEvent};
 
@@ -1257,7 +1257,7 @@ impl ServerRuntime {
         &mut self,
         server_id: &ServerId,
         auth_generation: u64,
-        result: Result<LoginSuccess, RestoreSessionError>,
+        result: Result<LoginSuccess, MattermostError>,
     ) -> RuntimeEffects {
         let mut effects = RuntimeEffects::default();
         let Some(entry) = self.server_by_id(server_id).cloned() else {
@@ -1306,7 +1306,7 @@ impl ServerRuntime {
                     });
                 }
             }
-            Err(RestoreSessionError::Unauthorized(_)) => {
+            Err(err) if err.is_unauthorized() => {
                 self.evict_expired_server(server_id, &mut effects);
                 if is_active {
                     effects.workspace = Some(WorkspaceTransition::ShowSignIn {
@@ -1318,14 +1318,14 @@ impl ServerRuntime {
                     });
                 }
             }
-            Err(RestoreSessionError::Other(msg)) => {
+            Err(err) => {
                 // Transient error: preserve stored keyring token.
                 slot.status = ServerConnectionStatus::Disconnected;
                 if is_active {
                     effects.workspace = Some(WorkspaceTransition::ShowSignIn {
                         server_url: entry.url,
                         notice: None,
-                        error: Some(msg),
+                        error: Some(err.to_string()),
                     });
                 }
             }
@@ -1426,7 +1426,7 @@ impl ServerRuntime {
         &mut self,
         server_id: &ServerId,
         generation: SyncGeneration,
-        result: Result<Vec<TeamUnread>, RestoreSessionError>,
+        result: Result<Vec<TeamUnread>, MattermostError>,
     ) -> RuntimeEffects {
         let mut effects = RuntimeEffects::default();
         let is_active = self.active_server_id().as_ref() == Some(server_id);
@@ -1443,10 +1443,10 @@ impl ServerRuntime {
                 slot.has_unreads = summary.has_unreads;
                 slot.mentions = summary.mentions.max(0);
             }
-            Err(RestoreSessionError::Unauthorized(_)) if !is_active => {
+            Err(err) if err.is_unauthorized() && !is_active => {
                 self.evict_expired_server(server_id, &mut effects);
             }
-            Err(RestoreSessionError::Unauthorized(_)) | Err(RestoreSessionError::Other(_)) => {}
+            Err(_) => {}
         }
         self.push_badge_signal_if_changed(&mut effects);
         effects

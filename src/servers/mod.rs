@@ -38,7 +38,9 @@ mod tests {
     use std::time::Duration;
 
     use crate::composer::{ComposerDraft, MessagePriorityState};
-    use crate::mattermost::{LoginSuccess, MattermostUser, RestoreSessionError, TeamUnread};
+    use crate::mattermost::{
+        LoginSuccess, MattermostError, MattermostUser, TeamUnread, TransportError,
+    };
     use crate::notifications::NotificationClickTarget;
     use crate::websocket::{PostedEvent, WebSocketEvent};
 
@@ -288,7 +290,10 @@ mod tests {
         let evict = rt.finish_unread_sync(
             &id_a,
             timer_a.generation,
-            Err(RestoreSessionError::Unauthorized("401".into())),
+            Err(MattermostError::Unauthorized {
+                status: Some(401),
+                message: "401".into(),
+            }),
         );
         assert!(evict.ws.contains(&WebSocketEffect::Disconnect {
             server_id: id_a.clone()
@@ -347,7 +352,9 @@ mod tests {
         let b_err = rt.finish_unread_sync(
             &id_b,
             SyncGeneration(0),
-            Err(RestoreSessionError::Other("network timeout".into())),
+            Err(MattermostError::Transport(TransportError::Timeout(
+                "network timeout".into(),
+            ))),
         );
         assert!(b_err.ws.is_empty());
         assert!(creds.load_server_session(id_b.as_str()).unwrap().is_some());

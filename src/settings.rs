@@ -1843,15 +1843,15 @@ pub struct PendingEmailNotificationsSave {
     pub notify_props_save: PendingNotifyPropsSave,
 }
 
-pub fn execute_email_notifications_save<FPref, FNotify>(
+pub fn execute_email_notifications_save<E, FPref, FNotify>(
     preference_payload: Option<&[Preference]>,
     notify_updates: &[(String, String)],
     mut save_prefs: FPref,
     mut patch_notify: FNotify,
-) -> Result<MattermostUser, String>
+) -> Result<MattermostUser, E>
 where
-    FPref: FnMut(&[Preference]) -> Result<(), String>,
-    FNotify: FnMut(&[(String, String)]) -> Result<MattermostUser, String>,
+    FPref: FnMut(&[Preference]) -> Result<(), E>,
+    FNotify: FnMut(&[(String, String)]) -> Result<MattermostUser, E>,
 {
     if let Some(prefs) = preference_payload
         && !prefs.is_empty()
@@ -7476,7 +7476,7 @@ mod tests {
             .as_ref()
             .map(|p| p.payload.as_slice());
 
-        let res = execute_email_notifications_save(
+        let res: Result<_, String> = execute_email_notifications_save(
             pref_payload,
             &email_pending.notify_props_save.updates,
             |p| {

@@ -77,6 +77,8 @@ pub(crate) struct LoginApp {
     is_restoring_session: bool,
     error_message: Option<SharedString>,
     login_notice: Option<SharedString>,
+    http_client: mattermost::MattermostClient,
+    active_session: Option<mattermost::ServerSession>,
     pub(crate) session: Option<LoginSuccess>,
     pub(crate) teams: Vec<Team>,
     pub(crate) active_team_id: Option<String>,
@@ -425,6 +427,8 @@ impl LoginApp {
             is_restoring_session: true,
             error_message: None,
             login_notice: None,
+            http_client: mattermost::MattermostClient::new(),
+            active_session: None,
             session: None,
             teams: Vec::new(),
             active_team_id: None,
@@ -525,6 +529,10 @@ impl LoginApp {
         app
     }
 
+    fn server_session(&self) -> Option<mattermost::ServerSession> {
+        self.active_session.clone()
+    }
+
     fn apply_runtime_effects(
         &mut self,
         effects: servers::RuntimeEffects,
@@ -576,6 +584,7 @@ impl LoginApp {
                     self.error_message = None;
                     self.login_notice = None;
                     self.is_restoring_session = false;
+                    self.active_session = self.http_client.session(&session).ok();
                     self.session = Some(session);
                     self.own_status = own_status;
                     self.sidebar_loading = true;
@@ -588,6 +597,7 @@ impl LoginApp {
                     restore_nav,
                     ..
                 } => {
+                    self.active_session = None;
                     self.session = None;
                     self.pending_server_nav = restore_nav;
                     if let Some(w) = window.as_deref_mut() {
@@ -607,6 +617,7 @@ impl LoginApp {
                     error,
                     ..
                 } => {
+                    self.active_session = None;
                     self.session = None;
                     self.pending_server_nav = None;
                     self.is_restoring_session = false;
@@ -627,6 +638,7 @@ impl LoginApp {
                     self.error_message = error.map(Into::into);
                 }
                 servers::WorkspaceTransition::ShowOnboarding => {
+                    self.active_session = None;
                     self.session = None;
                     self.pending_server_nav = None;
                     self.is_restoring_session = false;
@@ -770,10 +782,11 @@ impl LoginApp {
                 token,
                 ..
             } => {
+                let client = self.http_client.clone();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { mattermost::restore_session(&server_url, &token) })
+                        .spawn(async move { client.restore_session(&server_url, &token) })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let fx = this.server_runtime.on_session_restored(
@@ -792,10 +805,11 @@ impl LoginApp {
                 generation,
                 session,
             } => {
+                let client = self.http_client.clone();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { mattermost::fetch_teams_unread(&session) })
+                        .spawn(async move { client.session(&session)?.teams().unreads() })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         let fx = this
@@ -811,13 +825,14 @@ impl LoginApp {
                 server_url,
                 is_canonical_check,
             } => {
+                let client = self.http_client.clone();
                 cx.spawn(async move |this, cx| {
                     let url_for_probe = server_url.clone();
                     let result = cx
                         .background_executor()
                         .spawn(async move {
                             use servers::ServerProbe as _;
-                            mattermost::UreqServerProbe.probe(&url_for_probe)
+                            client.probe(&url_for_probe)
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
@@ -833,9 +848,12 @@ impl LoginApp {
                 .detach();
             }
             servers::NetworkTask::LogoutRemote { session } => {
+                let client = self.http_client.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        if let Err(err) = mattermost::logout_user(&session) {
+                        if let Ok(mm) = client.session(&session)
+                            && let Err(err) = mm.me().logout()
+                        {
                             eprintln!("Warning: server logout request failed: {err}");
                         }
                     })
@@ -845,6 +863,7 @@ impl LoginApp {
     }
 
     fn spawn_unread_timer(&mut self, timer: servers::TimerEffect, cx: &mut Context<Self>) {
+        let client = self.http_client.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(timer.delay).await;
             let maybe_req = this
@@ -859,7 +878,7 @@ impl LoginApp {
             };
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_teams_unread(&req.session) })
+                .spawn(async move { client.session(&req.session)?.teams().unreads() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let fx =
@@ -1357,6 +1376,7 @@ impl LoginApp {
         }
 
         let entries = self.server_runtime.config_snapshot();
+        let client = self.http_client.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1380,8 +1400,7 @@ impl LoginApp {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let probe = mattermost::UreqServerProbe;
-                        servers::validate_server_url_against_entries(&url, &entries, None, &probe)
+                        servers::validate_server_url_against_entries(&url, &entries, None, &client)
                     })
                     .await;
 
@@ -1531,6 +1550,7 @@ impl LoginApp {
             .as_ref()
             .map(|id| id.0.clone());
         let entries = self.server_runtime.config_snapshot();
+        let client = self.http_client.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1554,12 +1574,11 @@ impl LoginApp {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let probe = mattermost::UreqServerProbe;
                         servers::validate_server_url_against_entries(
                             &url,
                             &entries,
                             exclude_id.as_deref(),
-                            &probe,
+                            &client,
                         )
                     })
                     .await;
@@ -1780,7 +1799,10 @@ impl LoginApp {
     }
 
     pub(crate) fn fetch_recent_mentions(&mut self, page: usize, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let Some(terms) = search::build_recent_mentions_query(&session.user) else {
@@ -1815,7 +1837,9 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::search_posts(&session, None, &request, &known_user_ids)
+                    mm.posts()
+                        .search(None, &request, &known_user_ids)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -1850,7 +1874,7 @@ impl LoginApp {
     }
 
     pub(crate) fn fetch_saved_messages(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -1869,7 +1893,7 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_flagged_posts(&session, &known_user_ids) })
+                .spawn(async move { mm.posts().saved(&known_user_ids).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2040,7 +2064,7 @@ impl LoginApp {
         _window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let terms = self.search.query.trim().to_string();
@@ -2082,12 +2106,9 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::search_posts(
-                        &session,
-                        team_id.as_deref(),
-                        &request,
-                        &known_user_ids,
-                    )
+                    mm.posts()
+                        .search(team_id.as_deref(), &request, &known_user_ids)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -2118,7 +2139,7 @@ impl LoginApp {
         channel_ids: impl IntoIterator<Item = String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -2150,11 +2171,11 @@ impl LoginApp {
                         let mut channels = Vec::new();
                         let mut dm_user_ids = Vec::new();
                         for cid in missing_for_bg {
-                            if let Ok(ch) = mattermost::fetch_channel(&session, &cid) {
+                            if let Ok(ch) = mm.channels().get(&cid) {
                                 if ch.channel_type == "D"
                                     && let Some(teammate_id) =
                                         mattermost::get_user_id_from_channel_name(
-                                            &session.user.id,
+                                            mm.user_id(),
                                             &ch.name,
                                         )
                                     && !known_user_ids.contains(&teammate_id)
@@ -2167,7 +2188,7 @@ impl LoginApp {
                         let users = if dm_user_ids.is_empty() {
                             HashMap::new()
                         } else {
-                            mattermost::fetch_users_by_ids(&session, &dm_user_ids)
+                            mm.users().by_ids(&dm_user_ids).unwrap_or_default()
                         };
                         (channels, users)
                     })
@@ -2257,12 +2278,13 @@ impl LoginApp {
         self.login_notice = None;
         cx.notify();
 
+        let client = self.http_client.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::login(&server_url, &login_id, &password) })
+                    .spawn(async move { client.login(&server_url, &login_id, &password) })
                     .await;
 
                 let _ = cx.update(|window, cx| {
@@ -2281,7 +2303,7 @@ impl LoginApp {
                                 }
                             },
                             Err(err) => {
-                                this.error_message = Some(err.into());
+                                this.error_message = Some(err.to_string().into());
                             }
                         }
                         cx.notify();
@@ -2327,9 +2349,10 @@ impl LoginApp {
     }
 
     fn load_initial_workspace(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
+        let current_user = self.session.as_ref().map(|s| s.user.clone());
         let request_server_id = self.server_runtime.active_server_id();
         let request_server_url = self
             .server_runtime
@@ -2344,7 +2367,7 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_initial_workspace(&session) })
+                .spawn(async move { mm.fetch_initial_workspace(current_user.as_ref()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2441,7 +2464,7 @@ impl LoginApp {
                         this.load_custom_emojis(cx);
                     }
                     Err(err) => {
-                        this.sidebar_error = Some(err.into());
+                        this.sidebar_error = Some(err.to_string().into());
                     }
                 }
                 cx.notify();
@@ -2464,9 +2487,10 @@ impl LoginApp {
     }
 
     pub(crate) fn refresh_sidebar(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
+        let current_user = self.session.as_ref().map(|s| s.user.clone());
         let Some(team_id) = self.active_team_id.clone() else {
             self.load_initial_workspace(cx);
             return;
@@ -2480,9 +2504,10 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { mattermost::fetch_team_sidebar(&session, &team_id, &preferences) },
-                )
+                .spawn(async move {
+                    mm.teams()
+                        .sidebar(&team_id, &preferences, current_user.as_ref())
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2529,7 +2554,7 @@ impl LoginApp {
                         }
                     }
                     Err(err) => {
-                        this.sidebar_error = Some(err.into());
+                        this.sidebar_error = Some(err.to_string().into());
                     }
                 }
                 cx.notify();
@@ -2556,15 +2581,15 @@ impl LoginApp {
         }
         cx.notify();
 
-        if let (Some(session), Some(team_id), Some(category)) = (
-            self.session.clone(),
+        if let (Some(mm), Some(team_id), Some(category)) = (
+            self.server_session(),
             self.active_team_id.clone(),
             updated_category,
         ) && !category.id.starts_with("local_")
         {
             cx.background_executor()
                 .spawn(async move {
-                    let _ = mattermost::update_sidebar_category(&session, &team_id, &category);
+                    let _ = mm.teams().update_sidebar_category(&team_id, &category);
                 })
                 .detach();
         }
@@ -2645,8 +2670,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        if let (Some(session), Some(team_id)) = (self.session.clone(), self.active_team_id.clone())
-        {
+        if let (Some(mm), Some(team_id)) = (self.server_session(), self.active_team_id.clone()) {
             let server_cats: Vec<SidebarCategory> = categories_to_persist
                 .into_iter()
                 .filter(|c| !c.id.starts_with("local_"))
@@ -2655,7 +2679,7 @@ impl LoginApp {
                 cx.background_executor()
                     .spawn(async move {
                         for cat in server_cats {
-                            let _ = mattermost::update_sidebar_category(&session, &team_id, &cat);
+                            let _ = mm.teams().update_sidebar_category(&team_id, &cat);
                         }
                     })
                     .detach();
@@ -2682,7 +2706,7 @@ impl LoginApp {
         if trimmed.is_empty() || self.avatars.contains_key(trimmed) {
             return;
         }
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let target_id = trimmed.to_string();
@@ -2692,7 +2716,7 @@ impl LoginApp {
             let fetch_id = target_id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_user_avatar(&session, &fetch_id) })
+                .spawn(async move { mm.users().avatar(&fetch_id) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2768,7 +2792,7 @@ impl LoginApp {
         if trimmed.is_empty() || self.file_previews.contains_key(trimmed) {
             return;
         }
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let target_id = trimmed.to_string();
@@ -2779,9 +2803,7 @@ impl LoginApp {
             let fetch_id = target_id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    mattermost::fetch_file_preview(&session, &fetch_id, has_preview_image)
-                })
+                .spawn(async move { mm.files().preview(&fetch_id, has_preview_image) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2874,7 +2896,7 @@ impl LoginApp {
         user_ids: impl IntoIterator<Item = &'a str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let empty_statuses = HashMap::new();
@@ -2898,7 +2920,7 @@ impl LoginApp {
             let fetch_ids = missing.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_user_statuses(&session, &fetch_ids) })
+                .spawn(async move { mm.users().statuses(&fetch_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 for id in &missing {
@@ -3148,14 +3170,12 @@ impl LoginApp {
         self.rebuild_active_timeline(false, cx);
         self.load_channel_posts(channel_id.clone(), None, true, cx);
 
-        if let Some(session) = self.session.clone() {
+        if let Some(mm) = self.server_session() {
             cx.background_executor()
                 .spawn(async move {
-                    let _ = mattermost::mark_channel_viewed(
-                        &session,
-                        &channel_id,
-                        prev_channel_id.as_deref(),
-                    );
+                    let _ = mm
+                        .channels()
+                        .mark_viewed(&channel_id, prev_channel_id.as_deref());
                 })
                 .detach();
         }
@@ -3179,7 +3199,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -3189,7 +3209,7 @@ impl LoginApp {
                 .spawn(async move {
                     let mut failed = false;
                     for channel_id in &channel_ids {
-                        if mattermost::mark_channel_viewed(&session, channel_id, None).is_err() {
+                        if mm.channels().mark_viewed(channel_id, None).is_err() {
                             failed = true;
                         }
                     }
@@ -3213,7 +3233,7 @@ impl LoginApp {
         include_stats: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -3261,15 +3281,12 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::fetch_channel_posts(
-                        &session,
-                        &ch_id,
-                        before_post_id.as_deref(),
-                        60,
-                        &known_user_ids,
-                        &gm_usernames_to_resolve,
-                        include_stats,
-                    )
+                    let query = mattermost::ChannelPostsQuery::new(&ch_id, &known_user_ids)
+                        .before(before_post_id.as_deref())
+                        .per_page(60)
+                        .resolve_gm_usernames(&gm_usernames_to_resolve)
+                        .with_stats(include_stats);
+                    mm.channels().posts(&query)
                 })
                 .await;
 
@@ -3294,7 +3311,7 @@ impl LoginApp {
                         } else {
                             cache.is_loading = false;
                         }
-                        cache.error = Some(err.into());
+                        cache.error = Some(err.to_string().into());
                     }
                 }
 
@@ -3345,7 +3362,7 @@ impl LoginApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -3378,12 +3395,10 @@ impl LoginApp {
         let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
         cx.spawn(async move |this, cx| {
             let root_id = root_post_id.clone();
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        mattermost::fetch_post_thread(&session, &root_id, &known_user_ids)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { mm.posts().thread(&root_id, &known_user_ids) })
+                .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -3428,7 +3443,7 @@ impl LoginApp {
                             && thread.root_post_id == root_post_id
                         {
                             thread.is_loading = false;
-                            thread.error = Some(err.into());
+                            thread.error = Some(err.to_string().into());
                         }
                     }
                 }
@@ -3449,13 +3464,13 @@ impl LoginApp {
     }
 
     fn load_custom_emojis(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_custom_emojis(&session) })
+                .spawn(async move { mm.custom_emojis() })
                 .await;
             if let Ok(emojis) = result {
                 let _ = this.update(cx, |this, cx| {
@@ -4094,7 +4109,7 @@ impl LoginApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -4158,14 +4173,12 @@ impl LoginApp {
                     continue;
                 };
 
-                let session_clone = session.clone();
+                let mm_clone = mm.clone();
                 let ch_clone = channel_id.clone();
                 let fname_clone = filename.clone();
                 let upload_res = cx
                     .background_executor()
-                    .spawn(async move {
-                        mattermost::upload_file(&session_clone, &ch_clone, &fname_clone, &bytes)
-                    })
+                    .spawn(async move { mm_clone.files().upload(&ch_clone, &fname_clone, &bytes) })
                     .await;
 
                 let _ = this.update(cx, |this, cx| {
@@ -4189,7 +4202,7 @@ impl LoginApp {
                     if let Some(att) = attachments.iter_mut().find(|a| a.local_id == local_id) {
                         att.status = match upload_res {
                             Ok(info) => composer::AttachmentStatus::Uploaded(info),
-                            Err(err) => composer::AttachmentStatus::Failed(err),
+                            Err(err) => composer::AttachmentStatus::Failed(err.to_string()),
                         };
                     }
                     cx.notify();
@@ -4205,7 +4218,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let is_thread = target.is_thread();
@@ -4244,7 +4257,7 @@ impl LoginApp {
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::create_post(&session, &request) })
+                    .spawn(async move { mm.posts().create(&request).map_err(|e| e.to_string()) })
                     .await;
 
                 let _ = cx.update(|window, cx| {
@@ -4454,7 +4467,7 @@ impl LoginApp {
     }
 
     pub(crate) fn save_custom_status(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let now = self.current_zoned_now();
@@ -4480,13 +4493,14 @@ impl LoginApp {
         };
         cx.notify();
 
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let payload_for_req = payload.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::update_custom_status(&session, &user_id, &payload_for_req)
+                    mm.me()
+                        .update_custom_status(&payload_for_req)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -4515,7 +4529,7 @@ impl LoginApp {
     }
 
     pub(crate) fn clear_custom_status(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         self.account_menu.close();
@@ -4528,11 +4542,10 @@ impl LoginApp {
         }
         cx.notify();
 
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::unset_custom_status(&session, &user_id) })
+                .spawn(async move { mm.me().unset_custom_status().map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -4562,16 +4575,17 @@ impl LoginApp {
         target: mattermost::CustomStatus,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let target_for_req = target.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::remove_recent_custom_status(&session, &user_id, &target_for_req)
+                    mm.me()
+                        .remove_recent_custom_status(&target_for_req)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -4712,10 +4726,10 @@ impl LoginApp {
         save_auto_reset_pref: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let user_id = session.user.id.clone();
+        let user_id = mm.user_id().to_string();
         let statuses = self
             .sidebar_data
             .as_mut()
@@ -4749,25 +4763,29 @@ impl LoginApp {
                 .spawn(async move {
                     let saved_pref = if save_auto_reset_pref {
                         let pref = mattermost::Preference::auto_reset_manual_status(&user_id);
-                        mattermost::save_preferences(&session, std::slice::from_ref(&pref))?;
+                        mm.me()
+                            .save_preferences(std::slice::from_ref(&pref))
+                            .map_err(|e| e.to_string())?;
                         Some(pref)
                     } else {
                         None
                     };
                     let updated_user = if disable_auto_responder {
-                        Some(mattermost::patch_current_user_notify_props(
-                            &session,
-                            &[("auto_responder_active".to_string(), "false".to_string())],
-                        )?)
+                        Some(
+                            mm.me()
+                                .patch_notify_props(&[(
+                                    "auto_responder_active".to_string(),
+                                    "false".to_string(),
+                                )])
+                                .map_err(|e| e.to_string())?,
+                        )
                     } else {
                         None
                     };
-                    let updated_status = mattermost::update_user_status(
-                        &session,
-                        &user_id,
-                        &status_str,
-                        dnd_end_time,
-                    )?;
+                    let updated_status = mm
+                        .me()
+                        .update_presence(&status_str, dnd_end_time)
+                        .map_err(|e| e.to_string())?;
                     Ok((updated_status, saved_pref, updated_user))
                 })
                 .await;
@@ -5095,7 +5113,10 @@ impl LoginApp {
         emoji_name: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let user_id = session.user.id.clone();
@@ -5142,9 +5163,15 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if removing {
-                        mattermost::remove_reaction(&session, &pid, &ename).map(|_| None)
+                        mm.posts()
+                            .remove_reaction(&pid, &ename)
+                            .map(|_| None)
+                            .map_err(|e| e.to_string())
                     } else {
-                        mattermost::add_reaction(&session, &pid, &ename).map(Some)
+                        mm.posts()
+                            .add_reaction(&pid, &ename)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -5196,7 +5223,7 @@ impl LoginApp {
     }
 
     pub(crate) fn toggle_save_post(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
@@ -5213,7 +5240,7 @@ impl LoginApp {
             )
         } else {
             self.preferences
-                .push(Preference::flagged_post(&session.user.id, &post_id));
+                .push(Preference::flagged_post(mm.user_id(), &post_id));
             let post_for_rhs = self
                 .find_post(&post_id)
                 .or_else(|| {
@@ -5241,9 +5268,9 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if was_saved {
-                        mattermost::unsave_post(&session, &pid)
+                        mm.posts().unsave(&pid).map_err(|e| e.to_string())
                     } else {
-                        mattermost::save_post(&session, &pid)
+                        mm.posts().save(&pid).map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -5299,7 +5326,7 @@ impl LoginApp {
     }
 
     pub(crate) fn toggle_pin_post(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(post) = self.find_post(&post_id) else {
@@ -5332,9 +5359,9 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if was_pinned {
-                        mattermost::unpin_post(&session, &pid)
+                        mm.posts().unpin(&pid).map_err(|e| e.to_string())
                     } else {
-                        mattermost::pin_post(&session, &pid)
+                        mm.posts().pin(&pid).map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -5375,14 +5402,14 @@ impl LoginApp {
     }
 
     pub(crate) fn mark_post_as_unread(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let pid = post_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::mark_post_unread(&session, &pid) })
+                .spawn(async move { mm.posts().mark_unread(&pid).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
@@ -5417,16 +5444,18 @@ impl LoginApp {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let pid = post_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { mattermost::set_post_reminder(&session, &pid, target_time_secs) },
-                )
+                .spawn(async move {
+                    mm.posts()
+                        .set_reminder(&pid, target_time_secs)
+                        .map_err(|e| e.to_string())
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
@@ -5525,7 +5554,10 @@ impl LoginApp {
     }
 
     pub(crate) fn open_profile_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let expected_user_id = session.user.id.clone();
@@ -5541,8 +5573,8 @@ impl LoginApp {
             let (user_res, config_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let user = mattermost::fetch_current_user(&session);
-                    let config = mattermost::fetch_server_client_config(&session);
+                    let user = mm.me().fetch().map_err(|e| e.to_string());
+                    let config = mm.client_config().map_err(|e| e.to_string());
                     (user, config)
                 })
                 .await;
@@ -5669,7 +5701,10 @@ impl LoginApp {
         section: profile::ProfileSection,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let locks =
@@ -5693,12 +5728,12 @@ impl LoginApp {
         self.rebuild_active_timeline(true, cx);
         cx.notify();
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
             let patch = pending.request.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::update_current_user_profile(&session, &patch) })
+                .spawn(async move { mm.me().update_profile(&patch).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -5739,8 +5774,9 @@ impl LoginApp {
     fn begin_profile_picture_action(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<mattermost::LoginSuccess> {
-        let session = self.session.clone()?;
+    ) -> Option<mattermost::ServerSession> {
+        let mm = self.server_session()?;
+        let session = self.session.as_ref()?;
         let locks =
             profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
         if let Some(modal) = self.profile_modal.as_mut()
@@ -5751,7 +5787,7 @@ impl LoginApp {
             return None;
         }
         cx.notify();
-        Some(session)
+        Some(mm)
     }
 
     fn finish_profile_picture_action(
@@ -5788,11 +5824,11 @@ impl LoginApp {
     }
 
     pub(crate) fn upload_profile_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.begin_profile_picture_action(cx) else {
+        let Some(mm) = self.begin_profile_picture_action(cx) else {
             return;
         };
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         let max_file_size = self
             .server_client_config
             .max_file_size
@@ -5839,7 +5875,6 @@ impl LoginApp {
                 .and_then(|n| n.to_str())
                 .unwrap_or("profile.png")
                 .to_string();
-            let user_id = expected_user_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -5852,8 +5887,10 @@ impl LoginApp {
                             "Selected image exceeds maximum allowed size ({limit} bytes)."
                         ));
                     }
-                    mattermost::upload_user_profile_image(&session, &user_id, &filename, &bytes)?;
-                    Ok(mattermost::fetch_current_user(&session).ok())
+                    mm.me()
+                        .upload_profile_image(&filename, &bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok(mm.me().fetch().ok())
                 })
                 .await;
 
@@ -5865,18 +5902,17 @@ impl LoginApp {
     }
 
     pub(crate) fn delete_profile_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.begin_profile_picture_action(cx) else {
+        let Some(mm) = self.begin_profile_picture_action(cx) else {
             return;
         };
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
-            let user_id = expected_user_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::delete_user_profile_image(&session, &user_id)?;
-                    Ok(mattermost::fetch_current_user(&session).ok())
+                    mm.me().delete_profile_image().map_err(|e| e.to_string())?;
+                    Ok(mm.me().fetch().ok())
                 })
                 .await;
 
@@ -5916,11 +5952,10 @@ impl LoginApp {
     }
 
     pub(crate) fn load_profile_security_data(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
-        let bg_user_id = expected_user_id.clone();
+        let expected_user_id = mm.user_id().to_string();
         if let Some(modal) = self.profile_modal.as_mut() {
             modal.begin_security_load();
         }
@@ -5930,8 +5965,8 @@ impl LoginApp {
             let (sessions_res, audits_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = mattermost::fetch_user_sessions(&session, &bg_user_id);
-                    let audits = mattermost::fetch_user_audits(&session, &bg_user_id);
+                    let sessions = mm.me().sessions().map_err(|e| e.to_string());
+                    let audits = mm.me().audits().map_err(|e| e.to_string());
                     (sessions, audits)
                 })
                 .await;
@@ -5989,7 +6024,10 @@ impl LoginApp {
     }
 
     pub(crate) fn save_password_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let current_password = self
@@ -6025,12 +6063,11 @@ impl LoginApp {
         cx.notify();
 
         let window_handle = window.window_handle();
-        let expected_user_id = session.user.id.clone();
-        let bg_user_id = expected_user_id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::update_user_password(&session, &bg_user_id, &req) })
+                .spawn(async move { mm.me().update_password(&req).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -6064,10 +6101,10 @@ impl LoginApp {
     }
 
     pub(crate) fn revoke_profile_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         let target_id = match self.profile_modal.as_mut() {
             Some(modal) => match modal.begin_revoke_session(&session_id) {
                 Ok(id) => id,
@@ -6081,12 +6118,13 @@ impl LoginApp {
         };
         cx.notify();
 
-        let revoke_user_id = expected_user_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::revoke_user_session(&session, &revoke_user_id, &target_id)
+                    mm.me()
+                        .revoke_session(&target_id)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -6118,10 +6156,10 @@ impl LoginApp {
     }
 
     pub(crate) fn open_user_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         self.post_overlay = None;
         self.forward_modal = None;
         self.search.dropdown_open = false;
@@ -6132,10 +6170,10 @@ impl LoginApp {
             let (prefs_res, user_res, config_res, license_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let prefs = mattermost::fetch_preferences(&session);
-                    let user = mattermost::fetch_current_user(&session);
-                    let config = mattermost::fetch_server_client_config(&session);
-                    let license = mattermost::fetch_client_license(&session);
+                    let prefs = mm.me().preferences().map_err(|e| e.to_string());
+                    let user = mm.me().fetch().map_err(|e| e.to_string());
+                    let config = mm.client_config().map_err(|e| e.to_string());
+                    let license = mm.client_license().map_err(|e| e.to_string());
                     (prefs, user, config, license)
                 })
                 .await;
@@ -6321,7 +6359,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(modal) = self.user_settings_modal.as_mut() else {
@@ -6332,13 +6370,12 @@ impl LoginApp {
         }
         cx.notify();
 
-        let user_id = session.user.id.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::deactivate_account(&session, &user_id) })
+                    .spawn(async move { mm.me().deactivate_account().map_err(|e| e.to_string()) })
                     .await;
 
                 let _ = cx.update(|window, cx| {
@@ -6659,7 +6696,7 @@ impl LoginApp {
 
     fn finalize_settings_save(
         &mut self,
-        session: mattermost::LoginSuccess,
+        _session: mattermost::LoginSuccess,
         pending: settings::PendingSettingsSave,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -6673,16 +6710,18 @@ impl LoginApp {
         if clears_previews {
             self.ensure_active_thread_image_previews(cx);
         }
-        self.spawn_pending_settings_save(session, pending, cx);
+        self.spawn_pending_settings_save(pending, cx);
     }
 
     fn spawn_pending_settings_save(
         &mut self,
-        session: mattermost::LoginSuccess,
         pending: settings::PendingSettingsSave,
         cx: &mut Context<Self>,
     ) {
-        let expected_user_id = session.user.id.clone();
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let expected_user_id = mm.user_id().to_string();
         let pending_for_task = pending.clone();
         cx.spawn(async move |this, cx| {
             enum SaveOutcome {
@@ -6696,28 +6735,28 @@ impl LoginApp {
                 .spawn(async move {
                     match pending_for_task {
                         settings::PendingSettingsSave::Preferences(pref_pending) => {
-                            mattermost::save_preferences(&session, &pref_pending.payload)?;
+                            mm.me()
+                                .save_preferences(&pref_pending.payload)
+                                .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::Preferences)
                         }
                         settings::PendingSettingsSave::Timezone(tz_pending) => {
-                            let updated = mattermost::patch_current_user_timezone(
-                                &session,
-                                &tz_pending.payload,
-                            )?;
+                            let updated = mm
+                                .me()
+                                .patch_timezone(&tz_pending.payload)
+                                .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::Timezone(updated))
                         }
                         settings::PendingSettingsSave::NotifyProps(np_pending) => {
-                            let updated = mattermost::patch_current_user_notify_props(
-                                &session,
-                                &np_pending.updates,
-                            )?;
+                            let updated = mm
+                                .me()
+                                .patch_notify_props(&np_pending.updates)
+                                .map_err(|e| e.to_string())?;
                             let refreshed_status = if np_pending.refresh_own_status {
-                                mattermost::fetch_user_statuses(
-                                    &session,
-                                    std::slice::from_ref(&session.user.id),
-                                )
-                                .ok()
-                                .and_then(|mut statuses| statuses.pop())
+                                mm.users()
+                                    .statuses(&[mm.user_id().to_string()])
+                                    .ok()
+                                    .and_then(|mut statuses| statuses.pop())
                             } else {
                                 None
                             };
@@ -6731,11 +6770,10 @@ impl LoginApp {
                             let updated = settings::execute_email_notifications_save(
                                 pref_payload,
                                 &email_pending.notify_props_save.updates,
-                                |prefs| mattermost::save_preferences(&session, prefs),
-                                |updates| {
-                                    mattermost::patch_current_user_notify_props(&session, updates)
-                                },
-                            )?;
+                                |prefs| mm.me().save_preferences(prefs),
+                                |updates| mm.me().patch_notify_props(updates),
+                            )
+                            .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::NotifyProps(updated, None))
                         }
                     }
@@ -6832,7 +6870,7 @@ impl LoginApp {
     }
 
     pub(crate) fn submit_forward_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(modal) = self.forward_modal.as_mut() else {
@@ -6856,8 +6894,7 @@ impl LoginApp {
             .value()
             .trim()
             .to_string();
-        let permalink =
-            mattermost::post_permalink(&session.server_url, self.current_team_name(), &post_id);
+        let permalink = mm.post_permalink(self.current_team_name(), &post_id);
         let message = if comment.is_empty() {
             permalink
         } else {
@@ -6878,7 +6915,7 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::create_post(&session, &request) })
+                .spawn(async move { mm.posts().create(&request).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
