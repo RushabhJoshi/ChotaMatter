@@ -694,6 +694,155 @@ impl AddServerFormState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerConfirmAction {
+    RemoveServer {
+        server_id: String,
+        server_name: String,
+    },
+    ClearServerData {
+        server_id: String,
+        server_name: String,
+    },
+    ClearAllData,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EditServerFormState {
+    pub is_modal_open: bool,
+    pub editing_server_id: Option<String>,
+    pub original_url: String,
+    pub url_text: String,
+    pub name_text: String,
+    pub name_manually_edited: bool,
+    pub is_validating: bool,
+    pub validation_generation: u64,
+    pub validation: Option<UrlValidationResult>,
+}
+
+impl EditServerFormState {
+    pub fn reset_fields(&mut self) {
+        self.editing_server_id = None;
+        self.original_url.clear();
+        self.url_text.clear();
+        self.name_text.clear();
+        self.name_manually_edited = false;
+        self.is_validating = false;
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.validation = None;
+    }
+
+    pub fn open_for_server(&mut self, server: &ServerConfigEntry) {
+        self.reset_fields();
+        self.is_modal_open = true;
+        self.editing_server_id = Some(server.id.clone());
+        self.original_url = server.url.clone();
+        self.url_text = server.url.clone();
+        self.name_text = server.name.clone();
+        self.name_manually_edited = !server.name.trim().is_empty();
+    }
+
+    pub fn close_modal(&mut self) {
+        self.is_modal_open = false;
+        self.reset_fields();
+    }
+
+    pub fn is_url_unchanged(&self) -> bool {
+        normalize_server_url(&self.url_text) == normalize_server_url(&self.original_url)
+    }
+
+    pub fn on_url_changed(&mut self, new_url: String) -> Option<u64> {
+        self.url_text = new_url;
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        if self.url_text.trim().is_empty() || self.is_url_unchanged() {
+            self.is_validating = false;
+            self.validation = None;
+            None
+        } else {
+            self.is_validating = true;
+            Some(self.validation_generation)
+        }
+    }
+
+    pub fn on_name_changed(&mut self, new_name: String) {
+        self.name_manually_edited = !new_name.trim().is_empty();
+        self.name_text = new_name;
+    }
+
+    pub fn apply_validation_result(
+        &mut self,
+        generation: u64,
+        result: UrlValidationResult,
+    ) -> bool {
+        if generation != self.validation_generation {
+            return false;
+        }
+        self.is_validating = false;
+        if !self.name_manually_edited
+            && let Some(suggested) = result.suggested_name.as_ref()
+        {
+            self.name_text = suggested.clone();
+        }
+        self.validation = Some(result);
+        true
+    }
+
+    pub fn can_save(&self) -> bool {
+        if self.is_validating || self.editing_server_id.is_none() {
+            return false;
+        }
+        if self.is_url_unchanged() {
+            return !self.original_url.is_empty();
+        }
+        self.validation
+            .as_ref()
+            .is_some_and(UrlValidationResult::is_connectable)
+    }
+
+    pub fn commit_edit(
+        &mut self,
+        registry: &mut ServerRegistry,
+        cred_store: &dyn CredentialStore,
+        config_path: Option<&Path>,
+    ) -> Result<(String, EditServerOutcome), String> {
+        let Some(server_id) = self.editing_server_id.clone() else {
+            return Err("No server selected for editing.".to_string());
+        };
+
+        let target_url = if self.is_url_unchanged() {
+            self.original_url.clone()
+        } else {
+            let Some(validation) = self.validation.as_ref() else {
+                return Err("Validate the server URL first.".to_string());
+            };
+            if !validation.is_connectable() {
+                return Err(validation.message.clone());
+            }
+            let Some(validated_url) = validation.validated_url.as_ref() else {
+                return Err("Missing validated server URL.".to_string());
+            };
+            validated_url.clone()
+        };
+
+        let name = if !self.name_text.trim().is_empty() {
+            self.name_text.trim().to_string()
+        } else if let Some(suggested) = self
+            .validation
+            .as_ref()
+            .and_then(|v| v.suggested_name.as_ref())
+        {
+            suggested.clone()
+        } else {
+            derive_server_name_from_url(&target_url)
+        };
+
+        let outcome =
+            registry.edit_server(&server_id, name, target_url, cred_store, config_path)?;
+        self.close_modal();
+        Ok((server_id, outcome))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfigEntry {
     pub id: String,
@@ -891,6 +1040,17 @@ pub struct ServerNavigationState {
     pub composer_drafts: HashMap<String, crate::composer::ComposerDraft>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditServerOutcome {
+    pub url_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveServerOutcome {
+    pub removed_was_active: bool,
+    pub next_active_server_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerRegistry {
     servers: Vec<ServerConfigEntry>,
@@ -1043,6 +1203,10 @@ impl ServerRegistry {
         self.servers.get(index).map(|s| s.id.as_str())
     }
 
+    pub fn server_by_id(&self, server_id: &str) -> Option<&ServerConfigEntry> {
+        self.servers.iter().find(|s| s.id == server_id)
+    }
+
     pub fn switcher_rows(&self) -> Vec<ServerSwitcherRow> {
         self.servers
             .iter()
@@ -1067,6 +1231,110 @@ impl ServerRegistry {
 
     pub fn clear_navigation_state(&mut self, server_id: &str) {
         self.navigation_states.remove(server_id);
+    }
+
+    pub fn edit_server(
+        &mut self,
+        server_id: &str,
+        new_name: impl Into<String>,
+        new_url: impl Into<String>,
+        cred_store: &dyn CredentialStore,
+        config_path: Option<&Path>,
+    ) -> Result<EditServerOutcome, String> {
+        let Some(server) = self.servers.iter_mut().find(|s| s.id == server_id) else {
+            return Err(format!("Unknown server id: {server_id}"));
+        };
+        let normalized_url = normalize_server_url(&new_url.into());
+        let trimmed_name = new_name.into().trim().to_string();
+        let name = if trimmed_name.is_empty() {
+            derive_server_name_from_url(&normalized_url)
+        } else {
+            trimmed_name
+        };
+
+        let url_changed = server.url != normalized_url;
+        server.name = name;
+        server.url = normalized_url;
+
+        if url_changed {
+            cred_store.clear_server_session(server_id)?;
+            self.navigation_states.remove(server_id);
+        }
+
+        if let Some(path) = config_path {
+            self.save_to_path(path)?;
+        }
+
+        Ok(EditServerOutcome { url_changed })
+    }
+
+    pub fn remove_server(
+        &mut self,
+        server_id: &str,
+        cred_store: &dyn CredentialStore,
+        config_path: Option<&Path>,
+    ) -> Result<RemoveServerOutcome, String> {
+        let Some(remove_idx) = self.servers.iter().position(|s| s.id == server_id) else {
+            return Err(format!("Unknown server id: {server_id}"));
+        };
+
+        let active_id = self
+            .servers
+            .get(self.last_active_server)
+            .map(|s| s.id.clone());
+        let removed_was_active = active_id.as_deref() == Some(server_id);
+
+        cred_store.clear_server_session(server_id)?;
+        self.navigation_states.remove(server_id);
+
+        self.servers.remove(remove_idx);
+        for (idx, srv) in self.servers.iter_mut().enumerate() {
+            srv.order = idx;
+        }
+
+        if self.servers.is_empty() {
+            self.last_active_server = 0;
+        } else if removed_was_active {
+            self.last_active_server = remove_idx.min(self.servers.len() - 1);
+        } else if let Some(active_id) = active_id
+            && let Some(new_active_idx) = self.servers.iter().position(|s| s.id == active_id)
+        {
+            self.last_active_server = new_active_idx;
+        } else {
+            self.last_active_server = 0;
+        }
+
+        if let Some(path) = config_path {
+            self.save_to_path(path)?;
+        }
+
+        let next_active_server_id = self.active_server().map(|s| s.id.clone());
+        Ok(RemoveServerOutcome {
+            removed_was_active,
+            next_active_server_id,
+        })
+    }
+
+    pub fn clear_server_data(
+        &mut self,
+        server_id: &str,
+        cred_store: &dyn CredentialStore,
+    ) -> Result<(), String> {
+        if !self.servers.iter().any(|s| s.id == server_id) {
+            return Err(format!("Unknown server id: {server_id}"));
+        }
+        cred_store.clear_server_session(server_id)?;
+        self.navigation_states.remove(server_id);
+        Ok(())
+    }
+
+    pub fn clear_all_data(&mut self, cred_store: &dyn CredentialStore) -> Result<(), String> {
+        for server in &self.servers {
+            cred_store.clear_server_session(&server.id)?;
+        }
+        cred_store.clear_legacy_session()?;
+        self.navigation_states.clear();
+        Ok(())
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
@@ -1272,7 +1540,7 @@ pub(crate) fn render_server_switcher_dropdown(
                 div()
                     .id("server-switcher-menu")
                     .v_flex()
-                    .w(px(280.))
+                    .w(px(320.))
                     .p_1p5()
                     .gap_1()
                     .rounded(cx.theme().radius_lg)
@@ -1307,8 +1575,10 @@ pub(crate) fn render_server_switcher_dropdown(
                             ),
                         )
                     })
-                    .children(rows.into_iter().enumerate().map(|(idx, row)| {
+                    .children(rows.iter().cloned().enumerate().map(|(idx, row)| {
                         let server_id = row.id.clone();
+                        let edit_server_id = row.id.clone();
+                        let remove_server_id = row.id.clone();
                         let drag_server_id = row.id.clone();
                         let drag_over_server_id = row.id.clone();
                         let drop_target_id = row.id.clone();
@@ -1325,7 +1595,7 @@ pub(crate) fn render_server_switcher_dropdown(
                             .h_flex()
                             .w_full()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .px_2()
                             .py_1p5()
                             .rounded(cx.theme().radius)
@@ -1383,6 +1653,37 @@ pub(crate) fn render_server_switcher_dropdown(
                                     )
                                     .child(Label::new(row.url).text_xs().text_color(muted)),
                             )
+                            .child(
+                                Button::new(SharedString::from(format!("edit-server-{}", row.id)))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Edit")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.server_switcher.close();
+                                        this.open_edit_server_modal(&edit_server_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "remove-server-{}",
+                                    row.id
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("Remove")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.server_switcher.close();
+                                        this.prompt_remove_server(&remove_server_id, cx);
+                                    },
+                                )),
+                            )
                             .when_some(row.shortcut_number, |this, num| {
                                 this.child(
                                     div()
@@ -1422,7 +1723,34 @@ pub(crate) fn render_server_switcher_dropdown(
                                     .font_medium()
                                     .text_color(fg),
                             ),
-                    ),
+                    )
+                    .when(!rows.is_empty(), |this| {
+                        let danger = cx.theme().danger;
+                        this.child(
+                            div()
+                                .id("server-switcher-clear-all-data")
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(cx.theme().radius)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.server_switcher.close();
+                                    this.prompt_clear_all_data(cx);
+                                }))
+                                .child(icon(AssetIconName::X, 14., danger, cx))
+                                .child(
+                                    Label::new("Clear All Data")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(danger),
+                                ),
+                        )
+                    }),
             ),
         )
 }
@@ -1596,6 +1924,254 @@ pub(crate) fn render_add_server_modal(
             }),
         )
         .child(render_add_server_card(app, true, cx))
+}
+
+pub(crate) fn render_edit_server_modal(
+    app: &LoginApp,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let form = &app.edit_server_form;
+    let can_save = form.can_save();
+    let is_validating = form.is_validating;
+    let validation = form.validation.as_ref();
+
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
+    let info = cx.theme().primary;
+
+    div()
+        .id("edit-server-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui_kit::hsla(0., 0., 0., 0.5))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_edit_server_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("edit-server-modal-card")
+                .v_flex()
+                .w(px(440.))
+                .p_6()
+                .gap_4()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(Label::new("Edit Server").text_xl().font_semibold())
+                                .child(
+                                    Label::new("Update the server display name or URL.")
+                                        .text_sm()
+                                        .text_color(muted),
+                                ),
+                        )
+                        .child(
+                            Button::new("close-edit-server-modal")
+                                .ghost()
+                                .xsmall()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_edit_server_modal(cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(Label::new("Server URL").text_sm().font_medium())
+                        .child(Input::new(&app.edit_server_url_input))
+                        .when(is_validating, |this| {
+                            this.child(
+                                Label::new("Checking server connection...")
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                        })
+                        .when(!is_validating, |this| {
+                            this.when_some(validation, |this, res| {
+                                let status_color = if res.is_error() {
+                                    danger
+                                } else if res.is_warning() {
+                                    warning
+                                } else if res.is_info() {
+                                    info
+                                } else {
+                                    gpui_kit::hsla(142. / 360., 0.71, 0.40, 1.0)
+                                };
+                                let text = if res.message.is_empty() {
+                                    res.validated_url
+                                        .as_deref()
+                                        .map(|u| format!("Connected to {u}"))
+                                        .unwrap_or_else(|| "Server is reachable.".to_string())
+                                } else {
+                                    res.message.clone()
+                                };
+                                this.child(Label::new(text).text_xs().text_color(status_color))
+                            })
+                        })
+                        .when(!form.is_url_unchanged(), |this| {
+                            this.child(
+                                Label::new(
+                                    "Changing the URL will sign you out and clear cached data for this server.",
+                                )
+                                .text_xs()
+                                .text_color(warning),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(Label::new("Server Display Name").text_sm().font_medium())
+                        .child(Input::new(&app.edit_server_name_input)),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Button::new("edit-server-clear-data")
+                                .danger()
+                                .label("Clear Data")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prompt_clear_server_data(cx);
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("cancel-edit-server")
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_edit_server_modal(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("save-edit-server")
+                                        .primary()
+                                        .label("Save")
+                                        .disabled(!can_save)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_edit_server_form(window, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+}
+
+pub(crate) fn render_server_confirm_modal(
+    _app: &LoginApp,
+    action: &ServerConfirmAction,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let muted = cx.theme().muted_foreground;
+
+    let (title, body, confirm_label) = match action {
+        ServerConfirmAction::RemoveServer { server_name, .. } => (
+            "Remove Server".to_string(),
+            format!(
+                "Remove \"{server_name}\"? This will sign you out of this server and remove it from your server list."
+            ),
+            "Remove",
+        ),
+        ServerConfirmAction::ClearServerData { server_name, .. } => (
+            "Clear Server Data".to_string(),
+            format!(
+                "Clear data for \"{server_name}\"? This will sign you out and clear cached data for this server."
+            ),
+            "Clear Data",
+        ),
+        ServerConfirmAction::ClearAllData => (
+            "Clear All Data".to_string(),
+            "Clear all data? This will sign you out of all servers and clear all cached data while keeping your server list."
+                .to_string(),
+            "Clear All Data",
+        ),
+    };
+
+    div()
+        .id("server-confirm-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui_kit::hsla(0., 0., 0., 0.5))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_server_confirm_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("server-confirm-modal-card")
+                .v_flex()
+                .w(px(400.))
+                .p_6()
+                .gap_4()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(Label::new(title).text_lg().font_semibold())
+                .child(Label::new(body).text_sm().text_color(muted))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-server-confirm")
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_server_confirm_modal(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("execute-server-confirm")
+                                .danger()
+                                .label(confirm_label)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_server_confirm_action(window, cx);
+                                })),
+                        ),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -2371,5 +2947,366 @@ mod tests {
         assert_eq!(switcher.selected_index, None);
 
         let _ = id2;
+    }
+
+    #[test]
+    fn edit_server_rename_preserves_session_and_url_change_clears_it() {
+        let path = temp_config_path("edit_server");
+        let store = InMemoryCredentialStore::default();
+
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Alpha", "https://alpha.example.com");
+        registry.save_to_path(&path).expect("save initial config");
+        store
+            .save_server_session(&id1, "https://alpha.example.com", "tok-alpha")
+            .expect("save token");
+        registry.save_navigation_state(
+            &id1,
+            ServerNavigationState {
+                active_team_id: Some("team-1".to_string()),
+                selected_channel_id: Some("chan-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // 1. Rename only: URL unchanged (even with trailing slash difference) -> preserves token & nav state
+        let rename_outcome = registry
+            .edit_server(
+                &id1,
+                "Alpha Renamed",
+                "https://alpha.example.com/",
+                &store,
+                Some(&path),
+            )
+            .expect("rename server");
+        assert!(!rename_outcome.url_changed);
+        assert_eq!(registry.servers()[0].name, "Alpha Renamed");
+        assert_eq!(registry.servers()[0].url, "https://alpha.example.com");
+        assert_eq!(
+            store
+                .load_server_session(&id1)
+                .expect("load")
+                .expect("token preserved")
+                .token,
+            "tok-alpha"
+        );
+        assert!(registry.take_navigation_state(&id1).is_some());
+
+        // Re-seed nav state before URL change test
+        registry.save_navigation_state(
+            &id1,
+            ServerNavigationState {
+                active_team_id: Some("team-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // 2. URL change -> clears token & nav state, updates config.json
+        let url_outcome = registry
+            .edit_server(
+                &id1,
+                "Alpha Moved",
+                "https://alpha-new.example.com/",
+                &store,
+                Some(&path),
+            )
+            .expect("change server url");
+        assert!(url_outcome.url_changed);
+        assert_eq!(registry.servers()[0].name, "Alpha Moved");
+        assert_eq!(registry.servers()[0].url, "https://alpha-new.example.com");
+        assert_eq!(store.load_server_session(&id1).expect("load"), None);
+        assert!(registry.take_navigation_state(&id1).is_none());
+
+        let reloaded = ServerRegistry::load_from_path(&path)
+            .expect("reload")
+            .expect("exists");
+        assert_eq!(reloaded.servers()[0].name, "Alpha Moved");
+        assert_eq!(reloaded.servers()[0].url, "https://alpha-new.example.com");
+
+        // 3. Unknown server id returns Err
+        assert!(
+            registry
+                .edit_server("missing", "X", "https://x.example.com", &store, Some(&path))
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_server_clears_session_and_falls_back_for_middle_first_last_and_empty() {
+        let path = temp_config_path("remove_server");
+        let store = InMemoryCredentialStore::default();
+
+        let mut registry = ServerRegistry::default();
+        let id_a = registry.add_server("Alpha", "https://a.example.com");
+        let id_b = registry.add_server("Beta", "https://b.example.com");
+        let id_c = registry.add_server("Gamma", "https://c.example.com");
+        for (id, url) in [
+            (&id_a, "https://a.example.com"),
+            (&id_b, "https://b.example.com"),
+            (&id_c, "https://c.example.com"),
+        ] {
+            store
+                .save_server_session(id, url, &format!("tok-{id}"))
+                .expect("save token");
+            registry.save_navigation_state(
+                id,
+                ServerNavigationState {
+                    active_team_id: Some(format!("team-{id}")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1. Remove middle active server (Beta at index 1) -> falls back to Gamma (now index 1)
+        registry.set_last_active_server(1);
+        let res_mid = registry
+            .remove_server(&id_b, &store, Some(&path))
+            .expect("remove middle");
+        assert!(res_mid.removed_was_active);
+        assert_eq!(
+            res_mid.next_active_server_id.as_deref(),
+            Some(id_c.as_str())
+        );
+        assert_eq!(registry.last_active_server(), 1);
+        assert_eq!(
+            registry.active_server().map(|s| s.id.as_str()),
+            Some(id_c.as_str())
+        );
+        assert_eq!(store.load_server_session(&id_b).expect("load"), None);
+        assert!(registry.take_navigation_state(&id_b).is_none());
+        assert_eq!(
+            registry
+                .servers()
+                .iter()
+                .map(|s| s.order)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+
+        // 2. Remove inactive server (Alpha at index 0 while Gamma at 1 is active) -> Gamma stays active at index 0
+        let res_inactive = registry
+            .remove_server(&id_a, &store, Some(&path))
+            .expect("remove inactive");
+        assert!(!res_inactive.removed_was_active);
+        assert_eq!(
+            res_inactive.next_active_server_id.as_deref(),
+            Some(id_c.as_str())
+        );
+        assert_eq!(registry.last_active_server(), 0);
+        assert_eq!(
+            registry.active_server().map(|s| s.id.as_str()),
+            Some(id_c.as_str())
+        );
+
+        // Add Delta so we have [Gamma, Delta]
+        let id_d = registry.add_server("Delta", "https://d.example.com");
+
+        // 3. Remove first active server (Gamma at index 0) -> falls back to Delta
+        registry.set_last_active_server(0);
+        let res_first = registry
+            .remove_server(&id_c, &store, Some(&path))
+            .expect("remove first");
+        assert!(res_first.removed_was_active);
+        assert_eq!(
+            res_first.next_active_server_id.as_deref(),
+            Some(id_d.as_str())
+        );
+        assert_eq!(registry.last_active_server(), 0);
+
+        // Add Echo so we have [Delta, Echo], make Echo (last, index 1) active and remove it -> falls back to Delta (0)
+        let id_e = registry.add_server("Echo", "https://e.example.com");
+        registry.set_last_active_server(1);
+        let res_last = registry
+            .remove_server(&id_e, &store, Some(&path))
+            .expect("remove last");
+        assert!(res_last.removed_was_active);
+        assert_eq!(
+            res_last.next_active_server_id.as_deref(),
+            Some(id_d.as_str())
+        );
+        assert_eq!(registry.last_active_server(), 0);
+
+        // 4. Remove the final remaining server (Delta) -> None remaining
+        let res_final = registry
+            .remove_server(&id_d, &store, Some(&path))
+            .expect("remove final");
+        assert!(res_final.removed_was_active);
+        assert_eq!(res_final.next_active_server_id, None);
+        assert!(registry.is_empty());
+        assert_eq!(registry.last_active_server(), 0);
+
+        let reloaded = ServerRegistry::load_from_path(&path)
+            .expect("reload")
+            .expect("exists");
+        assert!(reloaded.is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clear_server_data_and_clear_all_data_wipe_tokens_and_cache_preserving_config() {
+        let path = temp_config_path("clear_data");
+        let store = InMemoryCredentialStore::default();
+        store.set_legacy_session("https://legacy.example.com", "tok-legacy");
+
+        let mut registry = ServerRegistry::default();
+        let id_a = registry.add_server("Alpha", "https://a.example.com");
+        let id_b = registry.add_server("Beta", "https://b.example.com");
+        registry.set_last_active_server(1);
+        registry.save_to_path(&path).expect("save config");
+
+        store
+            .save_server_session(&id_a, "https://a.example.com", "tok-a")
+            .expect("save a");
+        store
+            .save_server_session(&id_b, "https://b.example.com", "tok-b")
+            .expect("save b");
+        registry.save_navigation_state(
+            &id_a,
+            ServerNavigationState {
+                active_team_id: Some("team-a".to_string()),
+                ..Default::default()
+            },
+        );
+        registry.save_navigation_state(
+            &id_b,
+            ServerNavigationState {
+                active_team_id: Some("team-b".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // 1. Clear Data for Alpha only
+        registry
+            .clear_server_data(&id_a, &store)
+            .expect("clear Alpha data");
+        assert_eq!(store.load_server_session(&id_a).expect("load a"), None);
+        assert!(registry.take_navigation_state(&id_a).is_none());
+        assert_eq!(
+            store
+                .load_server_session(&id_b)
+                .expect("load b")
+                .expect("b preserved")
+                .token,
+            "tok-b"
+        );
+        assert!(registry.take_navigation_state(&id_b).is_some());
+
+        // Re-seed Alpha & Beta before Clear All Data
+        store
+            .save_server_session(&id_a, "https://a.example.com", "tok-a")
+            .expect("re-save a");
+        registry.save_navigation_state(
+            &id_b,
+            ServerNavigationState {
+                active_team_id: Some("team-b".to_string()),
+                ..Default::default()
+            },
+        );
+
+        // 2. Clear All Data
+        registry.clear_all_data(&store).expect("clear all data");
+        assert_eq!(store.load_server_session(&id_a).expect("load a"), None);
+        assert_eq!(store.load_server_session(&id_b).expect("load b"), None);
+        assert_eq!(store.load_legacy_session().expect("load legacy"), None);
+        assert!(registry.take_navigation_state(&id_b).is_none());
+
+        // config.json server list and active index are preserved
+        let reloaded = ServerRegistry::load_from_path(&path)
+            .expect("reload")
+            .expect("exists");
+        assert_eq!(reloaded.servers().len(), 2);
+        assert_eq!(reloaded.servers()[0].id, id_a);
+        assert_eq!(reloaded.servers()[1].id, id_b);
+        assert_eq!(reloaded.last_active_server(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_server_form_supports_rename_without_probe_and_validates_url_change() {
+        let path = temp_config_path("edit_form");
+        let store = InMemoryCredentialStore::default();
+
+        let mut registry = ServerRegistry::default();
+        let id1 = registry.add_server("Alpha", "https://alpha.example.com");
+        let _id2 = registry.add_server("Beta", "https://beta.example.com");
+        registry.save_to_path(&path).expect("save");
+        store
+            .save_server_session(&id1, "https://alpha.example.com", "tok-alpha")
+            .expect("save token");
+
+        let mut form = EditServerFormState::default();
+        form.open_for_server(&registry.servers()[0]);
+        assert!(form.is_modal_open);
+        assert!(form.can_save());
+
+        // 1. Rename only -> no probe needed, preserves token
+        form.on_name_changed("Alpha Team".to_string());
+        assert_eq!(
+            form.on_url_changed("https://alpha.example.com/".to_string()),
+            None
+        );
+        assert!(form.can_save());
+        let (edited_id, rename_outcome) = form
+            .commit_edit(&mut registry, &store, Some(&path))
+            .expect("commit rename");
+        assert_eq!(edited_id, id1);
+        assert!(!rename_outcome.url_changed);
+        assert!(!form.is_modal_open);
+        assert_eq!(registry.servers()[0].name, "Alpha Team");
+        assert!(store.load_server_session(&id1).expect("load").is_some());
+
+        // 2. Change URL -> requires validation, excludes self from duplicate check, rejects Beta's URL
+        form.open_for_server(&registry.servers()[0]);
+        let gen1 = form
+            .on_url_changed("https://beta.example.com".to_string())
+            .expect("should trigger validation");
+        assert!(!form.can_save());
+        let probe = FakeServerProbe::default()
+            .with_ok(
+                "https://beta.example.com",
+                "Beta",
+                "https://beta.example.com",
+                "10.1.0",
+            )
+            .with_ok(
+                "https://alpha-v2.example.com",
+                "Alpha V2",
+                "https://alpha-v2.example.com",
+                "10.2.0",
+            );
+        let dup_res = validate_server_url(
+            "https://beta.example.com",
+            &registry,
+            form.editing_server_id.as_deref(),
+            &probe,
+        );
+        assert_eq!(dup_res.status, UrlValidationStatus::UrlExists);
+        assert!(form.apply_validation_result(gen1, dup_res));
+        assert!(!form.can_save());
+
+        // 3. Valid new URL -> connectable, clears token on commit
+        let gen2 = form
+            .on_url_changed("https://alpha-v2.example.com".to_string())
+            .expect("should trigger validation");
+        let ok_res = validate_server_url(
+            "https://alpha-v2.example.com",
+            &registry,
+            form.editing_server_id.as_deref(),
+            &probe,
+        );
+        assert_eq!(ok_res.status, UrlValidationStatus::Ok);
+        assert!(form.apply_validation_result(gen2, ok_res));
+        assert!(form.can_save());
+        let (_edited_id, url_outcome) = form
+            .commit_edit(&mut registry, &store, Some(&path))
+            .expect("commit url change");
+        assert!(url_outcome.url_changed);
+        assert_eq!(registry.servers()[0].url, "https://alpha-v2.example.com");
+        assert_eq!(store.load_server_session(&id1).expect("load"), None);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
