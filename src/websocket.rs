@@ -131,7 +131,7 @@ fn run_websocket_loop(
                                     | WebSocketEvent::PreferencesDeleted(_)
                                     | WebSocketEvent::PostEdited(_)
                                     | WebSocketEvent::PostDeleted(_)
-                                    | WebSocketEvent::ChannelViewed { .. }
+                                    | WebSocketEvent::ChannelViewed
                                     | WebSocketEvent::MultipleChannelsViewed
                                     | WebSocketEvent::ChannelMemberUpdated) => {
                                         if tx.send(ev).is_err() {
@@ -196,24 +196,16 @@ pub struct PostedEvent {
 
 #[derive(Debug, Clone)]
 pub enum WebSocketEvent {
-    Hello {
-        connection_id: String,
-    },
+    Hello { connection_id: String },
     Posted(PostedEvent),
-    StatusChange {
-        user_id: String,
-        status: String,
-    },
+    StatusChange { user_id: String, status: String },
     UserUpdated(MattermostUser),
     PreferenceChanged(Preference),
     PreferencesChanged(Vec<Preference>),
     PreferencesDeleted(Vec<Preference>),
     PostEdited(Post),
     PostDeleted(Post),
-    ChannelViewed {
-        #[allow(dead_code)]
-        channel_id: String,
-    },
+    ChannelViewed,
     MultipleChannelsViewed,
     ChannelMemberUpdated,
     Other,
@@ -298,7 +290,7 @@ struct RawPostEventData {
     post: String,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 struct RawChannelViewedData {
     #[serde(default)]
     channel_id: String,
@@ -405,11 +397,12 @@ pub fn parse_websocket_message(raw: &str) -> Result<Option<ParsedWebSocketMessag
             WebSocketEvent::PostDeleted(parse_post_event_data("post_deleted", envelope.data)?)
         }
         "channel_viewed" => {
-            let viewed: RawChannelViewedData =
-                serde_json::from_value(envelope.data).unwrap_or_default();
-            WebSocketEvent::ChannelViewed {
-                channel_id: viewed.channel_id,
+            let viewed: RawChannelViewedData = serde_json::from_value(envelope.data)
+                .map_err(|err| format!("Invalid channel_viewed payload: {err}"))?;
+            if viewed.channel_id.is_empty() {
+                return Err("Invalid channel_viewed payload: missing channel_id".into());
             }
+            WebSocketEvent::ChannelViewed
         }
         "multiple_channels_viewed" => WebSocketEvent::MultipleChannelsViewed,
         "channel_member_updated" => WebSocketEvent::ChannelMemberUpdated,
@@ -845,10 +838,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(matches!(
-            viewed.event,
-            WebSocketEvent::ChannelViewed { ref channel_id } if channel_id == "c1"
-        ));
+        assert!(matches!(viewed.event, WebSocketEvent::ChannelViewed));
+
+        let malformed_viewed =
+            parse_websocket_message(r#"{"event":"channel_viewed","seq":40,"data":{}}"#);
+        assert!(malformed_viewed.is_err());
 
         let multi_viewed = parse_websocket_message(
             r#"{"event":"multiple_channels_viewed","seq":41,"data":{"channel_times":{"c1":100,"c2":200}}}"#,

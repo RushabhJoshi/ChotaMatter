@@ -719,7 +719,7 @@ impl LoginApp {
                     cx,
                 ),
             websocket::WebSocketEvent::Hello { .. }
-            | websocket::WebSocketEvent::ChannelViewed { .. }
+            | websocket::WebSocketEvent::ChannelViewed
             | websocket::WebSocketEvent::MultipleChannelsViewed
             | websocket::WebSocketEvent::ChannelMemberUpdated => {
                 if let Some(active_id) = self.server_registry.active_server().map(|s| s.id.clone())
@@ -1233,7 +1233,7 @@ impl LoginApp {
     ) {
         match event {
             websocket::WebSocketEvent::Hello { .. }
-            | websocket::WebSocketEvent::ChannelViewed { .. }
+            | websocket::WebSocketEvent::ChannelViewed
             | websocket::WebSocketEvent::MultipleChannelsViewed
             | websocket::WebSocketEvent::ChannelMemberUpdated => {
                 self.schedule_teams_unread_sync(server_id.to_string(), cx);
@@ -1462,7 +1462,6 @@ impl LoginApp {
         }
 
         let registry_snapshot = self.server_registry.clone();
-        let exclude_server_id = self.add_server_form.editing_server_id.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1487,12 +1486,7 @@ impl LoginApp {
                     .background_executor()
                     .spawn(async move {
                         let probe = mattermost::UreqServerProbe;
-                        servers::validate_server_url(
-                            &url,
-                            &registry_snapshot,
-                            exclude_server_id.as_deref(),
-                            &probe,
-                        )
+                        servers::validate_server_url(&url, &registry_snapshot, None, &probe)
                     })
                     .await;
 
@@ -1576,20 +1570,16 @@ impl LoginApp {
                             .set_remote_info(&server_id, updated_info.clone());
                         if reconciled && let Some(new_url) = updated_url {
                             let path = this.server_config_path.as_deref();
-                            let current_name = this
-                                .server_registry
-                                .switcher_rows()
-                                .into_iter()
-                                .find(|r| r.id == server_id)
-                                .map(|r| r.name)
-                                .unwrap_or_default();
-                            let _ = this.server_registry.update_server(
+                            if let Err(err) = this.server_registry.reconcile_server_url(
                                 &server_id,
-                                current_name,
                                 new_url.clone(),
-                                Some(updated_info),
+                                updated_info,
                                 path,
-                            );
+                            ) {
+                                eprintln!(
+                                    "Warning: failed to apply reconciled server URL for {server_id}: {err}"
+                                );
+                            }
                             if this
                                 .server_registry
                                 .active_server()
@@ -1613,7 +1603,7 @@ impl LoginApp {
         cx.notify();
     }
 
-    pub(crate) fn commit_add_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn capture_active_navigation_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.is_some()
             && let Some(prev_id) = self.server_registry.active_server().map(|s| s.id.clone())
         {
@@ -1626,15 +1616,11 @@ impl LoginApp {
             };
             self.server_registry.save_navigation_state(&prev_id, nav);
         }
+    }
 
-        let was_editing = self.add_server_form.editing_server_id.clone();
-        let prev_url = was_editing.as_ref().and_then(|id| {
-            self.server_registry
-                .switcher_rows()
-                .into_iter()
-                .find(|r| &r.id == id)
-                .map(|r| r.url)
-        });
+    pub(crate) fn commit_add_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_active_navigation_state(window, cx);
+
         let config_path = self.server_config_path.clone();
         match self
             .add_server_form
@@ -1648,7 +1634,6 @@ impl LoginApp {
                     .find(|r| r.id == saved_id)
                     .map(|r| r.url)
                     .unwrap_or_default();
-                let url_changed = prev_url.as_deref() != Some(new_url.as_str());
 
                 self.add_server_syncing_name = true;
                 self.add_server_url_input.update(cx, |state, cx| {
@@ -1658,21 +1643,6 @@ impl LoginApp {
                     state.set_value("", window, cx);
                 });
                 self.add_server_syncing_name = false;
-
-                if was_editing.is_some() && !url_changed {
-                    cx.notify();
-                    return;
-                }
-
-                if was_editing.is_some() && url_changed {
-                    let clear_id = saved_id.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            use servers::CredentialStore as _;
-                            let _ = servers::KeyringCredentialStore.clear_server_session(&clear_id);
-                        })
-                        .detach();
-                }
 
                 self.session = None;
                 self.pending_server_nav = None;
@@ -1825,7 +1795,9 @@ impl LoginApp {
         let Some(server) = self.server_registry.server_by_id(server_id).cloned() else {
             return;
         };
-        self.edit_server_form.open_for_server(&server);
+        let remote_info = self.server_registry.remote_info(server_id).cloned();
+        self.edit_server_form
+            .open_for_server(&server, remote_info.as_ref());
         self.edit_server_syncing_name = true;
         self.edit_server_url_input.update(cx, |state, cx| {
             state.set_value(server.url, window, cx);
@@ -5285,18 +5257,7 @@ impl LoginApp {
         let prev_active = self.server_registry.active_server().map(|s| s.id.clone());
         let prev_crt = self.display_settings().collapsed_reply_threads;
         let prev_own_status = self.own_status.clone();
-        if self.session.is_some()
-            && let Some(prev_id) = prev_active.as_ref()
-        {
-            self.sync_composer_drafts(window, cx);
-            let nav = servers::ServerNavigationState {
-                active_team_id: self.active_team_id.clone(),
-                selected_channel_id: self.selected_channel_id.clone(),
-                active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
-                composer_drafts: self.composer_drafts.clone(),
-            };
-            self.server_registry.save_navigation_state(prev_id, nav);
-        }
+        self.capture_active_navigation_state(window, cx);
 
         if let Some(path) = self.server_config_path.as_deref() {
             if let Err(err) = self.server_registry.switch_server(&server_id, path) {

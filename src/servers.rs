@@ -205,6 +205,22 @@ pub struct ServerRemoteInfo {
     pub report_a_problem_link: String,
 }
 
+impl ServerRemoteInfo {
+    /// Returns a non-blocking warning message when the server reports a version strictly below `9.4.0`.
+    pub fn version_warning(&self) -> Option<String> {
+        version_warning_for_server_version(&self.server_version)
+    }
+}
+
+fn version_warning_for_server_version(ver: &str) -> Option<String> {
+    if is_server_version_compatible(Some(ver)) {
+        return None;
+    }
+    Some(format!(
+        "Incompatible server version ({ver}): ChotaMatter requires Mattermost Server 9.4.0 or later. You can still save this server, but it will be blocked until upgraded."
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeError {
     BasicAuthRequired,
@@ -277,12 +293,7 @@ impl UrlValidationResult {
             return None;
         }
         let ver = self.server_version.as_deref()?;
-        if is_server_version_compatible(Some(ver)) {
-            return None;
-        }
-        Some(format!(
-            "Incompatible server version ({ver}): ChotaMatter requires Mattermost Server 9.4.0 or later. You can still save this server, but it will be blocked until upgraded."
-        ))
+        version_warning_for_server_version(ver)
     }
 }
 
@@ -657,7 +668,6 @@ pub fn validate_server_url(
 #[derive(Debug, Clone, Default)]
 pub struct AddServerFormState {
     pub is_modal_open: bool,
-    pub editing_server_id: Option<String>,
     pub url_text: String,
     pub name_text: String,
     pub name_manually_edited: bool,
@@ -668,7 +678,6 @@ pub struct AddServerFormState {
 
 impl AddServerFormState {
     pub fn reset_fields(&mut self) {
-        self.editing_server_id = None;
         self.url_text.clear();
         self.name_text.clear();
         self.name_manually_edited = false;
@@ -679,16 +688,6 @@ impl AddServerFormState {
 
     pub fn open_modal(&mut self) {
         self.reset_fields();
-        self.is_modal_open = true;
-    }
-
-    #[cfg(test)]
-    pub fn open_edit_modal(&mut self, server_id: String, name: String, url: String) {
-        self.reset_fields();
-        self.editing_server_id = Some(server_id);
-        self.name_manually_edited = !name.trim().is_empty();
-        self.name_text = name;
-        self.url_text = url;
         self.is_modal_open = true;
     }
 
@@ -736,9 +735,6 @@ impl AddServerFormState {
         if self.is_validating {
             return false;
         }
-        if self.editing_server_id.is_some() && self.validation.is_none() {
-            return !self.url_text.trim().is_empty() && !self.name_text.trim().is_empty();
-        }
         self.validation
             .as_ref()
             .is_some_and(UrlValidationResult::is_connectable)
@@ -749,35 +745,6 @@ impl AddServerFormState {
         registry: &mut ServerRegistry,
         config_path: Option<&Path>,
     ) -> Result<String, String> {
-        if let Some(edit_id) = self.editing_server_id.clone() {
-            let (validated_url, remote_info, suggested_name) = match self.validation.as_ref() {
-                Some(validation) => {
-                    if !validation.is_connectable() {
-                        return Err(validation.message.clone());
-                    }
-                    let Some(url) = validation.validated_url.clone() else {
-                        return Err("Missing validated server URL.".to_string());
-                    };
-                    (
-                        url,
-                        validation.remote_info.clone(),
-                        validation.suggested_name.clone(),
-                    )
-                }
-                None => (normalize_server_url(&self.url_text), None, None),
-            };
-            let name = if !self.name_text.trim().is_empty() {
-                self.name_text.trim().to_string()
-            } else if let Some(suggested) = suggested_name {
-                suggested
-            } else {
-                derive_server_name_from_url(&validated_url)
-            };
-            registry.update_server(&edit_id, name, validated_url, remote_info, config_path)?;
-            self.close_modal();
-            return Ok(edit_id);
-        }
-
         let Some(validation) = self.validation.as_ref() else {
             return Err("Validate the server URL first.".to_string());
         };
@@ -835,6 +802,7 @@ pub struct EditServerFormState {
     pub is_validating: bool,
     pub validation_generation: u64,
     pub validation: Option<UrlValidationResult>,
+    pub cached_version_warning: Option<String>,
 }
 
 impl EditServerFormState {
@@ -847,9 +815,14 @@ impl EditServerFormState {
         self.is_validating = false;
         self.validation_generation = self.validation_generation.wrapping_add(1);
         self.validation = None;
+        self.cached_version_warning = None;
     }
 
-    pub fn open_for_server(&mut self, server: &ServerConfigEntry) {
+    pub fn open_for_server(
+        &mut self,
+        server: &ServerConfigEntry,
+        remote_info: Option<&ServerRemoteInfo>,
+    ) {
         self.reset_fields();
         self.is_modal_open = true;
         self.editing_server_id = Some(server.id.clone());
@@ -857,6 +830,20 @@ impl EditServerFormState {
         self.url_text = server.url.clone();
         self.name_text = server.name.clone();
         self.name_manually_edited = !server.name.trim().is_empty();
+        self.cached_version_warning = remote_info.and_then(ServerRemoteInfo::version_warning);
+    }
+
+    pub fn active_version_warning(&self) -> Option<String> {
+        if self.is_validating {
+            return None;
+        }
+        if let Some(validation) = self.validation.as_ref() {
+            return validation.version_warning();
+        }
+        if self.is_url_unchanged() {
+            return self.cached_version_warning.clone();
+        }
+        None
     }
 
     pub fn close_modal(&mut self) {
@@ -1599,31 +1586,23 @@ impl ServerRegistry {
         })
     }
 
-    pub fn update_server(
+    pub fn reconcile_server_url(
         &mut self,
         server_id: &str,
-        name: impl Into<String>,
-        url: impl Into<String>,
-        remote_info: Option<ServerRemoteInfo>,
+        new_url: impl Into<String>,
+        remote_info: ServerRemoteInfo,
         config_path: Option<&Path>,
-    ) -> Result<bool, String> {
-        let name = name.into().trim().to_string();
-        let url = normalize_server_url(&url.into());
+    ) -> Result<(), String> {
+        let url = normalize_server_url(&new_url.into());
         let Some(entry) = self.servers.iter_mut().find(|s| s.id == server_id) else {
             return Err(format!("Unknown server id: {server_id}"));
         };
-        let url_changed = entry.url != url;
-        entry.name = name;
         entry.url = url;
-        if let Some(info) = remote_info {
-            self.remote_infos.insert(server_id.to_string(), info);
-        } else if url_changed {
-            self.remote_infos.remove(server_id);
-        }
+        self.remote_infos.insert(server_id.to_string(), remote_info);
         if let Some(path) = config_path {
             self.save_to_path(path)?;
         }
-        Ok(url_changed)
+        Ok(())
     }
 
     pub fn apply_remote_info_with_reconciliation(
@@ -1666,8 +1645,13 @@ impl ServerRegistry {
             entry.url = site_url_norm;
         }
         self.remote_infos.insert(server_id.to_string(), canon_info);
-        if let Some(path) = config_path {
-            let _ = self.save_to_path(path);
+        if let Some(path) = config_path
+            && let Err(err) = self.save_to_path(path)
+        {
+            eprintln!(
+                "Warning: failed to save reconciled server URL for {server_id} to {}: {err}",
+                path.display()
+            );
         }
         true
     }
@@ -1768,6 +1752,7 @@ impl ServerRegistry {
         }
         cred_store.clear_server_session(server_id)?;
         self.navigation_states.remove(server_id);
+        self.runtime_states.remove(server_id);
         Ok(())
     }
 
@@ -1777,6 +1762,7 @@ impl ServerRegistry {
         }
         cred_store.clear_legacy_session()?;
         self.navigation_states.clear();
+        self.runtime_states.clear();
         Ok(())
     }
 
@@ -2270,24 +2256,74 @@ pub(crate) fn render_server_switcher_dropdown(
         )
 }
 
+fn render_url_validation_feedback(
+    is_validating: bool,
+    validation: Option<&UrlValidationResult>,
+    version_warning: Option<String>,
+    cx: &Context<LoginApp>,
+) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
+    let info = cx.theme().primary;
+    let success = gpui_kit::hsla(142. / 360., 0.71, 0.40, 1.0);
+
+    div()
+        .v_flex()
+        .gap_1()
+        .when(is_validating, |this| {
+            this.child(
+                Label::new("Checking server connection...")
+                    .text_xs()
+                    .text_color(muted),
+            )
+        })
+        .when(!is_validating, |this| {
+            this.when_some(validation, |this, res| {
+                let status_color = if res.is_error() {
+                    danger
+                } else if res.is_warning() {
+                    warning
+                } else if res.is_info() {
+                    info
+                } else {
+                    success
+                };
+                let text = if res.message.is_empty() {
+                    res.validated_url
+                        .as_deref()
+                        .map(|u| format!("Connected to {u}"))
+                        .unwrap_or_else(|| "Server is reachable.".to_string())
+                } else {
+                    res.message.clone()
+                };
+                this.child(Label::new(text).text_xs().text_color(status_color))
+            })
+            .when_some(version_warning, |this, warn| {
+                this.child(Label::new(warn).text_xs().text_color(warning))
+            })
+        })
+}
+
 fn render_add_server_card(
     app: &LoginApp,
     is_modal: bool,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let form = &app.add_server_form;
-    let is_editing = form.editing_server_id.is_some();
     let can_connect = form.can_connect();
     let is_validating = form.is_validating;
     let validation = form.validation.as_ref();
+    let version_warning = if is_validating {
+        None
+    } else {
+        validation.and_then(UrlValidationResult::version_warning)
+    };
+    let show_feedback = is_validating || validation.is_some() || version_warning.is_some();
 
     let border = cx.theme().border;
     let bg = cx.theme().background;
-    let fg = cx.theme().foreground;
     let muted = cx.theme().muted_foreground;
-    let danger = cx.theme().danger;
-    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
-    let info = cx.theme().primary;
 
     div()
         .id(if is_modal {
@@ -2318,23 +2354,11 @@ fn render_add_server_card(
                     div()
                         .v_flex()
                         .gap_1()
+                        .child(Label::new("Add a Server").text_xl().font_semibold())
                         .child(
-                            Label::new(if is_editing {
-                                "Edit Server"
-                            } else {
-                                "Add a Server"
-                            })
-                            .text_xl()
-                            .font_semibold(),
-                        )
-                        .child(
-                            Label::new(if is_editing {
-                                "Update the server name or URL."
-                            } else {
-                                "Enter your Mattermost server URL to get started."
-                            })
-                            .text_sm()
-                            .text_color(muted),
+                            Label::new("Enter your Mattermost server URL to get started.")
+                                .text_sm()
+                                .text_color(muted),
                         ),
                 )
                 .when(is_modal, |this| {
@@ -2355,37 +2379,13 @@ fn render_add_server_card(
                 .gap_1p5()
                 .child(Label::new("Server URL").text_sm().font_medium())
                 .child(Input::new(&app.add_server_url_input))
-                .when(is_validating, |this| {
-                    this.child(
-                        Label::new("Checking server connection...")
-                            .text_xs()
-                            .text_color(muted),
-                    )
-                })
-                .when(!is_validating, |this| {
-                    this.when_some(validation, |this, res| {
-                        let status_color = if res.is_error() {
-                            danger
-                        } else if res.is_warning() {
-                            warning
-                        } else if res.is_info() {
-                            info
-                        } else {
-                            gpui_kit::hsla(142. / 360., 0.71, 0.40, 1.0)
-                        };
-                        let text = if res.message.is_empty() {
-                            res.validated_url
-                                .as_deref()
-                                .map(|u| format!("Connected to {u}"))
-                                .unwrap_or_else(|| "Server is reachable.".to_string())
-                        } else {
-                            res.message.clone()
-                        };
-                        this.child(Label::new(text).text_xs().text_color(status_color))
-                            .when_some(res.version_warning(), |this, warn| {
-                                this.child(Label::new(warn).text_xs().text_color(warning))
-                            })
-                    })
+                .when(show_feedback, |this| {
+                    this.child(render_url_validation_feedback(
+                        is_validating,
+                        validation,
+                        version_warning,
+                        cx,
+                    ))
                 }),
         )
         .child(
@@ -2419,14 +2419,13 @@ fn render_add_server_card(
                 .child(
                     Button::new("connect-add-server")
                         .primary()
-                        .label(if is_editing { "Save" } else { "Connect" })
+                        .label("Connect")
                         .disabled(!can_connect)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.commit_add_server_form(window, cx);
                         })),
                 ),
         )
-        .when(false, |this| this.child(Label::new("").text_color(fg)))
 }
 
 pub(crate) fn render_add_server_onboarding(
@@ -2575,13 +2574,13 @@ pub(crate) fn render_edit_server_modal(
     let can_save = form.can_save();
     let is_validating = form.is_validating;
     let validation = form.validation.as_ref();
+    let version_warning = form.active_version_warning();
+    let show_feedback = is_validating || validation.is_some() || version_warning.is_some();
 
     let border = cx.theme().border;
     let bg = cx.theme().background;
     let muted = cx.theme().muted_foreground;
-    let danger = cx.theme().danger;
     let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
-    let info = cx.theme().primary;
 
     div()
         .id("edit-server-modal-backdrop")
@@ -2644,34 +2643,13 @@ pub(crate) fn render_edit_server_modal(
                         .gap_1p5()
                         .child(Label::new("Server URL").text_sm().font_medium())
                         .child(Input::new(&app.edit_server_url_input))
-                        .when(is_validating, |this| {
-                            this.child(
-                                Label::new("Checking server connection...")
-                                    .text_xs()
-                                    .text_color(muted),
-                            )
-                        })
-                        .when(!is_validating, |this| {
-                            this.when_some(validation, |this, res| {
-                                let status_color = if res.is_error() {
-                                    danger
-                                } else if res.is_warning() {
-                                    warning
-                                } else if res.is_info() {
-                                    info
-                                } else {
-                                    gpui_kit::hsla(142. / 360., 0.71, 0.40, 1.0)
-                                };
-                                let text = if res.message.is_empty() {
-                                    res.validated_url
-                                        .as_deref()
-                                        .map(|u| format!("Connected to {u}"))
-                                        .unwrap_or_else(|| "Server is reachable.".to_string())
-                                } else {
-                                    res.message.clone()
-                                };
-                                this.child(Label::new(text).text_xs().text_color(status_color))
-                            })
+                        .when(show_feedback, |this| {
+                            this.child(render_url_validation_feedback(
+                                is_validating,
+                                validation,
+                                version_warning,
+                                cx,
+                            ))
                         })
                         .when(!form.is_url_unchanged(), |this| {
                             this.child(
@@ -3810,14 +3788,27 @@ mod tests {
             Some(&legacy_id),
             &probe_upgraded,
         );
-        form.open_edit_modal(
-            legacy_id.clone(),
-            "LegacyMM".to_string(),
-            "https://legacy.example.com".to_string(),
+        let mut edit_form = EditServerFormState::default();
+        let legacy_entry = registry
+            .server_by_id(&legacy_id)
+            .expect("legacy server entry")
+            .clone();
+        edit_form.open_for_server(&legacy_entry, registry.remote_info(&legacy_id));
+        assert!(
+            edit_form.active_version_warning().is_some(),
+            "opening edit modal on < 9.4.0 server should surface cached version warning"
         );
-        let gen3 = form.on_url_changed("https://upgraded.example.com".to_string());
-        assert!(form.apply_validation_result(gen3, res_up));
-        form.commit_add_server(&mut registry, Some(&path))
+        let gen3 = edit_form
+            .on_url_changed("https://upgraded.example.com".to_string())
+            .expect("url change should trigger validation");
+        assert!(edit_form.apply_validation_result(gen3, res_up));
+        assert!(
+            edit_form.active_version_warning().is_none(),
+            "upgraded >= 9.4.0 server should clear version warning"
+        );
+        let store = InMemoryCredentialStore::default();
+        edit_form
+            .commit_edit(&mut registry, &store, Some(&path))
             .expect("commit edit");
         assert!(registry.incompatible_view_state_for_active().is_none());
 
@@ -3851,7 +3842,6 @@ mod tests {
         );
 
         // 5. Removing a server removes it from registry and falls back cleanly.
-        let store = InMemoryCredentialStore::default();
         registry
             .remove_server(&legacy_id, &store, Some(&path))
             .unwrap();
@@ -4089,6 +4079,16 @@ mod tests {
                 ..Default::default()
             },
         );
+        registry.set_server_unreads(&id_a, true, 3);
+        registry.mark_server_session_expired(&id_b);
+        assert_eq!(
+            registry.switcher_rows()[0].badge,
+            ServerRowBadge::Mentions("3".to_string())
+        );
+        assert_eq!(
+            registry.switcher_rows()[1].badge,
+            ServerRowBadge::SessionExpired
+        );
 
         // 1. Clear Data for Alpha only
         registry
@@ -4096,6 +4096,12 @@ mod tests {
             .expect("clear Alpha data");
         assert_eq!(store.load_server_session(&id_a).expect("load a"), None);
         assert!(registry.take_navigation_state(&id_a).is_none());
+        assert!(registry.runtime_state(&id_a).is_none());
+        assert_eq!(registry.switcher_rows()[0].badge, ServerRowBadge::None);
+        assert_eq!(
+            registry.switcher_rows()[1].badge,
+            ServerRowBadge::SessionExpired
+        );
         assert_eq!(
             store
                 .load_server_session(&id_b)
@@ -4117,6 +4123,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        registry.set_server_unreads(&id_a, true, 2);
 
         // 2. Clear All Data
         registry.clear_all_data(&store).expect("clear all data");
@@ -4124,6 +4131,10 @@ mod tests {
         assert_eq!(store.load_server_session(&id_b).expect("load b"), None);
         assert_eq!(store.load_legacy_session().expect("load legacy"), None);
         assert!(registry.take_navigation_state(&id_b).is_none());
+        assert!(registry.runtime_state(&id_a).is_none());
+        assert!(registry.runtime_state(&id_b).is_none());
+        assert_eq!(registry.switcher_rows()[0].badge, ServerRowBadge::None);
+        assert_eq!(registry.switcher_rows()[1].badge, ServerRowBadge::None);
 
         // config.json server list and active index are preserved
         let reloaded = ServerRegistry::load_from_path(&path)
@@ -4151,7 +4162,7 @@ mod tests {
             .expect("save token");
 
         let mut form = EditServerFormState::default();
-        form.open_for_server(&registry.servers()[0]);
+        form.open_for_server(&registry.servers()[0], None);
         assert!(form.is_modal_open);
         assert!(form.can_save());
 
@@ -4172,7 +4183,7 @@ mod tests {
         assert!(store.load_server_session(&id1).expect("load").is_some());
 
         // 2. Change URL -> requires validation, excludes self from duplicate check, rejects Beta's URL
-        form.open_for_server(&registry.servers()[0]);
+        form.open_for_server(&registry.servers()[0], None);
         let gen1 = form
             .on_url_changed("https://beta.example.com".to_string())
             .expect("should trigger validation");
@@ -4221,5 +4232,92 @@ mod tests {
         assert_eq!(store.load_server_session(&id1).expect("load"), None);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn edit_server_form_surfaces_version_warning_from_cached_and_live_validation() {
+        let mut registry = ServerRegistry::default();
+        let legacy_id = registry.add_server("Legacy", "https://legacy.example.com");
+        registry.set_remote_info(
+            &legacy_id,
+            ServerRemoteInfo {
+                server_version: "9.3.0".to_string(),
+                site_name: "Legacy".to_string(),
+                site_url: "https://legacy.example.com".to_string(),
+                help_link: String::new(),
+                report_a_problem_link: String::new(),
+            },
+        );
+
+        let mut form = EditServerFormState::default();
+        form.open_for_server(&registry.servers()[0], registry.remote_info(&legacy_id));
+        let cached_warn = form
+            .active_version_warning()
+            .expect("cached < 9.4.0 warning should be shown on open");
+        assert!(cached_warn.contains("9.3.0"));
+
+        // Renaming without changing URL preserves the cached warning.
+        form.on_name_changed("Legacy Renamed".to_string());
+        assert_eq!(
+            form.on_url_changed("https://legacy.example.com/".to_string()),
+            None
+        );
+        assert_eq!(
+            form.active_version_warning().as_deref(),
+            Some(cached_warn.as_str())
+        );
+
+        // Changing URL to another < 9.4.0 server surfaces live validation warning.
+        let gen1 = form
+            .on_url_changed("https://also-old.example.com".to_string())
+            .expect("url change triggers validation");
+        assert!(form.active_version_warning().is_none());
+        let probe = FakeServerProbe::default()
+            .with_ok(
+                "https://also-old.example.com",
+                "Also Old",
+                "https://also-old.example.com",
+                "9.2.1",
+            )
+            .with_ok(
+                "https://modern.example.com",
+                "Modern",
+                "https://modern.example.com",
+                "9.4.0",
+            );
+        let old_res = validate_server_url(
+            "https://also-old.example.com",
+            &registry,
+            Some(&legacy_id),
+            &probe,
+        );
+        assert!(form.apply_validation_result(gen1, old_res));
+        let live_warn = form
+            .active_version_warning()
+            .expect("live < 9.4.0 warning should be shown");
+        assert!(live_warn.contains("9.2.1"));
+
+        // Changing URL to a >= 9.4.0 server clears the warning.
+        let gen2 = form
+            .on_url_changed("https://modern.example.com".to_string())
+            .expect("url change triggers validation");
+        let ok_res = validate_server_url(
+            "https://modern.example.com",
+            &registry,
+            Some(&legacy_id),
+            &probe,
+        );
+        assert!(form.apply_validation_result(gen2, ok_res));
+        assert!(form.active_version_warning().is_none());
+
+        // Reverting URL back to the original < 9.4.0 URL restores the cached warning.
+        assert_eq!(
+            form.on_url_changed("https://legacy.example.com".to_string()),
+            None
+        );
+        assert_eq!(
+            form.active_version_warning().as_deref(),
+            Some(cached_warn.as_str())
+        );
     }
 }
