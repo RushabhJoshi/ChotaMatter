@@ -583,11 +583,51 @@ pub struct ServerClientConfig {
         deserialize_with = "deserialize_null_default"
     )]
     pub password_require_symbol: String,
+    #[serde(
+        rename = "Version",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub version: String,
+    #[serde(
+        rename = "SiteName",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub site_name: String,
+    #[serde(
+        rename = "SiteURL",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub site_url: String,
+    #[serde(
+        rename = "HelpLink",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub help_link: String,
+    #[serde(
+        rename = "ReportAProblemLink",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub report_a_problem_link: String,
 }
 
 impl ServerClientConfig {
     pub fn is_custom_status_enabled(&self) -> bool {
         self.enable_custom_user_statuses == "true"
+    }
+
+    pub fn to_remote_info(&self) -> crate::servers::ServerRemoteInfo {
+        crate::servers::ServerRemoteInfo {
+            server_version: self.version.clone(),
+            site_name: self.site_name.clone(),
+            site_url: self.site_url.clone(),
+            help_link: self.help_link.clone(),
+            report_a_problem_link: self.report_a_problem_link.clone(),
+        }
     }
 }
 
@@ -1421,6 +1461,18 @@ struct RawServerRemoteConfig {
         deserialize_with = "deserialize_null_default"
     )]
     site_url: String,
+    #[serde(
+        rename = "HelpLink",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    help_link: String,
+    #[serde(
+        rename = "ReportAProblemLink",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    report_a_problem_link: String,
 }
 
 pub fn classify_probe_http_failure(
@@ -1460,6 +1512,8 @@ pub fn parse_server_remote_info_from_config_json(
         server_version: parsed.version,
         site_name: parsed.site_name,
         site_url: parsed.site_url,
+        help_link: parsed.help_link,
+        report_a_problem_link: parsed.report_a_problem_link,
     })
 }
 
@@ -6285,7 +6339,9 @@ mod tests {
         let raw = r#"{
             "Version": "10.5.1",
             "SiteName": "Engineering",
-            "SiteURL": "https://chat.example.com"
+            "SiteURL": "https://chat.example.com",
+            "HelpLink": "https://docs.example.com/help",
+            "ReportAProblemLink": "https://support.example.com/report"
         }"#;
         assert_eq!(
             parse_server_remote_info_from_config_json(raw),
@@ -6293,7 +6349,18 @@ mod tests {
                 server_version: "10.5.1".to_string(),
                 site_name: "Engineering".to_string(),
                 site_url: "https://chat.example.com".to_string(),
+                help_link: "https://docs.example.com/help".to_string(),
+                report_a_problem_link: "https://support.example.com/report".to_string(),
             })
+        );
+        let client_cfg: ServerClientConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(client_cfg.version, "10.5.1");
+        assert_eq!(client_cfg.site_name, "Engineering");
+        assert_eq!(client_cfg.site_url, "https://chat.example.com");
+        assert_eq!(client_cfg.help_link, "https://docs.example.com/help");
+        assert_eq!(
+            client_cfg.report_a_problem_link,
+            "https://support.example.com/report"
         );
         assert_eq!(
             parse_server_remote_info_from_config_json("<html>not mattermost</html>"),

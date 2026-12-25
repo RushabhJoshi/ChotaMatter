@@ -918,11 +918,14 @@ impl LoginApp {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_restoring_session = false;
                         this.server_registry = registry;
-                        if let Some(active) = this.server_registry.active_server() {
+                        if let Some(active) = this.server_registry.active_server().cloned() {
                             let url = active.url.clone();
                             this.server_input.update(cx, |state, cx| {
                                 state.set_value(url, window, cx);
                             });
+                            this.refresh_server_remote_info_in_background(
+                                active.id, active.url, window, cx,
+                            );
                         }
                         match outcome {
                             RestoreOutcome::NoSession => {}
@@ -1062,6 +1065,7 @@ impl LoginApp {
         }
 
         let registry_snapshot = self.server_registry.clone();
+        let exclude_server_id = self.add_server_form.editing_server_id.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1086,7 +1090,12 @@ impl LoginApp {
                     .background_executor()
                     .spawn(async move {
                         let probe = mattermost::UreqServerProbe;
-                        servers::validate_server_url(&url, &registry_snapshot, None, &probe)
+                        servers::validate_server_url(
+                            &url,
+                            &registry_snapshot,
+                            exclude_server_id.as_deref(),
+                            &probe,
+                        )
                     })
                     .await;
 
@@ -1126,6 +1135,160 @@ impl LoginApp {
         cx.notify();
     }
 
+    pub(crate) fn open_edit_server_modal(
+        &mut self,
+        server_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .server_registry
+            .switcher_rows()
+            .into_iter()
+            .find(|r| r.id == server_id)
+        else {
+            return;
+        };
+        self.add_server_form
+            .open_edit_modal(row.id, row.name.clone(), row.url.clone());
+        self.add_server_syncing_name = true;
+        self.add_server_url_input.update(cx, |state, cx| {
+            state.set_value(row.url, window, cx);
+            state.focus(window, cx);
+        });
+        self.add_server_name_input.update(cx, |state, cx| {
+            state.set_value(row.name, window, cx);
+        });
+        self.add_server_syncing_name = false;
+        cx.notify();
+    }
+
+    pub(crate) fn remove_server_by_id(
+        &mut self,
+        server_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_active = self
+            .server_registry
+            .active_server()
+            .is_some_and(|s| s.id == server_id);
+        let config_path = self.server_config_path.clone();
+        if let Err(err) = self
+            .server_registry
+            .remove_server(&server_id, config_path.as_deref())
+        {
+            eprintln!("Warning: failed to remove server: {err}");
+            return;
+        }
+        let remove_id_bg = server_id.clone();
+        cx.background_executor()
+            .spawn(async move {
+                use servers::CredentialStore as _;
+                let _ = servers::KeyringCredentialStore.clear_server_session(&remove_id_bg);
+            })
+            .detach();
+
+        if was_active {
+            self.session = None;
+            self.pending_server_nav = None;
+            self.reset_workspace_for_server_switch(window, cx);
+            if let Some(next_id) = self.server_registry.active_server().map(|s| s.id.clone()) {
+                // Force switch restore by temporarily restoring for the new active server
+                let next_url = self
+                    .server_registry
+                    .active_server()
+                    .map(|s| s.url.clone())
+                    .unwrap_or_default();
+                self.server_input.update(cx, |state, cx| {
+                    state.set_value(next_url.clone(), window, cx);
+                });
+                self.restore_active_server_session(next_id, next_url, window, cx);
+            } else {
+                self.server_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_server_remote_info_in_background(
+        &self,
+        server_id: String,
+        server_url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use servers::ServerProbe as _;
+        let registry_snapshot = self.server_registry.clone();
+        let config_path = self.server_config_path.clone();
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let probe = mattermost::UreqServerProbe;
+                        let info = probe.probe(&server_url).ok()?;
+                        let mut temp_reg = registry_snapshot;
+                        let reconciled = temp_reg.apply_remote_info_with_reconciliation(
+                            &server_id,
+                            info,
+                            &probe,
+                            config_path.as_deref(),
+                        );
+                        let updated_info = temp_reg.remote_info(&server_id).cloned()?;
+                        let updated_url = temp_reg
+                            .switcher_rows()
+                            .into_iter()
+                            .find(|r| r.id == server_id)
+                            .map(|r| r.url);
+                        Some((server_id, updated_info, reconciled, updated_url))
+                    })
+                    .await;
+
+                let Some((server_id, updated_info, reconciled, updated_url)) = outcome else {
+                    return;
+                };
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.server_registry
+                            .set_remote_info(&server_id, updated_info.clone());
+                        if reconciled && let Some(new_url) = updated_url {
+                            let path = this.server_config_path.as_deref();
+                            let current_name = this
+                                .server_registry
+                                .switcher_rows()
+                                .into_iter()
+                                .find(|r| r.id == server_id)
+                                .map(|r| r.name)
+                                .unwrap_or_default();
+                            let _ = this.server_registry.update_server(
+                                &server_id,
+                                current_name,
+                                new_url.clone(),
+                                Some(updated_info),
+                                path,
+                            );
+                            if this
+                                .server_registry
+                                .active_server()
+                                .is_some_and(|s| s.id == server_id)
+                                && this.session.is_none()
+                            {
+                                this.server_input.update(cx, |state, cx| {
+                                    state.set_value(new_url, window, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+    }
+
     pub(crate) fn close_add_server_modal(&mut self, cx: &mut Context<Self>) {
         self.add_server_form.close_modal();
         cx.notify();
@@ -1145,12 +1308,53 @@ impl LoginApp {
             self.server_registry.save_navigation_state(&prev_id, nav);
         }
 
+        let was_editing = self.add_server_form.editing_server_id.clone();
+        let prev_url = was_editing.as_ref().and_then(|id| {
+            self.server_registry
+                .switcher_rows()
+                .into_iter()
+                .find(|r| &r.id == id)
+                .map(|r| r.url)
+        });
         let config_path = self.server_config_path.clone();
         match self
             .add_server_form
             .commit_add_server(&mut self.server_registry, config_path.as_deref())
         {
-            Ok(_new_id) => {
+            Ok(saved_id) => {
+                let new_url = self
+                    .server_registry
+                    .switcher_rows()
+                    .into_iter()
+                    .find(|r| r.id == saved_id)
+                    .map(|r| r.url)
+                    .unwrap_or_default();
+                let url_changed = prev_url.as_deref() != Some(new_url.as_str());
+
+                self.add_server_syncing_name = true;
+                self.add_server_url_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_name_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_syncing_name = false;
+
+                if was_editing.is_some() && !url_changed {
+                    cx.notify();
+                    return;
+                }
+
+                if was_editing.is_some() && url_changed {
+                    let clear_id = saved_id.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            use servers::CredentialStore as _;
+                            let _ = servers::KeyringCredentialStore.clear_server_session(&clear_id);
+                        })
+                        .detach();
+                }
+
                 self.session = None;
                 self.pending_server_nav = None;
                 self.reset_workspace_for_server_switch(window, cx);
@@ -1160,14 +1364,6 @@ impl LoginApp {
                         state.set_value(url, window, cx);
                     });
                 }
-                self.add_server_syncing_name = true;
-                self.add_server_url_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-                self.add_server_name_input.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-                self.add_server_syncing_name = false;
                 self.login_id_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                     state.focus(window, cx);
@@ -1177,6 +1373,9 @@ impl LoginApp {
                 });
                 self.error_message = None;
                 self.login_notice = None;
+                if !new_url.is_empty() {
+                    self.refresh_server_remote_info_in_background(saved_id, new_url, window, cx);
+                }
                 cx.notify();
             }
             Err(err) => {
@@ -1833,6 +2032,14 @@ impl LoginApp {
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
+                        if let Some(active_id) =
+                            this.server_registry.active_server().map(|s| s.id.clone())
+                        {
+                            this.server_registry.set_remote_info(
+                                &active_id,
+                                this.server_client_config.to_remote_info(),
+                            );
+                        }
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
                         this.own_dnd_end_time = if this.own_status.as_deref() == Some("dnd") {
@@ -4406,8 +4613,6 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use servers::CredentialStore as _;
-
         if self
             .server_registry
             .active_server()
@@ -4444,11 +4649,33 @@ impl LoginApp {
         if let Some(nav) = self.pending_server_nav.as_ref() {
             self.composer_drafts = nav.composer_drafts.clone();
         }
-        if let Some(active) = self.server_registry.active_server() {
+        let active_url = if let Some(active) = self.server_registry.active_server() {
             let url = active.url.clone();
             self.server_input.update(cx, |state, cx| {
-                state.set_value(url, window, cx);
+                state.set_value(url.clone(), window, cx);
             });
+            url
+        } else {
+            String::new()
+        };
+
+        self.restore_active_server_session(server_id, active_url, window, cx);
+    }
+
+    pub(crate) fn restore_active_server_session(
+        &mut self,
+        server_id: String,
+        server_url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !server_url.is_empty() {
+            self.refresh_server_remote_info_in_background(
+                server_id.clone(),
+                server_url,
+                window,
+                cx,
+            );
         }
 
         self.is_restoring_session = true;
@@ -4469,6 +4696,7 @@ impl LoginApp {
                 let outcome = cx
                     .background_executor()
                     .spawn(async move {
+                        use servers::CredentialStore as _;
                         let cred_store = servers::KeyringCredentialStore;
                         let stored = match cred_store.load_server_session(&target_id_bg) {
                             Ok(Some(stored)) => stored,
@@ -7085,28 +7313,36 @@ impl Render for LoginApp {
                 }
             }))
             .child(self.render_title_bar(cx))
-            .map(|this| match &self.session {
-                Some(session) => {
-                    let session = session.clone();
-                    this.child(search::render_top_nav_bar(self, &session, cx))
-                        .child(sidebar::render_workspace(self, &session, cx))
+            .map(|this| {
+                if let Some(incompat) = self.server_registry.incompatible_view_state_for_active() {
+                    this.child(servers::render_incompatible_error_view(self, &incompat, cx))
+                } else {
+                    match &self.session {
+                        Some(session) => {
+                            let session = session.clone();
+                            this.child(search::render_top_nav_bar(self, &session, cx))
+                                .child(sidebar::render_workspace(self, &session, cx))
+                        }
+                        None => this.child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .w_full()
+                                .items_center()
+                                .justify_center()
+                                .p_6()
+                                .map(|container| {
+                                    if self.server_registry.is_empty() && !self.is_restoring_session
+                                    {
+                                        container
+                                            .child(servers::render_add_server_onboarding(self, cx))
+                                    } else {
+                                        container.child(self.render_login(cx))
+                                    }
+                                }),
+                        ),
+                    }
                 }
-                None => this.child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .map(|container| {
-                            if self.server_registry.is_empty() && !self.is_restoring_session {
-                                container.child(servers::render_add_server_onboarding(self, cx))
-                            } else {
-                                container.child(self.render_login(cx))
-                            }
-                        }),
-                ),
             })
             .when(self.search.dropdown_open, |this| {
                 if let Some(session) = self.session.as_ref() {

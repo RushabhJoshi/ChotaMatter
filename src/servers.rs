@@ -26,6 +26,43 @@ use gpui_kit::{
 };
 
 pub const CONFIG_VERSION: u32 = 4;
+pub const MIN_SERVER_VERSION: (u64, u64, u64) = (9, 4, 0);
+
+/// Returns `true` when `version` is missing/malformed or satisfies semver `>= 9.4.0`.
+/// Missing or unparseable versions do not block access, matching `mattermost/desktop`.
+pub fn is_server_version_compatible(version: Option<&str>) -> bool {
+    let Some(raw) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let stripped = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core, has_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.is_empty() => (c, true),
+        Some((c, _)) => (c, false),
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let (Some(maj_s), Some(min_s), Some(pat_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return true;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        maj_s.parse::<u64>(),
+        min_s.parse::<u64>(),
+        pat_s.parse::<u64>(),
+    ) else {
+        return true;
+    };
+    match (major, minor, patch).cmp(&MIN_SERVER_VERSION) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => !has_prerelease,
+    }
+}
 
 pub trait CredentialStore {
     fn load_legacy_session(&self) -> Result<Option<StoredSession>, String>;
@@ -159,11 +196,13 @@ pub fn derive_server_name_from_url(url: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerRemoteInfo {
     pub server_version: String,
     pub site_name: String,
     pub site_url: String,
+    pub help_link: String,
+    pub report_a_problem_link: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +239,7 @@ pub struct UrlValidationResult {
     pub validated_url: Option<String>,
     pub suggested_name: Option<String>,
     pub server_version: Option<String>,
+    pub remote_info: Option<ServerRemoteInfo>,
     pub existing_server_name: Option<String>,
     pub message: String,
 }
@@ -228,6 +268,21 @@ impl UrlValidationResult {
 
     pub fn is_error(&self) -> bool {
         !self.is_connectable() && self.status != UrlValidationStatus::Missing
+    }
+
+    /// Returns a non-blocking warning message when the server is reachable
+    /// but reports a version strictly below `9.4.0`.
+    pub fn version_warning(&self) -> Option<String> {
+        if !self.is_connectable() {
+            return None;
+        }
+        let ver = self.server_version.as_deref()?;
+        if is_server_version_compatible(Some(ver)) {
+            return None;
+        }
+        Some(format!(
+            "Incompatible server version ({ver}): ChotaMatter requires Mattermost Server 9.4.0 or later. You can still save this server, but it will be blocked until upgraded."
+        ))
     }
 }
 
@@ -379,6 +434,7 @@ fn probe_error_to_result(err: ProbeError, url: &str) -> UrlValidationResult {
             validated_url: Some(url.to_string()),
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "This server requires HTTP Basic authentication, which is not supported in ChotaMatter.".to_string(),
         },
@@ -387,6 +443,7 @@ fn probe_error_to_result(err: ProbeError, url: &str) -> UrlValidationResult {
             validated_url: Some(url.to_string()),
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "This server requires a pre-authentication secret (pre-auth), which is not supported in ChotaMatter.".to_string(),
         },
@@ -395,6 +452,7 @@ fn probe_error_to_result(err: ProbeError, url: &str) -> UrlValidationResult {
             validated_url: Some(url.to_string()),
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "This server requires a TLS client certificate, which is not supported in ChotaMatter.".to_string(),
         },
@@ -403,6 +461,7 @@ fn probe_error_to_result(err: ProbeError, url: &str) -> UrlValidationResult {
             validated_url: Some(url.to_string()),
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "Not a Mattermost server.".to_string(),
         },
@@ -444,6 +503,7 @@ pub fn validate_server_url(
             validated_url: None,
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "URL is required.".to_string(),
         };
@@ -455,6 +515,7 @@ pub fn validate_server_url(
             validated_url: None,
             suggested_name: None,
             server_version: None,
+            remote_info: None,
             existing_server_name: None,
             message: "URL is not formatted correctly.".to_string(),
         };
@@ -473,6 +534,7 @@ pub fn validate_server_url(
                 validated_url: Some(current.with_scheme(&current.scheme)),
                 suggested_name: None,
                 server_version: None,
+                remote_info: None,
                 existing_server_name: Some(existing_name.clone()),
                 message: format!("A server named \"{existing_name}\" already exists at this URL."),
             };
@@ -489,6 +551,7 @@ pub fn validate_server_url(
                         validated_url: Some(remote_url),
                         suggested_name: Some(suggested_name),
                         server_version,
+                        remote_info: Some(info),
                         existing_server_name: None,
                         message:
                             "Insecure connection: server was reached over HTTP instead of HTTPS."
@@ -512,6 +575,7 @@ pub fn validate_server_url(
                                 validated_url: Some(site_url_norm),
                                 suggested_name: None,
                                 server_version: None,
+                                remote_info: None,
                                 existing_server_name: Some(existing_name.clone()),
                                 message: format!(
                                     "A server named \"{existing_name}\" already exists at this URL."
@@ -524,13 +588,14 @@ pub fn validate_server_url(
                                 let canon_name =
                                     derive_suggested_name(&canon_info.site_name, &site_parsed);
                                 let canon_ver = (!canon_info.server_version.is_empty())
-                                    .then_some(canon_info.server_version)
+                                    .then_some(canon_info.server_version.clone())
                                     .or(server_version);
                                 return UrlValidationResult {
                                     status: UrlValidationStatus::UrlUpdated,
                                     validated_url: Some(canon_url.clone()),
                                     suggested_name: Some(canon_name),
                                     server_version: canon_ver,
+                                    remote_info: Some(canon_info),
                                     existing_server_name: None,
                                     message: format!(
                                         "Server URL updated to canonical SiteURL: {canon_url}"
@@ -543,6 +608,7 @@ pub fn validate_server_url(
                                     validated_url: Some(remote_url.clone()),
                                     suggested_name: Some(suggested_name),
                                     server_version,
+                                    remote_info: Some(info),
                                     existing_server_name: None,
                                     message: format!(
                                         "The server's configured SiteURL ({site_url_norm}) could not be reached. Using {remote_url} instead."
@@ -558,6 +624,7 @@ pub fn validate_server_url(
                     validated_url: Some(remote_url),
                     suggested_name: Some(suggested_name),
                     server_version,
+                    remote_info: Some(info),
                     existing_server_name: None,
                     message: String::new(),
                 };
@@ -578,6 +645,7 @@ pub fn validate_server_url(
                     validated_url: Some(current.with_scheme(&current.scheme)),
                     suggested_name: None,
                     server_version: None,
+                    remote_info: None,
                     existing_server_name: None,
                     message: "Not a Mattermost server.".to_string(),
                 };
@@ -589,6 +657,7 @@ pub fn validate_server_url(
 #[derive(Debug, Clone, Default)]
 pub struct AddServerFormState {
     pub is_modal_open: bool,
+    pub editing_server_id: Option<String>,
     pub url_text: String,
     pub name_text: String,
     pub name_manually_edited: bool,
@@ -599,6 +668,7 @@ pub struct AddServerFormState {
 
 impl AddServerFormState {
     pub fn reset_fields(&mut self) {
+        self.editing_server_id = None;
         self.url_text.clear();
         self.name_text.clear();
         self.name_manually_edited = false;
@@ -609,6 +679,15 @@ impl AddServerFormState {
 
     pub fn open_modal(&mut self) {
         self.reset_fields();
+        self.is_modal_open = true;
+    }
+
+    pub fn open_edit_modal(&mut self, server_id: String, name: String, url: String) {
+        self.reset_fields();
+        self.editing_server_id = Some(server_id);
+        self.name_manually_edited = !name.trim().is_empty();
+        self.name_text = name;
+        self.url_text = url;
         self.is_modal_open = true;
     }
 
@@ -653,11 +732,15 @@ impl AddServerFormState {
     }
 
     pub fn can_connect(&self) -> bool {
-        !self.is_validating
-            && self
-                .validation
-                .as_ref()
-                .is_some_and(UrlValidationResult::is_connectable)
+        if self.is_validating {
+            return false;
+        }
+        if self.editing_server_id.is_some() && self.validation.is_none() {
+            return !self.url_text.trim().is_empty() && !self.name_text.trim().is_empty();
+        }
+        self.validation
+            .as_ref()
+            .is_some_and(UrlValidationResult::is_connectable)
     }
 
     pub fn commit_add_server(
@@ -665,6 +748,35 @@ impl AddServerFormState {
         registry: &mut ServerRegistry,
         config_path: Option<&Path>,
     ) -> Result<String, String> {
+        if let Some(edit_id) = self.editing_server_id.clone() {
+            let (validated_url, remote_info, suggested_name) = match self.validation.as_ref() {
+                Some(validation) => {
+                    if !validation.is_connectable() {
+                        return Err(validation.message.clone());
+                    }
+                    let Some(url) = validation.validated_url.clone() else {
+                        return Err("Missing validated server URL.".to_string());
+                    };
+                    (
+                        url,
+                        validation.remote_info.clone(),
+                        validation.suggested_name.clone(),
+                    )
+                }
+                None => (normalize_server_url(&self.url_text), None, None),
+            };
+            let name = if !self.name_text.trim().is_empty() {
+                self.name_text.trim().to_string()
+            } else if let Some(suggested) = suggested_name {
+                suggested
+            } else {
+                derive_server_name_from_url(&validated_url)
+            };
+            registry.update_server(&edit_id, name, validated_url, remote_info, config_path)?;
+            self.close_modal();
+            return Ok(edit_id);
+        }
+
         let Some(validation) = self.validation.as_ref() else {
             return Err("Validate the server URL first.".to_string());
         };
@@ -683,7 +795,11 @@ impl AddServerFormState {
             derive_server_name_from_url(validated_url)
         };
 
+        let remote_info = validation.remote_info.clone();
         let new_id = registry.add_server(name, validated_url.clone());
+        if let Some(info) = remote_info {
+            registry.set_remote_info(&new_id, info);
+        }
         let new_index = registry.len().saturating_sub(1);
         registry.set_last_active_server(new_index);
         if let Some(path) = config_path {
@@ -891,11 +1007,22 @@ pub struct ServerNavigationState {
     pub composer_drafts: HashMap<String, crate::composer::ComposerDraft>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatibleErrorViewState {
+    pub server_id: String,
+    pub server_name: String,
+    pub server_url: String,
+    pub server_version: String,
+    pub help_link: String,
+    pub report_a_problem_link: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerRegistry {
     servers: Vec<ServerConfigEntry>,
     last_active_server: usize,
     navigation_states: HashMap<String, ServerNavigationState>,
+    remote_infos: HashMap<String, ServerRemoteInfo>,
 }
 
 impl ServerRegistry {
@@ -1069,6 +1196,135 @@ impl ServerRegistry {
         self.navigation_states.remove(server_id);
     }
 
+    pub fn set_remote_info(&mut self, server_id: &str, info: ServerRemoteInfo) {
+        self.remote_infos.insert(server_id.to_string(), info);
+    }
+
+    pub fn remote_info(&self, server_id: &str) -> Option<&ServerRemoteInfo> {
+        self.remote_infos.get(server_id)
+    }
+
+    pub fn incompatible_view_state_for_active(&self) -> Option<IncompatibleErrorViewState> {
+        let active = self.active_server()?;
+        let info = self.remote_infos.get(&active.id)?;
+        if is_server_version_compatible(Some(&info.server_version)) {
+            return None;
+        }
+        let server_name = if active.name.is_empty() {
+            active.url.clone()
+        } else {
+            active.name.clone()
+        };
+        Some(IncompatibleErrorViewState {
+            server_id: active.id.clone(),
+            server_name,
+            server_url: active.url.clone(),
+            server_version: info.server_version.clone(),
+            help_link: info.help_link.clone(),
+            report_a_problem_link: info.report_a_problem_link.clone(),
+        })
+    }
+
+    pub fn update_server(
+        &mut self,
+        server_id: &str,
+        name: impl Into<String>,
+        url: impl Into<String>,
+        remote_info: Option<ServerRemoteInfo>,
+        config_path: Option<&Path>,
+    ) -> Result<bool, String> {
+        let name = name.into().trim().to_string();
+        let url = normalize_server_url(&url.into());
+        let Some(entry) = self.servers.iter_mut().find(|s| s.id == server_id) else {
+            return Err(format!("Unknown server id: {server_id}"));
+        };
+        let url_changed = entry.url != url;
+        entry.name = name;
+        entry.url = url;
+        if let Some(info) = remote_info {
+            self.remote_infos.insert(server_id.to_string(), info);
+        } else if url_changed {
+            self.remote_infos.remove(server_id);
+        }
+        if let Some(path) = config_path {
+            self.save_to_path(path)?;
+        }
+        Ok(url_changed)
+    }
+
+    pub fn remove_server(
+        &mut self,
+        server_id: &str,
+        config_path: Option<&Path>,
+    ) -> Result<(), String> {
+        let Some(idx) = self.servers.iter().position(|s| s.id == server_id) else {
+            return Err(format!("Unknown server id: {server_id}"));
+        };
+        self.servers.remove(idx);
+        for (order, srv) in self.servers.iter_mut().enumerate() {
+            srv.order = order;
+        }
+        if self.servers.is_empty() {
+            self.last_active_server = 0;
+        } else if idx < self.last_active_server {
+            self.last_active_server -= 1;
+        } else {
+            self.last_active_server = self.last_active_server.min(self.servers.len() - 1);
+        }
+        self.navigation_states.remove(server_id);
+        self.remote_infos.remove(server_id);
+        if let Some(path) = config_path {
+            self.save_to_path(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_remote_info_with_reconciliation(
+        &mut self,
+        server_id: &str,
+        info: ServerRemoteInfo,
+        probe: &dyn ServerProbe,
+        config_path: Option<&Path>,
+    ) -> bool {
+        let current_url = match self.servers.iter().find(|s| s.id == server_id) {
+            Some(s) => s.url.clone(),
+            None => return false,
+        };
+        self.remote_infos
+            .insert(server_id.to_string(), info.clone());
+
+        let Some(site_parsed) = parse_server_url(&info.site_url) else {
+            return false;
+        };
+        let site_url_norm = site_parsed.with_scheme(&site_parsed.scheme);
+        if site_url_norm == current_url {
+            return false;
+        }
+        if self
+            .find_duplicate_url(&site_parsed, Some(server_id))
+            .is_some()
+        {
+            return false;
+        }
+        let Ok(mut canon_info) = probe.probe(&site_url_norm) else {
+            return false;
+        };
+        if canon_info.help_link.is_empty() {
+            canon_info.help_link = info.help_link;
+        }
+        if canon_info.report_a_problem_link.is_empty() {
+            canon_info.report_a_problem_link = info.report_a_problem_link;
+        }
+        if let Some(entry) = self.servers.iter_mut().find(|s| s.id == server_id) {
+            entry.url = site_url_norm;
+        }
+        self.remote_infos.insert(server_id.to_string(), canon_info);
+        if let Some(path) = config_path {
+            let _ = self.save_to_path(path);
+        }
+        true
+    }
+
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1109,6 +1365,7 @@ impl ServerRegistry {
             servers: parsed.servers,
             last_active_server,
             navigation_states: HashMap::new(),
+            remote_infos: HashMap::new(),
         }))
     }
 
@@ -1433,6 +1690,7 @@ fn render_add_server_card(
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let form = &app.add_server_form;
+    let is_editing = form.editing_server_id.is_some();
     let can_connect = form.can_connect();
     let is_validating = form.is_validating;
     let validation = form.validation.as_ref();
@@ -1474,11 +1732,23 @@ fn render_add_server_card(
                     div()
                         .v_flex()
                         .gap_1()
-                        .child(Label::new("Add a Server").text_xl().font_semibold())
                         .child(
-                            Label::new("Enter your Mattermost server URL to get started.")
-                                .text_sm()
-                                .text_color(muted),
+                            Label::new(if is_editing {
+                                "Edit Server"
+                            } else {
+                                "Add a Server"
+                            })
+                            .text_xl()
+                            .font_semibold(),
+                        )
+                        .child(
+                            Label::new(if is_editing {
+                                "Update the server name or URL."
+                            } else {
+                                "Enter your Mattermost server URL to get started."
+                            })
+                            .text_sm()
+                            .text_color(muted),
                         ),
                 )
                 .when(is_modal, |this| {
@@ -1526,6 +1796,9 @@ fn render_add_server_card(
                             res.message.clone()
                         };
                         this.child(Label::new(text).text_xs().text_color(status_color))
+                            .when_some(res.version_warning(), |this, warn| {
+                                this.child(Label::new(warn).text_xs().text_color(warning))
+                            })
                     })
                 }),
         )
@@ -1560,7 +1833,7 @@ fn render_add_server_card(
                 .child(
                     Button::new("connect-add-server")
                         .primary()
-                        .label("Connect")
+                        .label(if is_editing { "Save" } else { "Connect" })
                         .disabled(!can_connect)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.commit_add_server_form(window, cx);
@@ -1596,6 +1869,120 @@ pub(crate) fn render_add_server_modal(
             }),
         )
         .child(render_add_server_card(app, true, cx))
+}
+
+pub(crate) fn render_incompatible_error_view(
+    _app: &LoginApp,
+    state: &IncompatibleErrorViewState,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let muted = cx.theme().muted_foreground;
+    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
+    let server_id_edit = state.server_id.clone();
+    let server_id_remove = state.server_id.clone();
+    let help_link = state.help_link.clone();
+    let report_link = state.report_a_problem_link.clone();
+
+    div()
+        .id("incompatible-error-view")
+        .v_flex()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .v_flex()
+                .w(px(480.))
+                .p_6()
+                .gap_4()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_lg()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(icon(AssetIconName::TriangleAlert, 24., warning, cx))
+                        .child(
+                            Label::new("Incompatible server version")
+                                .text_xl()
+                                .font_semibold(),
+                        ),
+                )
+                .child(
+                    Label::new(format!(
+                        "The Mattermost Server \"{}\" ({}) is running version {}, which is incompatible with this version of ChotaMatter. Mattermost Server 9.4.0 or later is required.",
+                        state.server_name, state.server_url, state.server_version
+                    ))
+                    .text_sm()
+                    .text_color(muted),
+                )
+                .child(
+                    Label::new(
+                        "Contact your system administrator to upgrade the server, or choose a different server.",
+                    )
+                    .text_xs()
+                    .text_color(muted),
+                )
+                .when(!help_link.is_empty(), |this| {
+                    this.child(
+                        Label::new(format!("Help: {help_link}"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                })
+                .when(!report_link.is_empty(), |this| {
+                    this.child(
+                        Label::new(format!("Report a problem: {report_link}"))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("incompatible-switch-server")
+                                .ghost()
+                                .label("Switch Server")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.server_switcher.toggle_with_active(
+                                        this.server_registry.active_server_index(),
+                                        this.server_registry.server_count(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("incompatible-remove-server")
+                                .danger()
+                                .label("Remove Server")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_server_by_id(server_id_remove.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("incompatible-edit-server")
+                                .primary()
+                                .label("Edit Server")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_edit_server_modal(
+                                        server_id_edit.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        )
 }
 
 #[cfg(test)]
@@ -1853,6 +2240,7 @@ mod tests {
                     server_version: version.to_string(),
                     site_name: site_name.to_string(),
                     site_url: site_url.to_string(),
+                    ..Default::default()
                 }),
             );
             self
@@ -2371,5 +2759,145 @@ mod tests {
         assert_eq!(switcher.selected_index, None);
 
         let _ = id2;
+    }
+
+    #[test]
+    fn semver_compatibility_check_enforces_9_4_0_and_allows_missing_or_malformed() {
+        assert!(!is_server_version_compatible(Some("9.3.9")));
+        assert!(!is_server_version_compatible(Some("9.0.0")));
+        assert!(!is_server_version_compatible(Some("8.1.5")));
+        assert!(!is_server_version_compatible(Some("9.4.0-rc1")));
+        assert!(!is_server_version_compatible(Some("v9.3.9")));
+
+        assert!(is_server_version_compatible(Some("9.4.0")));
+        assert!(is_server_version_compatible(Some("9.4.0+build123")));
+        assert!(is_server_version_compatible(Some("v9.4.0")));
+        assert!(is_server_version_compatible(Some("9.4.1-rc1")));
+        assert!(is_server_version_compatible(Some("9.5.0")));
+        assert!(is_server_version_compatible(Some("10.0.0")));
+        assert!(is_server_version_compatible(Some("10.0.0-rc1")));
+
+        // Missing or malformed versions do NOT block access.
+        assert!(is_server_version_compatible(None));
+        assert!(is_server_version_compatible(Some("")));
+        assert!(is_server_version_compatible(Some("   ")));
+        assert!(is_server_version_compatible(Some("malformed")));
+        assert!(is_server_version_compatible(Some("9.4")));
+    }
+
+    #[test]
+    fn remote_info_caching_version_warning_reconciliation_and_incompatible_view_transitions() {
+        let path = temp_config_path("incompatible_transitions");
+        let mut registry = ServerRegistry::default();
+
+        // 1. Add a < 9.4.0 server: validation is connectable with a non-blocking warning.
+        let probe_old = FakeServerProbe::default().with_ok(
+            "https://legacy.example.com",
+            "LegacyMM",
+            "https://legacy.example.com",
+            "9.3.9",
+        );
+        let res_old =
+            validate_server_url("https://legacy.example.com", &registry, None, &probe_old);
+        assert!(res_old.is_connectable());
+        assert!(res_old.version_warning().is_some());
+
+        let mut form = AddServerFormState::default();
+        form.open_modal();
+        let gen1 = form.on_url_changed("https://legacy.example.com".to_string());
+        assert!(form.apply_validation_result(gen1, res_old));
+        let legacy_id = form
+            .commit_add_server(&mut registry, Some(&path))
+            .expect("commit legacy server");
+
+        let incompat = registry
+            .incompatible_view_state_for_active()
+            .expect("active < 9.4.0 server should trigger IncompatibleErrorView");
+        assert_eq!(incompat.server_id, legacy_id);
+        assert_eq!(incompat.server_version, "9.3.9");
+
+        // 2. Add a >= 9.4.0 server: switches active server and clears IncompatibleErrorView.
+        let probe_new = FakeServerProbe::default().with_ok(
+            "https://modern.example.com",
+            "ModernMM",
+            "https://modern.example.com",
+            "9.4.0",
+        );
+        let res_new =
+            validate_server_url("https://modern.example.com", &registry, None, &probe_new);
+        assert!(res_new.is_connectable());
+        assert!(res_new.version_warning().is_none());
+        form.open_modal();
+        let gen2 = form.on_url_changed("https://modern.example.com".to_string());
+        assert!(form.apply_validation_result(gen2, res_new));
+        let modern_id = form
+            .commit_add_server(&mut registry, Some(&path))
+            .expect("commit modern server");
+        assert!(registry.incompatible_view_state_for_active().is_none());
+
+        // Switching back to legacy brings back IncompatibleErrorView.
+        assert!(registry.switch_server(&legacy_id, &path).unwrap());
+        assert!(registry.incompatible_view_state_for_active().is_some());
+
+        // 3. Edit legacy server URL to an upgraded 10.0.0 endpoint clears IncompatibleErrorView.
+        let probe_upgraded = FakeServerProbe::default().with_ok(
+            "https://upgraded.example.com",
+            "LegacyMM",
+            "https://upgraded.example.com",
+            "10.0.0",
+        );
+        let res_up = validate_server_url(
+            "https://upgraded.example.com",
+            &registry,
+            Some(&legacy_id),
+            &probe_upgraded,
+        );
+        form.open_edit_modal(
+            legacy_id.clone(),
+            "LegacyMM".to_string(),
+            "https://legacy.example.com".to_string(),
+        );
+        let gen3 = form.on_url_changed("https://upgraded.example.com".to_string());
+        assert!(form.apply_validation_result(gen3, res_up));
+        form.commit_add_server(&mut registry, Some(&path))
+            .expect("commit edit");
+        assert!(registry.incompatible_view_state_for_active().is_none());
+
+        // 4. Background SiteURL reconciliation updates URL when reachable, ignores when unreachable.
+        let recon_probe = FakeServerProbe::default().with_ok(
+            "https://canon.example.com",
+            "LegacyMM",
+            "https://canon.example.com",
+            "10.0.0",
+        );
+        let reconciled = registry.apply_remote_info_with_reconciliation(
+            &legacy_id,
+            ServerRemoteInfo {
+                server_version: "10.0.0".to_string(),
+                site_name: "LegacyMM".to_string(),
+                site_url: "https://canon.example.com".to_string(),
+                help_link: "https://help.example.com".to_string(),
+                report_a_problem_link: "https://report.example.com".to_string(),
+            },
+            &recon_probe,
+            Some(&path),
+        );
+        assert!(reconciled);
+        assert_eq!(
+            registry.active_server().unwrap().url,
+            "https://canon.example.com"
+        );
+        assert_eq!(
+            registry.remote_info(&legacy_id).unwrap().help_link,
+            "https://help.example.com"
+        );
+
+        // 5. Removing a server removes it from registry and falls back cleanly.
+        registry.remove_server(&legacy_id, Some(&path)).unwrap();
+        assert_eq!(registry.server_count(), 1);
+        assert_eq!(registry.active_server().unwrap().id, modern_id);
+        assert!(registry.remote_info(&legacy_id).is_none());
+
+        let _ = std::fs::remove_file(path);
     }
 }
