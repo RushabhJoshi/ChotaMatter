@@ -8,7 +8,7 @@ mod mattermost;
 mod notifications;
 mod profile;
 mod search;
-mod session_store;
+mod servers;
 mod settings;
 mod sidebar;
 mod sound;
@@ -77,6 +77,8 @@ pub(crate) struct LoginApp {
     is_restoring_session: bool,
     error_message: Option<SharedString>,
     login_notice: Option<SharedString>,
+    http_client: mattermost::MattermostClient,
+    active_session: Option<mattermost::ServerSession>,
     pub(crate) session: Option<LoginSuccess>,
     pub(crate) teams: Vec<Team>,
     pub(crate) active_team_id: Option<String>,
@@ -151,8 +153,19 @@ pub(crate) struct LoginApp {
     pub(crate) own_dnd_end_time: Option<i64>,
     window_is_active: bool,
     notification_click_tx: wake_channel::Sender<notifications::NotificationClickTarget>,
-    websocket_handle: Option<websocket::WebSocketClientHandle>,
-    websocket_generation: u64,
+    pub(crate) server_runtime: servers::ServerRuntime,
+    ws_handles: HashMap<servers::ServerId, websocket::WebSocketClientHandle>,
+    pub(crate) server_switcher: servers::ServerSwitcherState,
+    pub(crate) add_server_form: servers::AddServerFormState,
+    pub(crate) add_server_url_input: Entity<InputState>,
+    pub(crate) add_server_name_input: Entity<InputState>,
+    add_server_syncing_name: bool,
+    pub(crate) edit_server_form: servers::EditServerFormState,
+    pub(crate) edit_server_url_input: Entity<InputState>,
+    pub(crate) edit_server_name_input: Entity<InputState>,
+    edit_server_syncing_name: bool,
+    pub(crate) server_confirm_action: Option<servers::ServerConfirmAction>,
+    pending_server_nav: Option<servers::ServerNavigationState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -170,6 +183,14 @@ impl LoginApp {
                 .placeholder("Enter your password")
                 .masked(true)
         });
+        let add_server_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://mattermost.example.com"));
+        let add_server_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Server display name"));
+        let edit_server_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://mattermost.example.com"));
+        let edit_server_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Server display name"));
         let filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find channels or DMs..."));
         let message_scroller =
@@ -349,6 +370,22 @@ impl LoginApp {
                 Self::on_profile_input_event,
             ),
             cx.subscribe_in(&search.input, window, Self::on_search_input_event),
+            cx.subscribe_in(&add_server_url_input, window, Self::on_add_server_url_event),
+            cx.subscribe_in(
+                &add_server_name_input,
+                window,
+                Self::on_add_server_name_event,
+            ),
+            cx.subscribe_in(
+                &edit_server_url_input,
+                window,
+                Self::on_edit_server_url_event,
+            ),
+            cx.subscribe_in(
+                &edit_server_name_input,
+                window,
+                Self::on_edit_server_name_event,
+            ),
             cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
@@ -390,6 +427,8 @@ impl LoginApp {
             is_restoring_session: true,
             error_message: None,
             login_notice: None,
+            http_client: mattermost::MattermostClient::new(),
+            active_session: None,
             session: None,
             teams: Vec::new(),
             active_team_id: None,
@@ -468,69 +507,385 @@ impl LoginApp {
             own_dnd_end_time: None,
             window_is_active: window.is_window_active(),
             notification_click_tx,
-            websocket_handle: None,
-            websocket_generation: 0,
+            server_runtime: servers::ServerRuntime::empty(
+                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
+                Box::new(servers::KeyringCredentialStore),
+            ),
+            ws_handles: HashMap::new(),
+            server_switcher: servers::ServerSwitcherState::default(),
+            add_server_form: servers::AddServerFormState::default(),
+            add_server_url_input,
+            add_server_name_input,
+            add_server_syncing_name: false,
+            edit_server_form: servers::EditServerFormState::default(),
+            edit_server_url_input,
+            edit_server_name_input,
+            edit_server_syncing_name: false,
+            server_confirm_action: None,
+            pending_server_nav: None,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
         app
     }
 
-    fn apply_authenticated_session(&mut self, session: LoginSuccess, cx: &mut Context<Self>) {
-        let user_id = session.user.id.clone();
-        self.error_message = None;
-        self.login_notice = None;
-        self.session = Some(session);
-        self.sidebar_loading = true;
-        self.sidebar_error = None;
-        self.ensure_avatar_loaded(&user_id, cx);
-        self.start_websocket(cx);
-        self.load_initial_workspace(cx);
+    fn server_session(&self) -> Option<mattermost::ServerSession> {
+        self.active_session.clone()
     }
 
-    fn stop_websocket(&mut self) {
-        self.websocket_generation = self.websocket_generation.wrapping_add(1);
-        if let Some(mut handle) = self.websocket_handle.take() {
-            handle.shutdown();
+    fn apply_runtime_effects(
+        &mut self,
+        effects: servers::RuntimeEffects,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        for warning in effects.warnings {
+            eprintln!("Warning: {warning}");
+        }
+
+        for ws_op in effects.ws {
+            match ws_op {
+                servers::WebSocketEffect::Connect {
+                    server_id,
+                    generation,
+                    server_url,
+                    token,
+                } => {
+                    self.connect_server_websocket(server_id, generation, server_url, token, cx);
+                }
+                servers::WebSocketEffect::Disconnect { server_id } => {
+                    if let Some(mut handle) = self.ws_handles.remove(&server_id) {
+                        handle.shutdown();
+                    }
+                }
+            }
+        }
+
+        if let Some(transition) = effects.workspace {
+            match transition {
+                servers::WorkspaceTransition::Activate {
+                    server_id: _,
+                    server_url,
+                    session,
+                    own_status,
+                    restore_nav,
+                } => {
+                    let user_id = session.user.id.clone();
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    self.pending_server_nav = restore_nav;
+                    if let Some(nav) = self.pending_server_nav.as_ref() {
+                        self.composer_drafts = nav.composer_drafts.clone();
+                    }
+                    self.error_message = None;
+                    self.login_notice = None;
+                    self.is_restoring_session = false;
+                    self.active_session = self.http_client.session(&session).ok();
+                    self.session = Some(session);
+                    self.own_status = own_status;
+                    self.sidebar_loading = true;
+                    self.sidebar_error = None;
+                    self.ensure_avatar_loaded(&user_id, cx);
+                    self.load_initial_workspace(cx);
+                }
+                servers::WorkspaceTransition::AwaitRestore {
+                    server_url,
+                    restore_nav,
+                    ..
+                } => {
+                    self.active_session = None;
+                    self.session = None;
+                    self.pending_server_nav = restore_nav;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    if let Some(nav) = self.pending_server_nav.as_ref() {
+                        self.composer_drafts = nav.composer_drafts.clone();
+                    }
+                    self.is_restoring_session = true;
+                }
+                servers::WorkspaceTransition::ShowSignIn {
+                    server_url,
+                    notice,
+                    error,
+                    ..
+                } => {
+                    self.active_session = None;
+                    self.session = None;
+                    self.pending_server_nav = None;
+                    self.is_restoring_session = false;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                        self.login_id_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                            state.focus(w, cx);
+                        });
+                        self.password_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                        });
+                    }
+                    self.login_notice = notice.map(Into::into);
+                    self.error_message = error.map(Into::into);
+                }
+                servers::WorkspaceTransition::ShowOnboarding => {
+                    self.active_session = None;
+                    self.session = None;
+                    self.pending_server_nav = None;
+                    self.is_restoring_session = false;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.reset_workspace_for_server_switch(w, cx);
+                        self.add_server_form.reset_fields();
+                        self.add_server_syncing_name = true;
+                        self.add_server_url_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                            state.focus(w, cx);
+                        });
+                        self.add_server_name_input.update(cx, |state, cx| {
+                            state.set_value("", w, cx);
+                        });
+                        self.add_server_syncing_name = false;
+                    }
+                }
+                servers::WorkspaceTransition::NavigateActive {
+                    team_id,
+                    channel_id,
+                    root_post_id,
+                } => {
+                    if self.session.is_some() {
+                        if let Some(tid) = team_id
+                            && self.active_team_id.as_deref() != Some(tid.as_str())
+                        {
+                            self.switch_team(tid, cx);
+                        }
+                        if let Some(ch_id) = channel_id
+                            && self.selected_channel_id.as_deref() != Some(ch_id.as_str())
+                        {
+                            self.select_channel(ch_id, cx);
+                        }
+                        if let Some(root_id) = root_post_id {
+                            self.open_thread(root_id, window.as_deref_mut(), cx);
+                        }
+                    }
+                }
+            }
+        }
+
+        for task in effects.tasks {
+            self.spawn_network_task(task, cx);
+        }
+
+        for timer in effects.timers {
+            self.spawn_unread_timer(timer, cx);
+        }
+
+        for notif in effects.notifications {
+            self.dispatch_posted_notification_for_server(
+                notif.server_id.as_str(),
+                &notif.session,
+                None,
+                notif.own_status.as_deref(),
+                notif.crt_enabled,
+                false,
+                None,
+                None,
+                "",
+                "",
+                &notif.posted,
+            );
+        }
+
+        let mut active_dirty = false;
+        for event in effects.active_ws_events {
+            if self.handle_websocket_event(event, cx) {
+                active_dirty = true;
+            }
+        }
+        if active_dirty {
+            cx.notify();
+        }
+
+        for signal in effects.shell {
+            match signal {
+                servers::ShellSignal::ActiveServerUrlChanged { server_url, .. } => {
+                    if self.session.is_none()
+                        && let Some(w) = window.as_deref_mut()
+                    {
+                        self.server_input.update(cx, |state, cx| {
+                            state.set_value(server_url, w, cx);
+                        });
+                    }
+                    cx.notify();
+                }
+                servers::ShellSignal::ServersChanged
+                | servers::ShellSignal::BadgesChanged(_)
+                | servers::ShellSignal::ServerSessionExpired { .. }
+                | servers::ShellSignal::ActiveServerCompatibilityChanged => cx.notify(),
+            }
         }
     }
 
-    fn start_websocket(&mut self, cx: &mut Context<Self>) {
-        self.stop_websocket();
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let Some(token) = session.token.clone().filter(|t| !t.is_empty()) else {
-            return;
-        };
-
-        let server_url = session.server_url.clone();
-        let generation = self.websocket_generation;
+    fn connect_server_websocket(
+        &mut self,
+        server_id: servers::ServerId,
+        generation: servers::WsGeneration,
+        server_url: String,
+        token: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut prev) = self.ws_handles.remove(&server_id) {
+            prev.shutdown();
+        }
         let (handle, rx) = websocket::start_websocket_client(server_url, token);
-        self.websocket_handle = Some(handle);
+        self.ws_handles.insert(server_id.clone(), handle);
 
         cx.spawn(async move |this, cx| {
             while let Some(batch) = rx.recv_batch().await {
                 let mut should_continue = true;
                 let _ = this.update(cx, |this, cx| {
-                    if this.websocket_generation != generation || this.session.is_none() {
-                        should_continue = false;
-                        return;
-                    }
-                    let mut should_notify = false;
                     for event in batch {
-                        if this.handle_websocket_event(event, cx) {
-                            should_notify = true;
+                        let Some(fx) = this
+                            .server_runtime
+                            .on_ws_event(&server_id, generation, event)
+                        else {
+                            should_continue = false;
+                            return;
+                        };
+                        if !fx.is_empty() {
+                            this.apply_runtime_effects(fx, None, cx);
                         }
-                    }
-                    if should_notify {
-                        cx.notify();
                     }
                 });
                 if !should_continue {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    fn spawn_network_task(&mut self, task: servers::NetworkTask, cx: &mut Context<Self>) {
+        match task {
+            servers::NetworkTask::ValidateStoredSession {
+                server_id,
+                auth_generation,
+                server_url,
+                token,
+                ..
+            } => {
+                let client = self.http_client.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.restore_session(&server_url, &token) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this.server_runtime.on_session_restored(
+                            &server_id,
+                            auth_generation,
+                            result,
+                        );
+                        this.apply_runtime_effects(fx, None, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::FetchTeamsUnread {
+                server_id,
+                generation,
+                session,
+            } => {
+                let client = self.http_client.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.session(&session)?.teams().unreads() })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this
+                            .server_runtime
+                            .finish_unread_sync(&server_id, generation, result);
+                        this.apply_runtime_effects(fx, None, cx);
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::FetchRemoteInfo {
+                server_id,
+                server_url,
+                is_canonical_check,
+            } => {
+                let client = self.http_client.clone();
+                cx.spawn(async move |this, cx| {
+                    let url_for_probe = server_url.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            use servers::ServerProbe as _;
+                            client.probe(&url_for_probe)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this.server_runtime.on_remote_info(
+                            &server_id,
+                            &server_url,
+                            is_canonical_check,
+                            result,
+                        );
+                        this.apply_runtime_effects(fx, None, cx);
+                    });
+                })
+                .detach();
+            }
+            servers::NetworkTask::LogoutRemote { session } => {
+                let client = self.http_client.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Ok(mm) = client.session(&session)
+                            && let Err(err) = mm.me().logout()
+                        {
+                            eprintln!("Warning: server logout request failed: {err}");
+                        }
+                    })
+                    .detach();
+            }
+        }
+    }
+
+    fn spawn_unread_timer(&mut self, timer: servers::TimerEffect, cx: &mut Context<Self>) {
+        let client = self.http_client.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(timer.delay).await;
+            let maybe_req = this
+                .update(cx, |this, _cx| {
+                    this.server_runtime
+                        .begin_unread_sync(&timer.server_id, timer.generation)
+                })
+                .ok()
+                .flatten();
+            let Some(req) = maybe_req else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.session(&req.session)?.teams().unreads() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let fx =
+                    this.server_runtime
+                        .finish_unread_sync(&req.server_id, req.generation, result);
+                this.apply_runtime_effects(fx, None, cx);
+            });
         })
         .detach();
     }
@@ -646,7 +1001,11 @@ impl LoginApp {
                     },
                     cx,
                 ),
-            websocket::WebSocketEvent::Hello { .. } | websocket::WebSocketEvent::Other => false,
+            websocket::WebSocketEvent::Hello { .. }
+            | websocket::WebSocketEvent::ChannelViewed
+            | websocket::WebSocketEvent::MultipleChannelsViewed
+            | websocket::WebSocketEvent::ChannelMemberUpdated
+            | websocket::WebSocketEvent::Other => false,
         }
     }
 
@@ -699,79 +1058,88 @@ impl LoginApp {
                 }
             }
         }
-        apply_preference_sync_events(
+        let changed = apply_preference_sync_events(
             &mut self.preferences,
             prefs,
             deleted,
             self.search.mode,
             &mut self.search.results,
             |id| cached_posts.get(id).cloned(),
-        )
+        );
+        if changed {
+            self.sync_active_runtime_state();
+        }
+        changed
     }
 
-    fn handle_posted_notification(
-        &mut self,
-        posted: &websocket::PostedEvent,
-        _cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        let current_user = &session.user;
-        let member = self
-            .sidebar_data
-            .as_ref()
-            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
-        let crt_enabled = self.display_settings().collapsed_reply_threads;
-        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
-
-        let decision =
-            notifications::should_skip_notification(&notifications::NotificationContext {
-                post: &posted.post,
-                current_user,
-                member,
-                channel_type: &posted.channel_type,
-                own_status: self.own_status.as_deref(),
-                mentions: &posted.mentions,
-                followers: &posted.followers,
-                crt_enabled,
-                window_is_active: self.window_is_active,
-                active_channel_id: self.selected_channel_id.as_deref(),
-                active_thread_root_id,
-            });
-        if decision != notifications::NotificationDecision::Notify {
-            return;
+    fn server_display_name_for_notification(&self, server_id: &str, server_url: &str) -> String {
+        let id = servers::ServerId(server_id.to_string());
+        if let Some(entry) = self.server_runtime.server_by_id(&id)
+            && !entry.name.trim().is_empty()
+        {
+            return entry.name.trim().to_string();
         }
-
-        let server_name = session
-            .server_url
+        server_url
             .trim()
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .split('/')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Mattermost");
+            .unwrap_or("Mattermost")
+            .to_string()
+    }
+
+    fn dispatch_posted_notification_for_server(
+        &self,
+        server_id: &str,
+        session: &LoginSuccess,
+        member: Option<&mattermost::ChannelMember>,
+        own_status: Option<&str>,
+        crt_enabled: bool,
+        window_is_active: bool,
+        active_channel_id: Option<&str>,
+        active_thread_root_id: Option<&str>,
+        fallback_channel_display_name: &str,
+        fallback_sender_name: &str,
+        posted: &websocket::PostedEvent,
+    ) {
+        let current_user = &session.user;
+        let decision =
+            notifications::should_skip_notification(&notifications::NotificationContext {
+                post: &posted.post,
+                current_user,
+                member,
+                channel_type: &posted.channel_type,
+                own_status,
+                mentions: &posted.mentions,
+                followers: &posted.followers,
+                crt_enabled,
+                window_is_active,
+                active_channel_id,
+                active_thread_root_id,
+            });
+        if decision != notifications::NotificationDecision::Notify {
+            return;
+        }
+
+        let display_name =
+            self.server_display_name_for_notification(server_id, &session.server_url);
+        let server_label =
+            notifications::notification_server_label(self.server_runtime.len(), &display_name);
         let channel_display_name = if !posted.channel_display_name.trim().is_empty() {
             posted.channel_display_name.as_str()
         } else {
-            self.sidebar_data
-                .as_ref()
-                .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
-                .map(|c| c.display_name.as_str())
-                .unwrap_or("")
+            fallback_channel_display_name
         };
         let sender_name = if !posted.sender_name.trim().is_empty() {
             posted.sender_name.as_str()
         } else {
-            self.users_by_id
-                .get(&posted.post.user_id)
-                .map(|u| u.username.as_str())
-                .unwrap_or("")
+            fallback_sender_name
         };
 
         let formatted = notifications::format_notification(
-            server_name,
+            server_label,
             channel_display_name,
             &posted.channel_type,
             sender_name,
@@ -790,6 +1158,7 @@ impl LoginApp {
             sound_enabled,
             sound,
             notifications::NotificationClickTarget {
+                server_id: server_id.to_string(),
                 team_id: posted.team_id.clone(),
                 channel_id: posted.post.channel_id.clone(),
                 root_post_id,
@@ -798,94 +1167,98 @@ impl LoginApp {
         );
     }
 
+    fn handle_posted_notification(
+        &mut self,
+        posted: &websocket::PostedEvent,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let server_id = self
+            .server_runtime
+            .active_server_id()
+            .map(|id| id.0)
+            .unwrap_or_default();
+        let member = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
+        let fallback_channel_display_name = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.channels.iter().find(|c| c.id == posted.post.channel_id))
+            .map(|c| c.display_name.as_str())
+            .unwrap_or("");
+        let fallback_sender_name = self
+            .users_by_id
+            .get(&posted.post.user_id)
+            .map(|u| u.username.as_str())
+            .unwrap_or("");
+
+        self.dispatch_posted_notification_for_server(
+            &server_id,
+            session,
+            member,
+            self.own_status.as_deref(),
+            crt_enabled,
+            self.window_is_active,
+            self.selected_channel_id.as_deref(),
+            active_thread_root_id,
+            fallback_channel_display_name,
+            fallback_sender_name,
+            posted,
+        );
+    }
+
     fn navigate_to_notification(
         &mut self,
         target: notifications::NotificationClickTarget,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if self.session.is_none() {
-            return;
+        let leaving = window
+            .as_deref_mut()
+            .and_then(|w| self.capture_active_session_context(w, cx));
+        match self.server_runtime.on_notification_click(target, leaving) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
         }
-        if !target.team_id.is_empty()
-            && self.active_team_id.as_deref() != Some(target.team_id.as_str())
-        {
-            self.switch_team(target.team_id, cx);
-        }
-        if self.selected_channel_id.as_deref() != Some(target.channel_id.as_str()) {
-            self.select_channel(target.channel_id, cx);
-        }
-        if let Some(root_post_id) = target.root_post_id
-            && !root_post_id.is_empty()
-        {
-            self.open_thread(root_post_id, window, cx);
-        }
-        cx.notify();
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        enum RestoreOutcome {
-            NoSession,
-            KeyringError(String),
-            Restored(LoginSuccess),
-            Failed {
-                server_url: String,
-                error: mattermost::RestoreSessionError,
-            },
-        }
-
+        let config_path = servers::default_config_path().ok();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
-                let outcome = cx
+                let opened = cx
                     .background_executor()
                     .spawn(async move {
-                        let stored = match session_store::load_session() {
-                            Ok(Some(stored)) => stored,
-                            Ok(None) => return RestoreOutcome::NoSession,
-                            Err(err) => return RestoreOutcome::KeyringError(err),
-                        };
-
-                        match mattermost::restore_session(&stored.server_url, &stored.token) {
-                            Ok(session) => RestoreOutcome::Restored(session),
-                            Err(error) => {
-                                if matches!(error, mattermost::RestoreSessionError::Unauthorized(_))
-                                {
-                                    let _ = session_store::clear_session();
-                                }
-                                RestoreOutcome::Failed {
-                                    server_url: stored.server_url,
-                                    error,
-                                }
-                            }
-                        }
+                        servers::ServerRuntime::open(
+                            servers::RuntimeConfig::with_path(config_path),
+                            Box::new(servers::KeyringCredentialStore),
+                        )
                     })
                     .await;
 
                 let _ = cx.update(|window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_restoring_session = false;
-                        match outcome {
-                            RestoreOutcome::NoSession => {}
-                            RestoreOutcome::KeyringError(err) => {
-                                eprintln!("Warning: failed to load session from OS keyring: {err}");
+                        match opened {
+                            Ok((rt, effects)) => {
+                                this.server_runtime = rt;
+                                this.apply_runtime_effects(effects, Some(window), cx);
                             }
-                            RestoreOutcome::Restored(session) => {
-                                this.apply_authenticated_session(session, cx);
-                            }
-                            RestoreOutcome::Failed { server_url, error } => {
-                                this.server_input.update(cx, |state, cx| {
-                                    state.set_value(server_url, window, cx);
-                                });
-                                let message = match error {
-                                    mattermost::RestoreSessionError::Unauthorized(_) => {
-                                        "Saved session expired. Please sign in again.".to_string()
-                                    }
-                                    mattermost::RestoreSessionError::Other(msg) => {
-                                        format!("Could not restore session: {msg}")
-                                    }
-                                };
-                                this.error_message = Some(message.into());
+                            Err(err) => {
+                                eprintln!("Warning: failed to load server config: {err}");
+                                this.error_message = Some(err.to_string().into());
                             }
                         }
                         cx.notify();
@@ -943,6 +1316,426 @@ impl LoginApp {
                 self.submit_search(0, Some(window), cx);
             }
             _ => {}
+        }
+    }
+
+    fn on_add_server_url_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let url = state.read(cx).value().to_string();
+                self.schedule_add_server_validation(url, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.add_server_form.can_connect() {
+                    self.commit_add_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_add_server_name_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                if !self.add_server_syncing_name {
+                    let name = state.read(cx).value().to_string();
+                    self.add_server_form.on_name_changed(name);
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.add_server_form.can_connect() {
+                    self.commit_add_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule_add_server_validation(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.add_server_form.on_url_changed(url.clone());
+        cx.notify();
+        if url.trim().is_empty() {
+            return;
+        }
+
+        let entries = self.server_runtime.config_snapshot();
+        let client = self.http_client.clone();
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(450))
+                    .await;
+
+                let is_current = cx
+                    .update(|_, cx| {
+                        entity
+                            .read_with(cx, |this, _| {
+                                this.add_server_form.validation_generation == generation
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !is_current {
+                    return;
+                }
+
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        servers::validate_server_url_against_entries(&url, &entries, None, &client)
+                    })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this
+                            .add_server_form
+                            .apply_validation_result(generation, result)
+                        {
+                            if !this.add_server_form.name_manually_edited {
+                                let suggested = this.add_server_form.name_text.clone();
+                                this.add_server_syncing_name = true;
+                                this.add_server_name_input.update(cx, |state, cx| {
+                                    state.set_value(suggested, window, cx);
+                                });
+                                this.add_server_syncing_name = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    pub(crate) fn open_add_server_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_server_form.open_modal();
+        self.add_server_syncing_name = true;
+        self.add_server_url_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        self.add_server_name_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        self.add_server_syncing_name = false;
+        cx.notify();
+    }
+
+    pub(crate) fn close_add_server_modal(&mut self, cx: &mut Context<Self>) {
+        self.add_server_form.close_modal();
+        cx.notify();
+    }
+
+    fn capture_active_session_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<servers::ActiveSessionContext> {
+        self.session.as_ref()?;
+        self.sync_composer_drafts(window, cx);
+        Some(servers::ActiveSessionContext {
+            crt_enabled: self.display_settings().collapsed_reply_threads,
+            own_status: self.own_status.clone(),
+            navigation: servers::ServerNavigationState {
+                active_team_id: self.active_team_id.clone(),
+                selected_channel_id: self.selected_channel_id.clone(),
+                active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+                composer_drafts: self.composer_drafts.clone(),
+            },
+        })
+    }
+
+    pub(crate) fn commit_add_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let leaving = self.capture_active_session_context(window, cx);
+        match self
+            .add_server_form
+            .commit(&mut self.server_runtime, leaving)
+        {
+            Ok((_saved_id, effects)) => {
+                self.add_server_syncing_name = true;
+                self.add_server_url_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_name_input.update(cx, |state, cx| {
+                    state.set_value("", window, cx);
+                });
+                self.add_server_syncing_name = false;
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    fn on_edit_server_url_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                let url = state.read(cx).value().to_string();
+                self.schedule_edit_server_validation(url, window, cx);
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.edit_server_form.can_save() {
+                    self.commit_edit_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_edit_server_name_event(
+        &mut self,
+        state: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                if !self.edit_server_syncing_name {
+                    let name = state.read(cx).value().to_string();
+                    self.edit_server_form.on_name_changed(name);
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                if self.edit_server_form.can_save() {
+                    self.commit_edit_server_form(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn schedule_edit_server_validation(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(generation) = self.edit_server_form.on_url_changed(url.clone()) else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+
+        let exclude_id = self
+            .edit_server_form
+            .editing_server_id
+            .as_ref()
+            .map(|id| id.0.clone());
+        let entries = self.server_runtime.config_snapshot();
+        let client = self.http_client.clone();
+        let entity = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(450))
+                    .await;
+
+                let is_current = cx
+                    .update(|_, cx| {
+                        entity
+                            .read_with(cx, |this, _| {
+                                this.edit_server_form.validation_generation == generation
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !is_current {
+                    return;
+                }
+
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        servers::validate_server_url_against_entries(
+                            &url,
+                            &entries,
+                            exclude_id.as_deref(),
+                            &client,
+                        )
+                    })
+                    .await;
+
+                let _ = cx.update(|window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this
+                            .edit_server_form
+                            .apply_validation_result(generation, result)
+                        {
+                            if !this.edit_server_form.name_manually_edited {
+                                let suggested = this.edit_server_form.name_text.clone();
+                                this.edit_server_syncing_name = true;
+                                this.edit_server_name_input.update(cx, |state, cx| {
+                                    state.set_value(suggested, window, cx);
+                                });
+                                this.edit_server_syncing_name = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+    }
+
+    pub(crate) fn open_edit_server_modal(
+        &mut self,
+        server_id: &servers::ServerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server_runtime.server_by_id(server_id).cloned() else {
+            return;
+        };
+        let remote_info = self.server_runtime.remote_info(server_id).cloned();
+        self.edit_server_form
+            .open_for_server(&server, remote_info.as_ref());
+        self.edit_server_syncing_name = true;
+        self.edit_server_url_input.update(cx, |state, cx| {
+            state.set_value(server.url, window, cx);
+        });
+        self.edit_server_name_input.update(cx, |state, cx| {
+            state.set_value(server.name, window, cx);
+            state.focus(window, cx);
+        });
+        self.edit_server_syncing_name = false;
+        cx.notify();
+    }
+
+    pub(crate) fn close_edit_server_modal(&mut self, cx: &mut Context<Self>) {
+        self.edit_server_form.close_modal();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_edit_server_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.edit_server_form.commit(&mut self.server_runtime) {
+            Ok((_edited_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn prompt_remove_server(
+        &mut self,
+        server_id: &servers::ServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self.server_runtime.server_by_id(server_id) else {
+            return;
+        };
+        let server_name = if server.name.is_empty() {
+            server.url.clone()
+        } else {
+            server.name.clone()
+        };
+        self.server_confirm_action = Some(servers::ServerConfirmAction::RemoveServer {
+            server_id: server_id.clone(),
+            server_name,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn prompt_clear_server_data(&mut self, cx: &mut Context<Self>) {
+        let Some(server_id) = self.edit_server_form.editing_server_id.clone() else {
+            return;
+        };
+        let Some(server) = self.server_runtime.server_by_id(&server_id) else {
+            return;
+        };
+        let server_name = if server.name.is_empty() {
+            server.url.clone()
+        } else {
+            server.name.clone()
+        };
+        self.server_confirm_action = Some(servers::ServerConfirmAction::ClearServerData {
+            server_id,
+            server_name,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn prompt_clear_all_data(&mut self, cx: &mut Context<Self>) {
+        self.server_confirm_action = Some(servers::ServerConfirmAction::ClearAllData);
+        cx.notify();
+    }
+
+    pub(crate) fn close_server_confirm_modal(&mut self, cx: &mut Context<Self>) {
+        self.server_confirm_action = None;
+        cx.notify();
+    }
+
+    pub(crate) fn execute_server_confirm_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = self.server_confirm_action.take() else {
+            return;
+        };
+        let toast = match &action {
+            servers::ServerConfirmAction::ClearServerData { server_id, .. } => {
+                if self.edit_server_form.is_modal_open
+                    && self.edit_server_form.editing_server_id.as_ref() == Some(server_id)
+                {
+                    self.edit_server_form.close_modal();
+                }
+                Some("Cleared server data.")
+            }
+            servers::ServerConfirmAction::ClearAllData => {
+                if self.edit_server_form.is_modal_open {
+                    self.edit_server_form.close_modal();
+                }
+                Some("Cleared all server data.")
+            }
+            servers::ServerConfirmAction::RemoveServer { server_id, .. } => {
+                if self.edit_server_form.editing_server_id.as_ref() == Some(server_id) {
+                    self.edit_server_form.close_modal();
+                }
+                None
+            }
+        };
+        match self.server_runtime.execute_confirm(action) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                if let Some(msg) = toast {
+                    self.show_toast(msg, false, cx);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
         }
     }
 
@@ -1006,7 +1799,10 @@ impl LoginApp {
     }
 
     pub(crate) fn fetch_recent_mentions(&mut self, page: usize, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let Some(terms) = search::build_recent_mentions_query(&session.user) else {
@@ -1041,7 +1837,9 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::search_posts(&session, None, &request, &known_user_ids)
+                    mm.posts()
+                        .search(None, &request, &known_user_ids)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -1076,7 +1874,7 @@ impl LoginApp {
     }
 
     pub(crate) fn fetch_saved_messages(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -1095,7 +1893,7 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_flagged_posts(&session, &known_user_ids) })
+                .spawn(async move { mm.posts().saved(&known_user_ids).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -1266,7 +2064,7 @@ impl LoginApp {
         _window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let terms = self.search.query.trim().to_string();
@@ -1308,12 +2106,9 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::search_posts(
-                        &session,
-                        team_id.as_deref(),
-                        &request,
-                        &known_user_ids,
-                    )
+                    mm.posts()
+                        .search(team_id.as_deref(), &request, &known_user_ids)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -1344,7 +2139,7 @@ impl LoginApp {
         channel_ids: impl IntoIterator<Item = String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -1376,11 +2171,11 @@ impl LoginApp {
                         let mut channels = Vec::new();
                         let mut dm_user_ids = Vec::new();
                         for cid in missing_for_bg {
-                            if let Ok(ch) = mattermost::fetch_channel(&session, &cid) {
+                            if let Ok(ch) = mm.channels().get(&cid) {
                                 if ch.channel_type == "D"
                                     && let Some(teammate_id) =
                                         mattermost::get_user_id_from_channel_name(
-                                            &session.user.id,
+                                            mm.user_id(),
                                             &ch.name,
                                         )
                                     && !known_user_ids.contains(&teammate_id)
@@ -1393,7 +2188,7 @@ impl LoginApp {
                         let users = if dm_user_ids.is_empty() {
                             HashMap::new()
                         } else {
-                            mattermost::fetch_users_by_ids(&session, &dm_user_ids)
+                            mm.users().by_ids(&dm_user_ids).unwrap_or_default()
                         };
                         (channels, users)
                     })
@@ -1469,7 +2264,12 @@ impl LoginApp {
             return;
         }
 
-        let server_url = self.server_input.read(cx).value().to_string();
+        let target_server_id = self.server_runtime.active_server_id();
+        let server_url = self
+            .server_runtime
+            .active_server()
+            .map(|s| s.url.clone())
+            .unwrap_or_else(|| self.server_input.read(cx).value().to_string());
         let login_id = self.login_id_input.read(cx).value().to_string();
         let password = self.password_input.read(cx).value().to_string();
 
@@ -1478,37 +2278,32 @@ impl LoginApp {
         self.login_notice = None;
         cx.notify();
 
+        let client = self.http_client.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::login(&server_url, &login_id, &password) })
+                    .spawn(async move { client.login(&server_url, &login_id, &password) })
                     .await;
 
-                let _ = cx.update(|_window, cx| {
+                let _ = cx.update(|window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.is_loading = false;
                         match result {
-                            Ok(session) => {
-                                if let Some(token) = session.token.clone() {
-                                    let server_url = session.server_url.clone();
-                                    cx.background_executor()
-                                        .spawn(async move {
-                                            if let Err(err) =
-                                                session_store::save_session(&server_url, &token)
-                                            {
-                                                eprintln!(
-                                                    "Warning: failed to save session to OS keyring: {err}"
-                                                );
-                                            }
-                                        })
-                                        .detach();
+                            Ok(session) => match this
+                                .server_runtime
+                                .sign_in(target_server_id.as_ref(), session)
+                            {
+                                Ok((_id, effects)) => {
+                                    this.apply_runtime_effects(effects, Some(window), cx);
                                 }
-                                this.apply_authenticated_session(session, cx);
-                            }
+                                Err(err) => {
+                                    this.error_message = Some(err.to_string().into());
+                                }
+                            },
                             Err(err) => {
-                                this.error_message = Some(err.into());
+                                this.error_message = Some(err.to_string().into());
                             }
                         }
                         cx.notify();
@@ -1546,10 +2341,24 @@ impl LoginApp {
             .next()
     }
 
+    fn sync_active_runtime_state(&mut self) {
+        self.server_runtime.update_active_session_state(
+            self.display_settings().collapsed_reply_threads,
+            self.own_status.clone(),
+        );
+    }
+
     fn load_initial_workspace(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
+        let current_user = self.session.as_ref().map(|s| s.user.clone());
+        let request_server_id = self.server_runtime.active_server_id();
+        let request_server_url = self
+            .server_runtime
+            .active_server()
+            .map(|s| s.url.clone())
+            .unwrap_or_default();
 
         self.sidebar_loading = true;
         self.sidebar_error = None;
@@ -1558,10 +2367,13 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_initial_workspace(&session) })
+                .spawn(async move { mm.fetch_initial_workspace(current_user.as_ref()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.server_runtime.active_server_id() != request_server_id {
+                    return;
+                }
                 this.sidebar_loading = false;
                 match result {
                     Ok(workspace) => {
@@ -1569,8 +2381,18 @@ impl LoginApp {
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
+                        if let Some(active_id) = request_server_id.as_ref() {
+                            let fx = this.server_runtime.on_remote_info(
+                                active_id,
+                                &request_server_url,
+                                false,
+                                Ok(this.server_client_config.to_remote_info()),
+                            );
+                            this.apply_runtime_effects(fx, None, cx);
+                        }
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
+                        this.sync_active_runtime_state();
                         this.own_dnd_end_time = if this.own_status.as_deref() == Some("dnd") {
                             workspace.own_dnd_end_time.or(this.own_dnd_end_time)
                         } else {
@@ -1587,15 +2409,54 @@ impl LoginApp {
                             );
                         }
                         let display = this.display_settings();
-                        let initial_channel = match (&workspace.sidebar, &this.session) {
-                            (Some(sidebar), Some(session)) => {
-                                Self::pick_initial_channel(sidebar, session, &display)
+                        let pending_nav = this.pending_server_nav.take();
+                        if let Some(ref nav) = pending_nav
+                            && let Some(saved_team_id) = nav.active_team_id.clone()
+                            && this.teams.iter().any(|t| t.id == saved_team_id)
+                            && this.active_team_id.as_deref() != Some(saved_team_id.as_str())
+                        {
+                            this.active_team_id = Some(saved_team_id);
+                            this.sidebar_data = workspace.sidebar;
+                            this.pending_jump =
+                                nav.selected_channel_id
+                                    .clone()
+                                    .map(|channel_id| PendingJump {
+                                        channel_id,
+                                        thread_root_id: nav.active_thread_root_id.clone(),
+                                    });
+                            this.load_custom_emojis(cx);
+                            this.refresh_sidebar(cx);
+                            cx.notify();
+                            return;
+                        }
+
+                        let restored_channel = pending_nav.as_ref().and_then(|nav| {
+                            nav.selected_channel_id.as_ref().and_then(|ch_id| {
+                                workspace
+                                    .sidebar
+                                    .as_ref()
+                                    .filter(|s| s.channels.iter().any(|c| &c.id == ch_id))
+                                    .map(|_| ch_id.clone())
+                            })
+                        });
+                        let restored_thread = pending_nav
+                            .as_ref()
+                            .and_then(|nav| nav.active_thread_root_id.clone());
+
+                        let initial_channel = restored_channel.or_else(|| {
+                            match (&workspace.sidebar, &this.session) {
+                                (Some(sidebar), Some(session)) => {
+                                    Self::pick_initial_channel(sidebar, session, &display)
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        };
+                        });
                         this.sidebar_data = workspace.sidebar;
                         if let Some(ch_id) = initial_channel {
-                            this.select_channel(ch_id, cx);
+                            this.select_channel(ch_id.clone(), cx);
+                            if let Some(root_id) = restored_thread {
+                                this.open_thread_in_channel(ch_id, root_id, None, cx);
+                            }
                         } else {
                             this.selected_channel_id = None;
                             this.rebuild_active_timeline(false, cx);
@@ -1603,7 +2464,7 @@ impl LoginApp {
                         this.load_custom_emojis(cx);
                     }
                     Err(err) => {
-                        this.sidebar_error = Some(err.into());
+                        this.sidebar_error = Some(err.to_string().into());
                     }
                 }
                 cx.notify();
@@ -1626,9 +2487,10 @@ impl LoginApp {
     }
 
     pub(crate) fn refresh_sidebar(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
+        let current_user = self.session.as_ref().map(|s| s.user.clone());
         let Some(team_id) = self.active_team_id.clone() else {
             self.load_initial_workspace(cx);
             return;
@@ -1642,9 +2504,10 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { mattermost::fetch_team_sidebar(&session, &team_id, &preferences) },
-                )
+                .spawn(async move {
+                    mm.teams()
+                        .sidebar(&team_id, &preferences, current_user.as_ref())
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -1691,7 +2554,7 @@ impl LoginApp {
                         }
                     }
                     Err(err) => {
-                        this.sidebar_error = Some(err.into());
+                        this.sidebar_error = Some(err.to_string().into());
                     }
                 }
                 cx.notify();
@@ -1718,15 +2581,15 @@ impl LoginApp {
         }
         cx.notify();
 
-        if let (Some(session), Some(team_id), Some(category)) = (
-            self.session.clone(),
+        if let (Some(mm), Some(team_id), Some(category)) = (
+            self.server_session(),
             self.active_team_id.clone(),
             updated_category,
         ) && !category.id.starts_with("local_")
         {
             cx.background_executor()
                 .spawn(async move {
-                    let _ = mattermost::update_sidebar_category(&session, &team_id, &category);
+                    let _ = mm.teams().update_sidebar_category(&team_id, &category);
                 })
                 .detach();
         }
@@ -1807,8 +2670,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        if let (Some(session), Some(team_id)) = (self.session.clone(), self.active_team_id.clone())
-        {
+        if let (Some(mm), Some(team_id)) = (self.server_session(), self.active_team_id.clone()) {
             let server_cats: Vec<SidebarCategory> = categories_to_persist
                 .into_iter()
                 .filter(|c| !c.id.starts_with("local_"))
@@ -1817,7 +2679,7 @@ impl LoginApp {
                 cx.background_executor()
                     .spawn(async move {
                         for cat in server_cats {
-                            let _ = mattermost::update_sidebar_category(&session, &team_id, &cat);
+                            let _ = mm.teams().update_sidebar_category(&team_id, &cat);
                         }
                     })
                     .detach();
@@ -1844,7 +2706,7 @@ impl LoginApp {
         if trimmed.is_empty() || self.avatars.contains_key(trimmed) {
             return;
         }
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let target_id = trimmed.to_string();
@@ -1854,7 +2716,7 @@ impl LoginApp {
             let fetch_id = target_id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_user_avatar(&session, &fetch_id) })
+                .spawn(async move { mm.users().avatar(&fetch_id) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -1930,7 +2792,7 @@ impl LoginApp {
         if trimmed.is_empty() || self.file_previews.contains_key(trimmed) {
             return;
         }
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let target_id = trimmed.to_string();
@@ -1941,9 +2803,7 @@ impl LoginApp {
             let fetch_id = target_id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    mattermost::fetch_file_preview(&session, &fetch_id, has_preview_image)
-                })
+                .spawn(async move { mm.files().preview(&fetch_id, has_preview_image) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -2036,7 +2896,7 @@ impl LoginApp {
         user_ids: impl IntoIterator<Item = &'a str>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let empty_statuses = HashMap::new();
@@ -2060,7 +2920,7 @@ impl LoginApp {
             let fetch_ids = missing.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_user_statuses(&session, &fetch_ids) })
+                .spawn(async move { mm.users().statuses(&fetch_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 for id in &missing {
@@ -2141,6 +3001,7 @@ impl LoginApp {
         let send_mode = self.advanced_settings().send_on_ctrl_enter;
         self.channel_composer.sync_submit_on_enter(send_mode, cx);
         self.thread_composer.sync_submit_on_enter(send_mode, cx);
+        self.sync_active_runtime_state();
         self.rebuild_active_timeline(true, cx);
         cx.notify();
     }
@@ -2309,14 +3170,12 @@ impl LoginApp {
         self.rebuild_active_timeline(false, cx);
         self.load_channel_posts(channel_id.clone(), None, true, cx);
 
-        if let Some(session) = self.session.clone() {
+        if let Some(mm) = self.server_session() {
             cx.background_executor()
                 .spawn(async move {
-                    let _ = mattermost::mark_channel_viewed(
-                        &session,
-                        &channel_id,
-                        prev_channel_id.as_deref(),
-                    );
+                    let _ = mm
+                        .channels()
+                        .mark_viewed(&channel_id, prev_channel_id.as_deref());
                 })
                 .detach();
         }
@@ -2340,7 +3199,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -2350,7 +3209,7 @@ impl LoginApp {
                 .spawn(async move {
                     let mut failed = false;
                     for channel_id in &channel_ids {
-                        if mattermost::mark_channel_viewed(&session, channel_id, None).is_err() {
+                        if mm.channels().mark_viewed(channel_id, None).is_err() {
                             failed = true;
                         }
                     }
@@ -2374,7 +3233,7 @@ impl LoginApp {
         include_stats: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -2422,15 +3281,12 @@ impl LoginApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::fetch_channel_posts(
-                        &session,
-                        &ch_id,
-                        before_post_id.as_deref(),
-                        60,
-                        &known_user_ids,
-                        &gm_usernames_to_resolve,
-                        include_stats,
-                    )
+                    let query = mattermost::ChannelPostsQuery::new(&ch_id, &known_user_ids)
+                        .before(before_post_id.as_deref())
+                        .per_page(60)
+                        .resolve_gm_usernames(&gm_usernames_to_resolve)
+                        .with_stats(include_stats);
+                    mm.channels().posts(&query)
                 })
                 .await;
 
@@ -2455,7 +3311,7 @@ impl LoginApp {
                         } else {
                             cache.is_loading = false;
                         }
-                        cache.error = Some(err.into());
+                        cache.error = Some(err.to_string().into());
                     }
                 }
 
@@ -2506,7 +3362,7 @@ impl LoginApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
 
@@ -2539,12 +3395,10 @@ impl LoginApp {
         let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
         cx.spawn(async move |this, cx| {
             let root_id = root_post_id.clone();
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        mattermost::fetch_post_thread(&session, &root_id, &known_user_ids)
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { mm.posts().thread(&root_id, &known_user_ids) })
+                .await;
 
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -2589,7 +3443,7 @@ impl LoginApp {
                             && thread.root_post_id == root_post_id
                         {
                             thread.is_loading = false;
-                            thread.error = Some(err.into());
+                            thread.error = Some(err.to_string().into());
                         }
                     }
                 }
@@ -2610,13 +3464,13 @@ impl LoginApp {
     }
 
     fn load_custom_emojis(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::fetch_custom_emojis(&session) })
+                .spawn(async move { mm.custom_emojis() })
                 .await;
             if let Ok(emojis) = result {
                 let _ = this.update(cx, |this, cx| {
@@ -3255,7 +4109,7 @@ impl LoginApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -3319,14 +4173,12 @@ impl LoginApp {
                     continue;
                 };
 
-                let session_clone = session.clone();
+                let mm_clone = mm.clone();
                 let ch_clone = channel_id.clone();
                 let fname_clone = filename.clone();
                 let upload_res = cx
                     .background_executor()
-                    .spawn(async move {
-                        mattermost::upload_file(&session_clone, &ch_clone, &fname_clone, &bytes)
-                    })
+                    .spawn(async move { mm_clone.files().upload(&ch_clone, &fname_clone, &bytes) })
                     .await;
 
                 let _ = this.update(cx, |this, cx| {
@@ -3350,7 +4202,7 @@ impl LoginApp {
                     if let Some(att) = attachments.iter_mut().find(|a| a.local_id == local_id) {
                         att.status = match upload_res {
                             Ok(info) => composer::AttachmentStatus::Uploaded(info),
-                            Err(err) => composer::AttachmentStatus::Failed(err),
+                            Err(err) => composer::AttachmentStatus::Failed(err.to_string()),
                         };
                     }
                     cx.notify();
@@ -3366,7 +4218,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let is_thread = target.is_thread();
@@ -3405,7 +4257,7 @@ impl LoginApp {
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::create_post(&session, &request) })
+                    .spawn(async move { mm.posts().create(&request).map_err(|e| e.to_string()) })
                     .await;
 
                 let _ = cx.update(|window, cx| {
@@ -3615,7 +4467,7 @@ impl LoginApp {
     }
 
     pub(crate) fn save_custom_status(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let now = self.current_zoned_now();
@@ -3641,13 +4493,14 @@ impl LoginApp {
         };
         cx.notify();
 
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let payload_for_req = payload.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::update_custom_status(&session, &user_id, &payload_for_req)
+                    mm.me()
+                        .update_custom_status(&payload_for_req)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -3676,7 +4529,7 @@ impl LoginApp {
     }
 
     pub(crate) fn clear_custom_status(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         self.account_menu.close();
@@ -3689,11 +4542,10 @@ impl LoginApp {
         }
         cx.notify();
 
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::unset_custom_status(&session, &user_id) })
+                .spawn(async move { mm.me().unset_custom_status().map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -3723,16 +4575,17 @@ impl LoginApp {
         target: mattermost::CustomStatus,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let user_id = session.user.id.clone();
         cx.spawn(async move |this, cx| {
             let target_for_req = target.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::remove_recent_custom_status(&session, &user_id, &target_for_req)
+                    mm.me()
+                        .remove_recent_custom_status(&target_for_req)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -3873,10 +4726,10 @@ impl LoginApp {
         save_auto_reset_pref: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let user_id = session.user.id.clone();
+        let user_id = mm.user_id().to_string();
         let statuses = self
             .sidebar_data
             .as_mut()
@@ -3887,6 +4740,7 @@ impl LoginApp {
         {
             return;
         }
+        self.sync_active_runtime_state();
         let prev_dnd_end_time = self.own_dnd_end_time;
         self.own_dnd_end_time = if status == account::PresenceStatus::DoNotDisturb {
             dnd_end_time
@@ -3909,25 +4763,29 @@ impl LoginApp {
                 .spawn(async move {
                     let saved_pref = if save_auto_reset_pref {
                         let pref = mattermost::Preference::auto_reset_manual_status(&user_id);
-                        mattermost::save_preferences(&session, std::slice::from_ref(&pref))?;
+                        mm.me()
+                            .save_preferences(std::slice::from_ref(&pref))
+                            .map_err(|e| e.to_string())?;
                         Some(pref)
                     } else {
                         None
                     };
                     let updated_user = if disable_auto_responder {
-                        Some(mattermost::patch_current_user_notify_props(
-                            &session,
-                            &[("auto_responder_active".to_string(), "false".to_string())],
-                        )?)
+                        Some(
+                            mm.me()
+                                .patch_notify_props(&[(
+                                    "auto_responder_active".to_string(),
+                                    "false".to_string(),
+                                )])
+                                .map_err(|e| e.to_string())?,
+                        )
                     } else {
                         None
                     };
-                    let updated_status = mattermost::update_user_status(
-                        &session,
-                        &user_id,
-                        &status_str,
-                        dnd_end_time,
-                    )?;
+                    let updated_status = mm
+                        .me()
+                        .update_presence(&status_str, dnd_end_time)
+                        .map_err(|e| e.to_string())?;
                     Ok((updated_status, saved_pref, updated_user))
                 })
                 .await;
@@ -3970,6 +4828,7 @@ impl LoginApp {
                             &mut this.own_status,
                             statuses,
                         );
+                        this.sync_active_runtime_state();
                     }
                     Err(err) => {
                         this.own_dnd_end_time = prev_dnd_end_time;
@@ -3983,6 +4842,7 @@ impl LoginApp {
                             &mut this.own_status,
                             statuses,
                         );
+                        this.sync_active_runtime_state();
                         this.show_toast(format!("Failed to update status: {err}"), true, cx);
                     }
                 }
@@ -3992,21 +4852,7 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prev_session = self.session.take();
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(session) = prev_session
-                    && let Err(err) = mattermost::logout_user(&session)
-                {
-                    eprintln!("Warning: server logout request failed: {err}");
-                }
-                if let Err(err) = session_store::clear_session() {
-                    eprintln!("Warning: failed to clear session from OS keyring: {err}");
-                }
-            })
-            .detach();
-        self.stop_websocket();
+    fn reset_workspace_for_server_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.account_menu = account::AccountMenuState::default();
         self.custom_status_modal = None;
         self.own_status = None;
@@ -4064,7 +4910,70 @@ impl LoginApp {
         self.password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.clear_profile_password_inputs(window, cx);
-        cx.notify();
+    }
+
+    pub(crate) fn reorder_server_by_id(
+        &mut self,
+        dragged_id: &servers::ServerId,
+        target_id: &servers::ServerId,
+        cx: &mut Context<Self>,
+    ) {
+        match self.server_runtime.move_server(dragged_id, target_id) {
+            Ok(effects) => {
+                if self.server_switcher.is_open {
+                    self.server_switcher.selected_index = self.server_runtime.active_server_index();
+                }
+                self.apply_runtime_effects(effects, None, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to reorder servers in config.json: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn switch_to_server_by_number(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.server_id_at_shortcut_number(number) else {
+            return;
+        };
+        self.server_switcher.close();
+        self.switch_to_server(server_id, window, cx);
+    }
+
+    pub(crate) fn switch_to_server(
+        &mut self,
+        server_id: servers::ServerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaving = self.capture_active_session_context(window, cx);
+        match self.server_runtime.switch_to(&server_id, leaving) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to switch server: {err}");
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.server_runtime.sign_out() {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
     }
 
     pub(crate) fn show_toast(
@@ -4204,7 +5113,10 @@ impl LoginApp {
         emoji_name: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let user_id = session.user.id.clone();
@@ -4251,9 +5163,15 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if removing {
-                        mattermost::remove_reaction(&session, &pid, &ename).map(|_| None)
+                        mm.posts()
+                            .remove_reaction(&pid, &ename)
+                            .map(|_| None)
+                            .map_err(|e| e.to_string())
                     } else {
-                        mattermost::add_reaction(&session, &pid, &ename).map(Some)
+                        mm.posts()
+                            .add_reaction(&pid, &ename)
+                            .map(Some)
+                            .map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -4305,7 +5223,7 @@ impl LoginApp {
     }
 
     pub(crate) fn toggle_save_post(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let was_saved = mattermost::is_post_saved(&self.preferences, &post_id);
@@ -4322,7 +5240,7 @@ impl LoginApp {
             )
         } else {
             self.preferences
-                .push(Preference::flagged_post(&session.user.id, &post_id));
+                .push(Preference::flagged_post(mm.user_id(), &post_id));
             let post_for_rhs = self
                 .find_post(&post_id)
                 .or_else(|| {
@@ -4350,9 +5268,9 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if was_saved {
-                        mattermost::unsave_post(&session, &pid)
+                        mm.posts().unsave(&pid).map_err(|e| e.to_string())
                     } else {
-                        mattermost::save_post(&session, &pid)
+                        mm.posts().save(&pid).map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -4408,7 +5326,7 @@ impl LoginApp {
     }
 
     pub(crate) fn toggle_pin_post(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(post) = self.find_post(&post_id) else {
@@ -4441,9 +5359,9 @@ impl LoginApp {
                 .background_executor()
                 .spawn(async move {
                     if was_pinned {
-                        mattermost::unpin_post(&session, &pid)
+                        mm.posts().unpin(&pid).map_err(|e| e.to_string())
                     } else {
-                        mattermost::pin_post(&session, &pid)
+                        mm.posts().pin(&pid).map_err(|e| e.to_string())
                     }
                 })
                 .await;
@@ -4484,14 +5402,14 @@ impl LoginApp {
     }
 
     pub(crate) fn mark_post_as_unread(&mut self, post_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let pid = post_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::mark_post_unread(&session, &pid) })
+                .spawn(async move { mm.posts().mark_unread(&pid).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
@@ -4526,16 +5444,18 @@ impl LoginApp {
         label: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let pid = post_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { mattermost::set_post_reminder(&session, &pid, target_time_secs) },
-                )
+                .spawn(async move {
+                    mm.posts()
+                        .set_reminder(&pid, target_time_secs)
+                        .map_err(|e| e.to_string())
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
@@ -4634,7 +5554,10 @@ impl LoginApp {
     }
 
     pub(crate) fn open_profile_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let expected_user_id = session.user.id.clone();
@@ -4650,8 +5573,8 @@ impl LoginApp {
             let (user_res, config_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let user = mattermost::fetch_current_user(&session);
-                    let config = mattermost::fetch_server_client_config(&session);
+                    let user = mm.me().fetch().map_err(|e| e.to_string());
+                    let config = mm.client_config().map_err(|e| e.to_string());
                     (user, config)
                 })
                 .await;
@@ -4778,7 +5701,10 @@ impl LoginApp {
         section: profile::ProfileSection,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let locks =
@@ -4802,12 +5728,12 @@ impl LoginApp {
         self.rebuild_active_timeline(true, cx);
         cx.notify();
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
             let patch = pending.request.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::update_current_user_profile(&session, &patch) })
+                .spawn(async move { mm.me().update_profile(&patch).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
@@ -4848,8 +5774,9 @@ impl LoginApp {
     fn begin_profile_picture_action(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<mattermost::LoginSuccess> {
-        let session = self.session.clone()?;
+    ) -> Option<mattermost::ServerSession> {
+        let mm = self.server_session()?;
+        let session = self.session.as_ref()?;
         let locks =
             profile::ProfileLocks::from_user_and_config(&session.user, &self.server_client_config);
         if let Some(modal) = self.profile_modal.as_mut()
@@ -4860,7 +5787,7 @@ impl LoginApp {
             return None;
         }
         cx.notify();
-        Some(session)
+        Some(mm)
     }
 
     fn finish_profile_picture_action(
@@ -4897,11 +5824,11 @@ impl LoginApp {
     }
 
     pub(crate) fn upload_profile_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.begin_profile_picture_action(cx) else {
+        let Some(mm) = self.begin_profile_picture_action(cx) else {
             return;
         };
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         let max_file_size = self
             .server_client_config
             .max_file_size
@@ -4948,7 +5875,6 @@ impl LoginApp {
                 .and_then(|n| n.to_str())
                 .unwrap_or("profile.png")
                 .to_string();
-            let user_id = expected_user_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -4961,8 +5887,10 @@ impl LoginApp {
                             "Selected image exceeds maximum allowed size ({limit} bytes)."
                         ));
                     }
-                    mattermost::upload_user_profile_image(&session, &user_id, &filename, &bytes)?;
-                    Ok(mattermost::fetch_current_user(&session).ok())
+                    mm.me()
+                        .upload_profile_image(&filename, &bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok(mm.me().fetch().ok())
                 })
                 .await;
 
@@ -4974,18 +5902,17 @@ impl LoginApp {
     }
 
     pub(crate) fn delete_profile_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.begin_profile_picture_action(cx) else {
+        let Some(mm) = self.begin_profile_picture_action(cx) else {
             return;
         };
 
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
-            let user_id = expected_user_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::delete_user_profile_image(&session, &user_id)?;
-                    Ok(mattermost::fetch_current_user(&session).ok())
+                    mm.me().delete_profile_image().map_err(|e| e.to_string())?;
+                    Ok(mm.me().fetch().ok())
                 })
                 .await;
 
@@ -5025,11 +5952,10 @@ impl LoginApp {
     }
 
     pub(crate) fn load_profile_security_data(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
-        let bg_user_id = expected_user_id.clone();
+        let expected_user_id = mm.user_id().to_string();
         if let Some(modal) = self.profile_modal.as_mut() {
             modal.begin_security_load();
         }
@@ -5039,8 +5965,8 @@ impl LoginApp {
             let (sessions_res, audits_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let sessions = mattermost::fetch_user_sessions(&session, &bg_user_id);
-                    let audits = mattermost::fetch_user_audits(&session, &bg_user_id);
+                    let sessions = mm.me().sessions().map_err(|e| e.to_string());
+                    let audits = mm.me().audits().map_err(|e| e.to_string());
                     (sessions, audits)
                 })
                 .await;
@@ -5098,7 +6024,10 @@ impl LoginApp {
     }
 
     pub(crate) fn save_password_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
             return;
         };
         let current_password = self
@@ -5134,12 +6063,11 @@ impl LoginApp {
         cx.notify();
 
         let window_handle = window.window_handle();
-        let expected_user_id = session.user.id.clone();
-        let bg_user_id = expected_user_id.clone();
+        let expected_user_id = mm.user_id().to_string();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::update_user_password(&session, &bg_user_id, &req) })
+                .spawn(async move { mm.me().update_password(&req).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = window_handle.update(cx, |_, window, cx| {
@@ -5173,10 +6101,10 @@ impl LoginApp {
     }
 
     pub(crate) fn revoke_profile_session(&mut self, session_id: String, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         let target_id = match self.profile_modal.as_mut() {
             Some(modal) => match modal.begin_revoke_session(&session_id) {
                 Ok(id) => id,
@@ -5190,12 +6118,13 @@ impl LoginApp {
         };
         cx.notify();
 
-        let revoke_user_id = expected_user_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    mattermost::revoke_user_session(&session, &revoke_user_id, &target_id)
+                    mm.me()
+                        .revoke_session(&target_id)
+                        .map_err(|e| e.to_string())
                 })
                 .await;
 
@@ -5227,10 +6156,10 @@ impl LoginApp {
     }
 
     pub(crate) fn open_user_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
-        let expected_user_id = session.user.id.clone();
+        let expected_user_id = mm.user_id().to_string();
         self.post_overlay = None;
         self.forward_modal = None;
         self.search.dropdown_open = false;
@@ -5241,10 +6170,10 @@ impl LoginApp {
             let (prefs_res, user_res, config_res, license_res) = cx
                 .background_executor()
                 .spawn(async move {
-                    let prefs = mattermost::fetch_preferences(&session);
-                    let user = mattermost::fetch_current_user(&session);
-                    let config = mattermost::fetch_server_client_config(&session);
-                    let license = mattermost::fetch_client_license(&session);
+                    let prefs = mm.me().preferences().map_err(|e| e.to_string());
+                    let user = mm.me().fetch().map_err(|e| e.to_string());
+                    let config = mm.client_config().map_err(|e| e.to_string());
+                    let license = mm.client_license().map_err(|e| e.to_string());
                     (prefs, user, config, license)
                 })
                 .await;
@@ -5430,7 +6359,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(modal) = self.user_settings_modal.as_mut() else {
@@ -5441,13 +6370,12 @@ impl LoginApp {
         }
         cx.notify();
 
-        let user_id = session.user.id.clone();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
                     .background_executor()
-                    .spawn(async move { mattermost::deactivate_account(&session, &user_id) })
+                    .spawn(async move { mm.me().deactivate_account().map_err(|e| e.to_string()) })
                     .await;
 
                 let _ = cx.update(|window, cx| {
@@ -5768,7 +6696,7 @@ impl LoginApp {
 
     fn finalize_settings_save(
         &mut self,
-        session: mattermost::LoginSuccess,
+        _session: mattermost::LoginSuccess,
         pending: settings::PendingSettingsSave,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -5782,16 +6710,18 @@ impl LoginApp {
         if clears_previews {
             self.ensure_active_thread_image_previews(cx);
         }
-        self.spawn_pending_settings_save(session, pending, cx);
+        self.spawn_pending_settings_save(pending, cx);
     }
 
     fn spawn_pending_settings_save(
         &mut self,
-        session: mattermost::LoginSuccess,
         pending: settings::PendingSettingsSave,
         cx: &mut Context<Self>,
     ) {
-        let expected_user_id = session.user.id.clone();
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let expected_user_id = mm.user_id().to_string();
         let pending_for_task = pending.clone();
         cx.spawn(async move |this, cx| {
             enum SaveOutcome {
@@ -5805,28 +6735,28 @@ impl LoginApp {
                 .spawn(async move {
                     match pending_for_task {
                         settings::PendingSettingsSave::Preferences(pref_pending) => {
-                            mattermost::save_preferences(&session, &pref_pending.payload)?;
+                            mm.me()
+                                .save_preferences(&pref_pending.payload)
+                                .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::Preferences)
                         }
                         settings::PendingSettingsSave::Timezone(tz_pending) => {
-                            let updated = mattermost::patch_current_user_timezone(
-                                &session,
-                                &tz_pending.payload,
-                            )?;
+                            let updated = mm
+                                .me()
+                                .patch_timezone(&tz_pending.payload)
+                                .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::Timezone(updated))
                         }
                         settings::PendingSettingsSave::NotifyProps(np_pending) => {
-                            let updated = mattermost::patch_current_user_notify_props(
-                                &session,
-                                &np_pending.updates,
-                            )?;
+                            let updated = mm
+                                .me()
+                                .patch_notify_props(&np_pending.updates)
+                                .map_err(|e| e.to_string())?;
                             let refreshed_status = if np_pending.refresh_own_status {
-                                mattermost::fetch_user_statuses(
-                                    &session,
-                                    std::slice::from_ref(&session.user.id),
-                                )
-                                .ok()
-                                .and_then(|mut statuses| statuses.pop())
+                                mm.users()
+                                    .statuses(&[mm.user_id().to_string()])
+                                    .ok()
+                                    .and_then(|mut statuses| statuses.pop())
                             } else {
                                 None
                             };
@@ -5840,11 +6770,10 @@ impl LoginApp {
                             let updated = settings::execute_email_notifications_save(
                                 pref_payload,
                                 &email_pending.notify_props_save.updates,
-                                |prefs| mattermost::save_preferences(&session, prefs),
-                                |updates| {
-                                    mattermost::patch_current_user_notify_props(&session, updates)
-                                },
-                            )?;
+                                |prefs| mm.me().save_preferences(prefs),
+                                |updates| mm.me().patch_notify_props(updates),
+                            )
+                            .map_err(|e| e.to_string())?;
                             Ok(SaveOutcome::NotifyProps(updated, None))
                         }
                     }
@@ -5884,6 +6813,7 @@ impl LoginApp {
                                     .statuses_by_user_id
                                     .insert(status.user_id, status.status);
                             }
+                            this.sync_active_runtime_state();
                         }
                         if let Some(modal) = this.user_settings_modal.as_mut() {
                             modal.finish_save_ok();
@@ -5940,7 +6870,7 @@ impl LoginApp {
     }
 
     pub(crate) fn submit_forward_post(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(mm) = self.server_session() else {
             return;
         };
         let Some(modal) = self.forward_modal.as_mut() else {
@@ -5964,8 +6894,7 @@ impl LoginApp {
             .value()
             .trim()
             .to_string();
-        let permalink =
-            mattermost::post_permalink(&session.server_url, self.current_team_name(), &post_id);
+        let permalink = mm.post_permalink(self.current_team_name(), &post_id);
         let message = if comment.is_empty() {
             permalink
         } else {
@@ -5986,7 +6915,7 @@ impl LoginApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { mattermost::create_post(&session, &request) })
+                .spawn(async move { mm.posts().create(&request).map_err(|e| e.to_string()) })
                 .await;
 
             let _ = this.update(cx, |this, cx| match result {
@@ -6124,12 +7053,7 @@ impl LoginApp {
                 .h_full()
                 .items_center()
                 .justify_between()
-                .child(
-                    Label::new("Mattermost")
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground),
-                )
+                .child(servers::render_server_switcher_button(self, cx))
                 .child(
                     div()
                         .h_flex()
@@ -6228,13 +7152,61 @@ impl LoginApp {
                             .text_color(cx.theme().muted_foreground),
                     ),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .gap_1p5()
-                    .child(Label::new("Server URL").text_sm().font_medium())
-                    .child(Input::new(&self.server_input).disabled(self.is_loading)),
-            )
+            .map(|this| match self.server_runtime.active_server() {
+                Some(server) => {
+                    let server_id = servers::ServerId(server.id.clone());
+                    let display_name = if server.name.is_empty() {
+                        server.url.clone()
+                    } else {
+                        server.name.clone()
+                    };
+                    let url = server.url.clone();
+                    this.child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        Label::new("Server")
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(
+                                        Button::new("login-edit-server")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Edit server")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_edit_server_modal(&server_id, window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(Label::new(display_name).text_sm().font_semibold())
+                            .child(
+                                Label::new(url)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                }
+                None => this.child(
+                    div()
+                        .v_flex()
+                        .gap_1p5()
+                        .child(Label::new("Server URL").text_sm().font_medium())
+                        .child(Input::new(&self.server_input).disabled(self.is_loading)),
+                ),
+            })
             .child(
                 div()
                     .v_flex()
@@ -6341,10 +7313,66 @@ impl Render for LoginApp {
             .size_full()
             .bg(cx.theme().secondary)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let ks = &event.keystroke;
+                if this.server_confirm_action.is_some() {
+                    if ks.key == "escape" {
+                        this.close_server_confirm_modal(cx);
+                    }
+                    return;
+                }
+                if this.edit_server_form.is_modal_open {
+                    if ks.key == "escape" {
+                        this.close_edit_server_modal(cx);
+                    }
+                    return;
+                }
+                if this.add_server_form.is_modal_open {
+                    if ks.key == "escape" {
+                        this.close_add_server_modal(cx);
+                    }
+                    return;
+                }
+                if let Some(shortcut) = servers::parse_global_server_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    match shortcut {
+                        servers::GlobalServerShortcut::ToggleSwitcher => {
+                            this.server_switcher.toggle_with_active(
+                                this.server_runtime.active_server_index(),
+                                this.server_runtime.len(),
+                            );
+                            cx.notify();
+                        }
+                        servers::GlobalServerShortcut::SwitchToNumber(number) => {
+                            this.switch_to_server_by_number(number, window, cx);
+                        }
+                    }
+                    return;
+                }
+                match this.server_switcher.handle_key_down(
+                    &ks.key,
+                    ks.modifiers.modified(),
+                    &this.server_runtime,
+                ) {
+                    servers::ServerSwitcherKeyAction::Handled => {
+                        cx.notify();
+                        return;
+                    }
+                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
+                        this.switch_to_server(server_id, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    servers::ServerSwitcherKeyAction::Ignored => {}
+                }
                 if this.session.is_none() {
                     return;
                 }
-                let ks = &event.keystroke;
                 if let Some(modal) = this.profile_modal.as_ref() {
                     if ks.key == "escape" {
                         if modal.expanded_section.is_some() && !modal.is_busy() {
@@ -6529,22 +7557,36 @@ impl Render for LoginApp {
                 }
             }))
             .child(self.render_title_bar(cx))
-            .map(|this| match &self.session {
-                Some(session) => {
-                    let session = session.clone();
-                    this.child(search::render_top_nav_bar(self, &session, cx))
-                        .child(sidebar::render_workspace(self, &session, cx))
+            .map(|this| {
+                if let Some(incompat) = self.server_runtime.incompatible_active_view() {
+                    this.child(servers::render_incompatible_error_view(self, &incompat, cx))
+                } else {
+                    match &self.session {
+                        Some(session) => {
+                            let session = session.clone();
+                            this.child(search::render_top_nav_bar(self, &session, cx))
+                                .child(sidebar::render_workspace(self, &session, cx))
+                        }
+                        None => this.child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .w_full()
+                                .items_center()
+                                .justify_center()
+                                .p_6()
+                                .map(|container| {
+                                    if self.server_runtime.is_empty() && !self.is_restoring_session
+                                    {
+                                        container
+                                            .child(servers::render_add_server_onboarding(self, cx))
+                                    } else {
+                                        container.child(self.render_login(cx))
+                                    }
+                                }),
+                        ),
+                    }
                 }
-                None => this.child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .child(self.render_login(cx)),
-                ),
             })
             .when(self.search.dropdown_open, |this| {
                 if let Some(session) = self.session.as_ref() {
@@ -6581,6 +7623,18 @@ impl Render for LoginApp {
             })
             .when_some(self.forward_modal.as_ref(), |this, modal| {
                 this.child(chat::render_forward_modal(self, modal, cx))
+            })
+            .when(self.server_switcher.is_open, |this| {
+                this.child(servers::render_server_switcher_dropdown(self, cx))
+            })
+            .when(self.add_server_form.is_modal_open, |this| {
+                this.child(servers::render_add_server_modal(self, cx))
+            })
+            .when(self.edit_server_form.is_modal_open, |this| {
+                this.child(servers::render_edit_server_modal(self, cx))
+            })
+            .when_some(self.server_confirm_action.as_ref(), |this, action| {
+                this.child(servers::render_server_confirm_modal(self, action, cx))
             })
             .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
                 this.child(chat::render_toast(msg.clone(), *is_error, cx))

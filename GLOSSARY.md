@@ -1,8 +1,30 @@
 # ChotaMatter
 
-A native desktop client for Mattermost workspaces.
+A native desktop client for Mattermost **Servers**.
 
 ## Language
+
+### Servers & Teams
+
+**Server**:
+A configured Mattermost deployment tracked by the client with its own display name, URL, ordering, and local sign-in session.
+_Avoid_: Workspace, instance, account, server profile
+
+**Team**:
+An organizational space inside a **Server** that groups channels and members.
+_Avoid_: Workspace, server, organization
+
+**Server Switcher**:
+The top-bar control and dropdown list used to switch the active **Server**, inspect per-server unread or mention badges, reorder **Servers**, and open server management actions.
+_Avoid_: Workspace switcher, server menu, account switcher
+
+**Server Remote Info**:
+Unauthenticated metadata fetched from a **Server** (such as server version, site name, and canonical site URL) used for onboarding validation and version compatibility checks.
+_Avoid_: Server config, server details, remote metadata
+
+**Server Runtime**:
+The multi-server coordinator that owns configured **Servers**, active and background connections, unread synchronization, and switching state behind a single interface.
+_Avoid_: Server manager, background runtime, workspace manager
 
 ### Settings
 
@@ -67,7 +89,7 @@ _Avoid_: Unreads category, unread mode
 ### Right-Hand Sidebar
 
 **Right-Hand Sidebar**:
-The collapsible panel on the right side of the workspace that shows one contextual view at a time: search results, **Recent Mentions**, **Saved Messages**, or a thread.
+The collapsible panel on the right side of the main window that shows one contextual view at a time: search results, **Recent Mentions**, **Saved Messages**, or a thread.
 _Avoid_: Search drawer, thread drawer, RHS panel
 
 **Recent Mentions**:
@@ -89,7 +111,7 @@ The modal for viewing and editing a user's own identity and security details, se
 _Avoid_: Account settings, user settings
 
 **Presence Status**:
-The user's availability state (`Online`, `Away`, `Do Not Disturb`, `Offline`, or `Out of Office`) shown on their avatar and synced across the workspace.
+The user's availability state (`Online`, `Away`, `Do Not Disturb`, `Offline`, or `Out of Office`) shown on their avatar and synced across the **Server**.
 _Avoid_: Availability, online status
 
 **Custom Status**:
