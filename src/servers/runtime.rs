@@ -589,7 +589,7 @@ impl ServerRuntime {
     }
 
     pub fn active_server_index(&self) -> Option<usize> {
-        (!self.servers.is_empty()).then_some(self.last_active_server.min(self.servers.len() - 1))
+        (!self.servers.is_empty()).then(|| self.last_active_server.min(self.servers.len() - 1))
     }
 
     pub fn server_by_id(&self, server_id: &ServerId) -> Option<&ServerConfigEntry> {

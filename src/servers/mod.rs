@@ -847,4 +847,15 @@ mod tests {
         );
         assert!(creds.load_server_session(id_b.as_str()).unwrap().is_none());
     }
+
+    #[test]
+    fn empty_runtime_switcher_snapshot_and_active_index_do_not_panic() {
+        let creds = InMemoryCredentialStore::default();
+        let rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        assert_eq!(rt.active_server_index(), None);
+        let snap = rt.switcher_snapshot();
+        assert_eq!(snap.active_index, None);
+        assert_eq!(snap.active_label, "No servers configured");
+        assert!(snap.rows.is_empty());
+    }
 }
