@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
     label::Label,
@@ -2219,6 +2219,21 @@ pub fn render_search_panel(
                                     })),
                             )
                         })
+                        .child(
+                            Button::new("popout-rhs-btn")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(if app.server_runtime.is_view_limit_reached() {
+                                    "View limit reached across all servers"
+                                } else {
+                                    "Pop Out"
+                                })
+                                .disabled(app.server_runtime.is_view_limit_reached())
+                                .icon(AssetIconName::ExternalLink)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pop_out_active_rhs(window, cx);
+                                })),
+                        )
                         .child(
                             div()
                                 .id("close-search-btn")

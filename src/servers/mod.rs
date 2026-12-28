@@ -1,5 +1,6 @@
 mod config;
 mod credentials;
+mod popouts;
 mod runtime;
 mod tabs;
 mod ui;
@@ -9,10 +10,19 @@ pub use config::default_config_path;
 pub use credentials::KeyringCredentialStore;
 #[cfg(test)]
 pub use credentials::{CredentialStore, InMemoryCredentialStore};
+#[cfg(test)]
+pub use popouts::{
+    DEFAULT_RHS_POPOUT_WIDTH, POPOUT_CREATION_COOLDOWN_MS, PopoutShortcut, PopoutSnapshot,
+    format_popout_title,
+};
+pub use popouts::{
+    MIN_POPOUT_HEIGHT, MIN_POPOUT_WIDTH, PopoutEffect, PopoutTarget, WindowRect,
+    format_popout_link, parse_popout_shortcut, rhs_popout_bounds,
+};
 pub use runtime::{
-    ActiveSessionContext, ConnectionTimerEffect, NetworkTask, RuntimeConfig, RuntimeEffects,
-    ServerConfirmAction, ServerId, ServerNavigationState, ServerRuntime, ShellSignal, TimerEffect,
-    WebSocketEffect, WorkspaceTransition, WsGeneration,
+    ActiveSessionContext, ConnectionTimerEffect, NavigationTarget, NetworkTask, RuntimeConfig,
+    RuntimeEffects, ServerConfirmAction, ServerId, ServerNavigationState, ServerRuntime,
+    ShellSignal, TimerEffect, WebSocketEffect, WorkspaceTransition, WsGeneration,
 };
 #[cfg(test)]
 pub use runtime::{
@@ -2546,5 +2556,459 @@ mod tests {
         let id_c = rt.active_server_id().unwrap();
         let back_fx = rt.switch_to(&id_a, None).unwrap();
         assert_eq!(back_fx.evict_caches, vec![id_c]);
+    }
+
+    #[test]
+    fn popout_open_dedup_cooldown_and_global_view_limit() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-dedup-cooldown-limit");
+        rt.set_view_limit(4).unwrap(); // 2 primary tabs already open
+        assert_eq!(rt.total_view_count(), 2);
+
+        let thread_a = PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+            root_post_id: "root-1".into(),
+        };
+        let (pop1, fx1) = rt
+            .open_popout(
+                &id_a,
+                thread_a.clone(),
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(rt.total_view_count(), 3);
+        assert_eq!(rt.open_popout_count(), 1);
+        assert_eq!(rt.visibility_ref_count(&id_a), 1);
+        assert!(fx1.popouts.iter().any(|e| matches!(
+            e,
+            PopoutEffect::Open { view_id, server_id, title, is_rhs: true, .. }
+                if view_id == &pop1
+                    && server_id == &id_a
+                    && title == "Thread - General - Core - Alpha"
+        )));
+        assert!(fx1.shell.contains(&ShellSignal::TabsChanged));
+
+        // Re-opening same (server_id, target) focuses existing window even inside 1000ms cooldown.
+        let (dup_id, dup_fx) = rt
+            .open_popout(
+                &id_a,
+                thread_a.clone(),
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(dup_id, pop1);
+        assert_eq!(rt.total_view_count(), 3);
+        assert_eq!(
+            dup_fx.popouts,
+            vec![PopoutEffect::Focus {
+                view_id: pop1.clone(),
+                server_id: id_a.clone(),
+            }]
+        );
+
+        // New popout on a different server within 1000ms hits global cooldown.
+        let mentions_b = PopoutTarget::RecentMentions {
+            team_id: Some("tb".into()),
+            is_cross_team: false,
+        };
+        let err = rt
+            .open_popout(
+                &id_b,
+                mentions_b.clone(),
+                None,
+                Some("Ops".into()),
+                false,
+                1_999,
+            )
+            .unwrap_err();
+        assert_eq!(err, RuntimeError::PopoutCooldownActive { remaining_ms: 1 });
+        assert_eq!(rt.total_view_count(), 3);
+
+        // At exactly +1000ms creation succeeds and hits global view_limit (4).
+        let (pop2, _) = rt
+            .open_popout(&id_b, mentions_b, None, Some("Ops".into()), false, 2_000)
+            .unwrap();
+        assert_ne!(pop2, pop1);
+        assert_eq!(rt.total_view_count(), 4);
+        assert!(rt.is_view_limit_reached());
+
+        // New tab is blocked by popouts counting toward global view_limit.
+        assert_eq!(
+            rt.open_new_tab(&id_a, None).unwrap_err(),
+            RuntimeError::ViewLimitReached { limit: 4 }
+        );
+
+        // New popout after cooldown is also blocked by global view_limit.
+        let saved_a = PopoutTarget::SavedMessages {
+            team_id: Some("t1".into()),
+            is_cross_team: false,
+        };
+        assert_eq!(
+            rt.open_popout(&id_a, saved_a, None, Some("Core".into()), false, 3_500)
+                .unwrap_err(),
+            RuntimeError::ViewLimitReached { limit: 4 }
+        );
+
+        // Deduplicating an already-open popout STILL succeeds at global view_limit!
+        let (dup2, dup2_fx) = rt
+            .open_popout(&id_a, thread_a, None, None, false, 3_600)
+            .unwrap();
+        assert_eq!(dup2, pop1);
+        assert_eq!(
+            dup2_fx.popouts,
+            vec![PopoutEffect::Focus {
+                view_id: pop1,
+                server_id: id_a,
+            }]
+        );
+    }
+
+    #[test]
+    fn popout_visibility_refcount_ws_routing_and_eviction_on_close() {
+        let (mut rt, _creds, id_a, id_b, gen_a, _gen_b) =
+            setup_two_connected_servers("popout-visibility-evict");
+
+        let t1 = PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+            root_post_id: "r1".into(),
+        };
+        let t2 = PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+            root_post_id: "r2".into(),
+        };
+        let (p1, _) = rt
+            .open_popout(
+                &id_a,
+                t1,
+                Some("Gen".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+        let (p2, _) = rt
+            .open_popout(
+                &id_a,
+                t2,
+                Some("Gen".into()),
+                Some("Core".into()),
+                false,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(rt.visibility_ref_count(&id_a), 2);
+
+        // Switch main window to B -> A stays visible (no eviction) and receives live WS events.
+        let sw = rt.switch_to(&id_b, None).unwrap();
+        assert!(sw.evict_caches.is_empty());
+        assert!(rt.is_server_visible(&id_a));
+        let ws_fx = rt
+            .on_ws_event(
+                &id_a,
+                gen_a,
+                WebSocketEvent::Posted(fake_posted("c1", "p-live")),
+            )
+            .unwrap();
+        assert_eq!(ws_fx.visible_ws_events.len(), 1);
+        assert_eq!(ws_fx.visible_ws_events[0].server_id, id_a);
+
+        // Closing first popout (2 -> 1) does NOT evict A.
+        let c1 = rt.close_popout(&p1);
+        assert!(c1.evict_caches.is_empty());
+        assert_eq!(rt.visibility_ref_count(&id_a), 1);
+        assert!(c1.popouts.contains(&PopoutEffect::Close {
+            view_id: p1.clone(),
+            server_id: id_a.clone(),
+        }));
+
+        // Re-closing already-closed popout is a no-op.
+        assert!(rt.close_popout(&p1).is_empty());
+
+        // Closing last popout on inactive A (1 -> 0) evicts A's caches.
+        let c2 = rt.close_popout(&p2);
+        assert_eq!(c2.evict_caches, vec![id_a.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+        assert!(!rt.is_server_visible(&id_a));
+    }
+
+    #[test]
+    fn popout_focus_marks_read_and_focus_reply_post_emits_effect() {
+        let (mut rt, _creds, id_a, _id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-focus-read");
+
+        let thread = PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "ch-1".into(),
+            root_post_id: "root-9".into(),
+        };
+        let (p_thread, _) = rt
+            .open_popout(
+                &id_a,
+                thread,
+                Some("Gen".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+
+        let focus_fx = rt.on_popout_focused(&p_thread);
+        assert_eq!(
+            focus_fx.popouts,
+            vec![PopoutEffect::MarkRead {
+                server_id: id_a.clone(),
+                channel_id: "ch-1".into(),
+                thread_root_id: Some("root-9".into()),
+            }]
+        );
+
+        let jump_fx = rt
+            .focus_reply_post_from_popout(&p_thread, "reply-42".into(), None, None)
+            .unwrap();
+        assert_eq!(
+            jump_fx.popouts,
+            vec![PopoutEffect::FocusReplyPost {
+                server_id: id_a.clone(),
+                team_id: Some("t1".into()),
+                channel_id: Some("ch-1".into()),
+                post_id: "reply-42".into(),
+                root_post_id: Some("root-9".into()),
+            }]
+        );
+
+        // Non-thread RHS popout focus does not emit MarkRead.
+        let search = PopoutTarget::Search {
+            team_id: Some("t1".into()),
+            query: "bug".into(),
+            search_team_id: Some("t1".into()),
+            is_cross_team: false,
+        };
+        let (p_search, _) = rt
+            .open_popout(&id_a, search, None, Some("Core".into()), false, 2_000)
+            .unwrap();
+        assert!(rt.on_popout_focused(&p_search).is_empty());
+    }
+
+    #[test]
+    fn popout_dock_to_main_window_switches_server_without_evicting_caches() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-dock");
+
+        let target = PopoutTarget::SavedMessages {
+            team_id: Some("t1".into()),
+            is_cross_team: false,
+        };
+        let (p_saved, _) = rt
+            .open_popout(
+                &id_a,
+                target.clone(),
+                None,
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+
+        // Switch main window to B, then dock A's popout back into the main window.
+        rt.switch_to(&id_b, None).unwrap();
+        let dock_fx = rt.dock_popout_to_main_window(&p_saved, None).unwrap();
+        assert_eq!(rt.active_server_id(), Some(id_a.clone()));
+        assert_eq!(rt.open_popout_count(), 0);
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+        // Server A became active during dock so its caches must NOT be evicted.
+        assert!(!dock_fx.evict_caches.contains(&id_a));
+        // Unpinned Server B (left behind) IS evicted.
+        assert_eq!(dock_fx.evict_caches, vec![id_b]);
+        assert!(dock_fx.popouts.contains(&PopoutEffect::DockToMainWindow {
+            server_id: id_a.clone(),
+            target,
+        }));
+        assert!(dock_fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_saved,
+            server_id: id_a,
+        }));
+    }
+
+    #[test]
+    fn popout_update_title_and_close_all_popouts() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-title-close-all");
+
+        let thread = PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+            root_post_id: "r1".into(),
+        };
+        let (p_a, _) = rt
+            .open_popout(&id_a, thread, None, Some("Core".into()), false, 1_000)
+            .unwrap();
+        let title_fx =
+            rt.update_popout_title(&p_a, Some("Town Square".into()), Some("Core".into()), false);
+        assert_eq!(
+            title_fx.popouts,
+            vec![PopoutEffect::UpdateTitle {
+                view_id: p_a.clone(),
+                title: "Thread - Town Square - Core - Alpha".into(),
+            }]
+        );
+        // Identical title update produces no redundant effect.
+        assert!(
+            rt.update_popout_title(&p_a, Some("Town Square".into()), Some("Core".into()), false)
+                .is_empty()
+        );
+
+        let mentions_b = PopoutTarget::RecentMentions {
+            team_id: Some("tb".into()),
+            is_cross_team: false,
+        };
+        let (p_b, _) = rt
+            .open_popout(&id_b, mentions_b, None, Some("Ops".into()), false, 2_000)
+            .unwrap();
+
+        let close_all = rt.close_all_popouts();
+        assert_eq!(rt.open_popout_count(), 0);
+        assert_eq!(rt.total_view_count(), 2); // only the 2 primary tabs remain
+        assert!(close_all.popouts.contains(&PopoutEffect::Close {
+            view_id: p_a,
+            server_id: id_a,
+        }));
+        assert!(close_all.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+    }
+
+    #[test]
+    fn popout_teardown_on_sign_out_clear_remove_url_change_and_401() {
+        let mk_thread = |root: &str| PopoutTarget::Thread {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+            root_post_id: root.into(),
+        };
+
+        // sign_out closes only active server's popouts.
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-teardown-signout");
+        let (p_a, _) = rt
+            .open_popout(&id_a, mk_thread("1"), None, None, false, 1_000)
+            .unwrap();
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("2"), None, None, false, 2_000)
+            .unwrap();
+        let so = rt.sign_out().unwrap();
+        assert!(so.popouts.contains(&PopoutEffect::Close {
+            view_id: p_a,
+            server_id: id_a.clone(),
+        }));
+        assert_eq!(rt.open_popout_count(), 1);
+        assert!(rt.popout_snapshot(&p_b).is_some());
+
+        // clear_server_data closes popouts for that server.
+        let (mut rt, _creds, _id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-teardown-clear");
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("3"), None, None, false, 1_000)
+            .unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::ClearServerData {
+                server_id: id_b.clone(),
+                server_name: "Beta".into(),
+            })
+            .unwrap();
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+        assert_eq!(rt.open_popout_count(), 0);
+
+        // clear_all_data closes popouts for all servers.
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-teardown-clear-all");
+        let (p_a, _) = rt
+            .open_popout(&id_a, mk_thread("4"), None, None, false, 1_000)
+            .unwrap();
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("5"), None, None, false, 2_000)
+            .unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::ClearAllData)
+            .unwrap();
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_a,
+            server_id: id_a,
+        }));
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+        assert_eq!(rt.open_popout_count(), 0);
+
+        // remove_server closes popouts for removed server.
+        let (mut rt, _creds, _id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-teardown-remove");
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("6"), None, None, false, 1_000)
+            .unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::RemoveServer {
+                server_id: id_b.clone(),
+                server_name: "Beta".into(),
+            })
+            .unwrap();
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+        assert_eq!(rt.open_popout_count(), 0);
+
+        // edit_server URL change closes popouts for that server.
+        let (mut rt, _creds, _id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("popout-teardown-url");
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("7"), None, None, false, 1_000)
+            .unwrap();
+        let fx = rt
+            .edit_server(&id_b, "Beta2".into(), "https://beta2.example.com".into())
+            .unwrap();
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+        assert_eq!(rt.open_popout_count(), 0);
+
+        // 401 Unauthorized on background unread sync closes popouts for that server.
+        let (mut rt, _creds, _id_a, id_b, _gen_a, gen_b) =
+            setup_two_connected_servers("popout-teardown-401");
+        let (p_b, _) = rt
+            .open_popout(&id_b, mk_thread("8"), None, None, false, 1_000)
+            .unwrap();
+        let timer_b = rt
+            .on_ws_event(&id_b, gen_b, WebSocketEvent::ChannelViewed)
+            .unwrap()
+            .timers
+            .pop()
+            .unwrap();
+        let fx = rt.finish_unread_sync(
+            &id_b,
+            timer_b.generation,
+            Err(MattermostError::Unauthorized {
+                status: Some(401),
+                message: "expired".into(),
+            }),
+        );
+        assert!(fx.popouts.contains(&PopoutEffect::Close {
+            view_id: p_b,
+            server_id: id_b,
+        }));
+        assert_eq!(rt.open_popout_count(), 0);
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
     label::Label,
@@ -3691,18 +3691,39 @@ fn render_thread_panel(
                 )
                 .child(
                     div()
-                        .id("close-thread-btn")
-                        .flex()
+                        .h_flex()
                         .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().secondary_hover))
-                        .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_thread(cx);
-                        })),
+                        .gap_1()
+                        .child(
+                            Button::new("popout-thread-btn")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(if app.server_runtime.is_view_limit_reached() {
+                                    "View limit reached across all servers"
+                                } else {
+                                    "Pop Out"
+                                })
+                                .disabled(app.server_runtime.is_view_limit_reached())
+                                .icon(AssetIconName::ExternalLink)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pop_out_active_thread(window, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("close-thread-btn")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_thread(cx);
+                                })),
+                        ),
                 ),
         )
         .child(
