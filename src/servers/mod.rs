@@ -222,7 +222,7 @@ mod tests {
             other => panic!("expected Connect, got {other:?}"),
         };
 
-        // Background Posted event on B triggers timer + notification, NOT active_ws_events.
+        // Background Posted event on B triggers timer + notification, NOT visible_ws_events.
         let bg_post = rt
             .on_ws_event(
                 &id_b,
@@ -230,7 +230,7 @@ mod tests {
                 WebSocketEvent::Posted(fake_posted("ch-b", "p1")),
             )
             .expect("valid ws event");
-        assert!(bg_post.active_ws_events.is_empty());
+        assert!(bg_post.visible_ws_events.is_empty());
         assert_eq!(bg_post.notifications.len(), 1);
         assert_eq!(bg_post.timers.len(), 1);
 
@@ -1963,5 +1963,293 @@ mod tests {
         assert!(!is_safe_browser_url("mailto:admin@example.com"));
         assert!(!is_safe_browser_url(""));
         assert!(!is_safe_browser_url("not a url"));
+    }
+
+    fn setup_two_connected_servers(
+        label: &str,
+    ) -> (
+        ServerRuntime,
+        InMemoryCredentialStore,
+        ServerId,
+        ServerId,
+        WsGeneration,
+        WsGeneration,
+    ) {
+        let cfg = temp_config_path(label);
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt, _) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds.clone()))
+                .unwrap();
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        let (_, eff_a) = rt
+            .sign_in(
+                Some(&id_a),
+                fake_session("https://a.example.com", "u1", "tok-a"),
+            )
+            .unwrap();
+        let (_, eff_b) = rt
+            .sign_in(
+                Some(&id_b),
+                fake_session("https://b.example.com", "u2", "tok-b"),
+            )
+            .unwrap();
+        let gen_a = match &eff_a.ws[0] {
+            WebSocketEffect::Connect { generation, .. } => *generation,
+            other => panic!("expected Connect for A, got {other:?}"),
+        };
+        let gen_b = match &eff_b.ws[0] {
+            WebSocketEffect::Connect { generation, .. } => *generation,
+            other => panic!("expected Connect for B, got {other:?}"),
+        };
+        rt.switch_to(&id_a, None).unwrap();
+        (rt, creds, id_a, id_b, gen_a, gen_b)
+    }
+
+    #[test]
+    fn adr0004_switch_away_with_zero_popout_refs_evicts_caches_keeps_background_state() {
+        let (mut rt, _creds, id_a, id_b, gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-switch-evict");
+
+        assert!(rt.is_server_visible(&id_a));
+        assert!(!rt.is_server_visible(&id_b));
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+
+        let sw = rt.switch_to(&id_b, None).unwrap();
+        assert_eq!(sw.evict_caches, vec![id_a.clone()]);
+        assert!(sw.ws.is_empty(), "background WS must stay connected");
+        assert!(!rt.is_server_visible(&id_a));
+        assert!(rt.is_server_visible(&id_b));
+
+        // Inactive Server A still runs lightweight WS unread sync + notifications,
+        // without routing into visible_ws_events.
+        let post_fx = rt
+            .on_ws_event(
+                &id_a,
+                gen_a,
+                WebSocketEvent::Posted(fake_posted("ch-a", "p1")),
+            )
+            .expect("WS event accepted for background server");
+        assert!(post_fx.visible_ws_events.is_empty());
+        assert_eq!(post_fx.timers.len(), 1);
+        assert_eq!(post_fx.notifications.len(), 1);
+    }
+
+    #[test]
+    fn adr0004_visibility_refcount_retains_caches_and_routes_ws_events_across_switch() {
+        let (mut rt, _creds, id_a, id_b, gen_a, gen_b) =
+            setup_two_connected_servers("adr0004-retain-ws");
+
+        let unknown = ServerId("missing".into());
+        assert!(matches!(
+            rt.retain_server_visibility(&unknown),
+            Err(RuntimeError::UnknownServer(id)) if id == unknown
+        ));
+
+        // Hold two visibility refs (simulating two open Popout Windows for Server A).
+        assert!(rt.retain_server_visibility(&id_a).unwrap().is_empty());
+        assert!(rt.retain_server_visibility(&id_a).unwrap().is_empty());
+        assert_eq!(rt.visibility_ref_count(&id_a), 2);
+
+        // Switching main window A -> B retains A's caches.
+        let sw = rt.switch_to(&id_b, None).unwrap();
+        assert!(sw.evict_caches.is_empty());
+        assert!(rt.is_server_visible(&id_a));
+        assert!(rt.is_server_visible(&id_b));
+
+        // Live WS event on inactive-but-visible A routes to visible_ws_events keyed by id_a.
+        let fx_a = rt
+            .on_ws_event(
+                &id_a,
+                gen_a,
+                WebSocketEvent::Posted(fake_posted("ch-a", "p-visible")),
+            )
+            .expect("visible ws event for A");
+        assert_eq!(fx_a.visible_ws_events.len(), 1);
+        assert_eq!(fx_a.visible_ws_events[0].server_id, id_a);
+        assert!(matches!(
+            fx_a.visible_ws_events[0].event,
+            WebSocketEvent::Posted(_)
+        ));
+        assert_eq!(fx_a.notifications.len(), 1);
+        assert_eq!(fx_a.timers.len(), 1);
+
+        // Active B continues routing to visible_ws_events keyed by id_b.
+        let fx_b = rt
+            .on_ws_event(
+                &id_b,
+                gen_b,
+                WebSocketEvent::Posted(fake_posted("ch-b", "p-active")),
+            )
+            .expect("visible ws event for B");
+        assert_eq!(fx_b.visible_ws_events.len(), 1);
+        assert_eq!(fx_b.visible_ws_events[0].server_id, id_b);
+        assert!(fx_b.notifications.is_empty());
+
+        // Closing first popout (2 -> 1) does NOT evict A.
+        let rel1 = rt.release_server_visibility(&id_a);
+        assert!(rel1.evict_caches.is_empty());
+        assert_eq!(rt.visibility_ref_count(&id_a), 1);
+        assert!(rt.is_server_visible(&id_a));
+
+        // Closing last popout on inactive A (1 -> 0) evicts A immediately.
+        let rel2 = rt.release_server_visibility(&id_a);
+        assert_eq!(rel2.evict_caches, vec![id_a.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+        assert!(!rt.is_server_visible(&id_a));
+
+        // After eviction, WS events on A no longer enter visible_ws_events.
+        let post_after = rt
+            .on_ws_event(
+                &id_a,
+                gen_a,
+                WebSocketEvent::Posted(fake_posted("ch-a", "p-hidden")),
+            )
+            .expect("background ws event for A");
+        assert!(post_after.visible_ws_events.is_empty());
+
+        // Extra release below zero is a no-op.
+        assert!(rt.release_server_visibility(&id_a).is_empty());
+        assert!(rt.release_server_visibility(&unknown).is_empty());
+    }
+
+    #[test]
+    fn adr0004_releasing_ref_on_active_server_retains_until_switch() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-active-release");
+
+        rt.retain_server_visibility(&id_a).unwrap();
+        let rel = rt.release_server_visibility(&id_a);
+        assert!(rel.evict_caches.is_empty());
+        assert!(rt.is_server_visible(&id_a));
+
+        let sw = rt.switch_to(&id_b, None).unwrap();
+        assert_eq!(sw.evict_caches, vec![id_a]);
+    }
+
+    #[test]
+    fn adr0004_teardown_paths_evict_even_with_open_visibility_refs() {
+        // sign_out
+        let (mut rt, _creds, id_a, _id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-teardown-signout");
+        rt.retain_server_visibility(&id_a).unwrap();
+        let fx = rt.sign_out().unwrap();
+        assert_eq!(fx.evict_caches, vec![id_a.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+
+        // clear_server_data
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-teardown-clear-one");
+        rt.retain_server_visibility(&id_b).unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::ClearServerData {
+                server_id: id_b.clone(),
+                server_name: "Beta".into(),
+            })
+            .unwrap();
+        assert_eq!(fx.evict_caches, vec![id_b.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_b), 0);
+        assert!(rt.is_server_visible(&id_a));
+
+        // clear_all_data
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-teardown-clear-all");
+        rt.retain_server_visibility(&id_a).unwrap();
+        rt.retain_server_visibility(&id_b).unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::ClearAllData)
+            .unwrap();
+        assert!(fx.evict_caches.contains(&id_a));
+        assert!(fx.evict_caches.contains(&id_b));
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+        assert_eq!(rt.visibility_ref_count(&id_b), 0);
+
+        // remove_server
+        let (mut rt, _creds, _id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-teardown-remove");
+        rt.retain_server_visibility(&id_b).unwrap();
+        let fx = rt
+            .execute_confirm(ServerConfirmAction::RemoveServer {
+                server_id: id_b.clone(),
+                server_name: "Beta".into(),
+            })
+            .unwrap();
+        assert_eq!(fx.evict_caches, vec![id_b.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_b), 0);
+
+        // edit_server with URL change
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-teardown-edit-url");
+        rt.retain_server_visibility(&id_b).unwrap();
+        let same_url_fx = rt
+            .edit_server(&id_b, "Beta Renamed".into(), "https://b.example.com".into())
+            .unwrap();
+        assert!(same_url_fx.evict_caches.is_empty());
+        assert_eq!(rt.visibility_ref_count(&id_b), 1);
+
+        let url_fx = rt
+            .edit_server(&id_b, "Beta Moved".into(), "https://b2.example.com".into())
+            .unwrap();
+        assert_eq!(url_fx.evict_caches, vec![id_b.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_b), 0);
+        assert!(rt.is_server_visible(&id_a));
+
+        // inactive 401 eviction
+        let (mut rt, _creds, _id_a, id_b, _gen_a, gen_b) =
+            setup_two_connected_servers("adr0004-teardown-401");
+        rt.retain_server_visibility(&id_b).unwrap();
+        let timer_b = rt
+            .on_ws_event(&id_b, gen_b, WebSocketEvent::ChannelViewed)
+            .unwrap()
+            .timers
+            .pop()
+            .unwrap();
+        let fx = rt.finish_unread_sync(
+            &id_b,
+            timer_b.generation,
+            Err(MattermostError::Unauthorized {
+                status: Some(401),
+                message: "expired".into(),
+            }),
+        );
+        assert_eq!(fx.evict_caches, vec![id_b.clone()]);
+        assert_eq!(rt.visibility_ref_count(&id_b), 0);
+    }
+
+    #[test]
+    fn adr0004_add_server_and_navigate_to_evict_only_unpinned_previous_server() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("adr0004-add-nav");
+
+        // navigate_to B with 0 refs on A evicts A.
+        let nav = rt
+            .navigate_to(
+                runtime::NavigationTarget {
+                    server_id: id_b.clone(),
+                    team_id: Some("t1".into()),
+                    channel_id: Some("ch1".into()),
+                    root_post_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(nav.evict_caches, vec![id_a.clone()]);
+
+        // add_server while B is retained does NOT evict B.
+        rt.retain_server_visibility(&id_b).unwrap();
+        let (_id_c, add_fx) = rt
+            .add_server("Gamma".into(), "https://c.example.com".into(), None, None)
+            .unwrap();
+        assert!(add_fx.evict_caches.is_empty());
+        assert!(rt.is_server_visible(&id_b));
+
+        // Switching away from unpinned C back to A evicts C.
+        let id_c = rt.active_server_id().unwrap();
+        let back_fx = rt.switch_to(&id_a, None).unwrap();
+        assert_eq!(back_fx.evict_caches, vec![id_c]);
     }
 }

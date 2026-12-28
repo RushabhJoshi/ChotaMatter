@@ -416,6 +416,12 @@ pub struct BackgroundNotification {
     pub posted: PostedEvent,
 }
 
+#[derive(Debug, Clone)]
+pub struct VisibleWsEvent {
+    pub server_id: ServerId,
+    pub event: WebSocketEvent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellSignal {
     ServersChanged,
@@ -440,7 +446,8 @@ pub struct RuntimeEffects {
     pub connection_timers: Vec<ConnectionTimerEffect>,
     pub workspace: Option<WorkspaceTransition>,
     pub notifications: Vec<BackgroundNotification>,
-    pub active_ws_events: Vec<WebSocketEvent>,
+    pub visible_ws_events: Vec<VisibleWsEvent>,
+    pub evict_caches: Vec<ServerId>,
     pub shell: Vec<ShellSignal>,
     pub warnings: Vec<String>,
 }
@@ -453,7 +460,8 @@ impl RuntimeEffects {
             && self.connection_timers.is_empty()
             && self.workspace.is_none()
             && self.notifications.is_empty()
-            && self.active_ws_events.is_empty()
+            && self.visible_ws_events.is_empty()
+            && self.evict_caches.is_empty()
             && self.shell.is_empty()
             && self.warnings.is_empty()
     }
@@ -500,6 +508,9 @@ struct ConnectionSlot {
     has_unreads: bool,
     mentions: i64,
     pending_canonical_origin_info: Option<ServerRemoteInfo>,
+    /// Number of open **Popout Windows** (or visibility holders) keeping this **Server**'s
+    /// live workspace caches resident even when inactive in the main window (`ADR-0004`).
+    popout_visibility_refs: usize,
 }
 
 impl ConnectionSlot {
@@ -782,6 +793,55 @@ impl ServerRuntime {
 
     pub fn len(&self) -> usize {
         self.servers.len()
+    }
+
+    // --- Visible-Server cache residency (`ADR-0004`) ---
+
+    pub fn is_server_visible(&self, server_id: &ServerId) -> bool {
+        if self.active_server_id().as_ref() == Some(server_id) {
+            return true;
+        }
+        self.slots
+            .get(server_id)
+            .is_some_and(|slot| slot.popout_visibility_refs > 0)
+    }
+
+    #[cfg(test)]
+    pub fn visibility_ref_count(&self, server_id: &ServerId) -> usize {
+        self.slots
+            .get(server_id)
+            .map(|slot| slot.popout_visibility_refs)
+            .unwrap_or(0)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn retain_server_visibility(
+        &mut self,
+        server_id: &ServerId,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        if !self.servers.iter().any(|s| s.id == server_id.0) {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        }
+        let slot = self.slots.entry(server_id.clone()).or_default();
+        slot.popout_visibility_refs = slot.popout_visibility_refs.saturating_add(1);
+        Ok(RuntimeEffects::default())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn release_server_visibility(&mut self, server_id: &ServerId) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return effects;
+        };
+        if slot.popout_visibility_refs == 0 {
+            return effects;
+        }
+        slot.popout_visibility_refs -= 1;
+        if slot.popout_visibility_refs == 0 && !is_active {
+            effects.evict_caches.push(server_id.clone());
+        }
+        effects
     }
 
     // --- View limit, Tabs & Shared Drafts ---
@@ -1324,6 +1384,7 @@ impl ServerRuntime {
 
         self.save_leaving_context(leaving);
         let prev_active = self.last_active_server;
+        let prev_active_id = self.active_server_id();
         self.last_active_server = target_idx;
         if let Err(err) = self.persist_config() {
             self.last_active_server = prev_active;
@@ -1331,6 +1392,9 @@ impl ServerRuntime {
         }
 
         let mut effects = self.activate_target_after_switch(target_id.clone(), None);
+        if let Some(prev_id) = prev_active_id {
+            self.maybe_evict_inactive(&prev_id, &mut effects);
+        }
         self.push_badge_signal_if_changed(&mut effects);
         Ok(effects)
     }
@@ -1344,6 +1408,7 @@ impl ServerRuntime {
         let mut effects = RuntimeEffects::default();
 
         let prev_active = self.last_active_server;
+        let prev_active_id = self.active_server_id();
         let (server_id, created_new) = if let Some(id) = target_server_id {
             if !self.servers.iter().any(|s| s.id == id.0) {
                 return Err(RuntimeError::UnknownServer(id.clone()));
@@ -1385,6 +1450,9 @@ impl ServerRuntime {
 
         self.ensure_primary_tab(&server_id);
         if created_new {
+            if let Some(prev_id) = prev_active_id {
+                self.maybe_evict_inactive(&prev_id, &mut effects);
+            }
             effects.shell.push(ShellSignal::ServersChanged);
             effects.shell.push(ShellSignal::TabsChanged);
         }
@@ -1448,6 +1516,7 @@ impl ServerRuntime {
             }
             slot.reset_live_state(true);
         }
+        self.force_evict_server(&active_id, &mut effects);
 
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: active_id.clone(),
@@ -1486,6 +1555,7 @@ impl ServerRuntime {
             order,
         });
         let prev_active = self.last_active_server;
+        let prev_active_id = self.active_server_id();
         let prev_limit = self.view_limit;
         self.last_active_server = order;
         self.view_limit = floor_view_limit(self.view_limit, self.servers.len());
@@ -1504,6 +1574,9 @@ impl ServerRuntime {
         }
 
         let mut effects = RuntimeEffects::default();
+        if let Some(prev_id) = prev_active_id {
+            self.maybe_evict_inactive(&prev_id, &mut effects);
+        }
         effects.shell.push(ShellSignal::ServersChanged);
         effects.shell.push(ShellSignal::TabsChanged);
         effects.workspace = Some(WorkspaceTransition::ShowSignIn {
@@ -1558,6 +1631,7 @@ impl ServerRuntime {
             if let Some(slot) = self.slots.get_mut(server_id) {
                 slot.reset_live_state(true);
             }
+            self.force_evict_server(server_id, &mut effects);
             effects.ws.push(WebSocketEffect::Disconnect {
                 server_id: server_id.clone(),
             });
@@ -1687,6 +1761,7 @@ impl ServerRuntime {
         self.slots.remove(server_id);
 
         let mut effects = RuntimeEffects::default();
+        effects.evict_caches.push(server_id.clone());
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
         });
@@ -1721,6 +1796,7 @@ impl ServerRuntime {
         }
 
         let mut effects = RuntimeEffects::default();
+        self.force_evict_server(server_id, &mut effects);
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
         });
@@ -1758,6 +1834,7 @@ impl ServerRuntime {
             .collect();
         for sid in server_ids {
             self.collapse_to_primary_tab(&sid);
+            self.force_evict_server(&sid, &mut effects);
         }
         self.composer_drafts.clear();
         for slot in self.slots.values_mut() {
@@ -1820,6 +1897,7 @@ impl ServerRuntime {
 
         self.save_leaving_context(leaving);
         let prev_active = self.last_active_server;
+        let prev_active_id = self.active_server_id();
         self.last_active_server = target_idx;
         if let Err(err) = self.persist_config() {
             self.last_active_server = prev_active;
@@ -1838,6 +1916,9 @@ impl ServerRuntime {
             composer_drafts: drafts,
         };
         let mut effects = self.activate_target_after_switch(target.server_id, Some(override_nav));
+        if let Some(prev_id) = prev_active_id {
+            self.maybe_evict_inactive(&prev_id, &mut effects);
+        }
         self.push_badge_signal_if_changed(&mut effects);
         Ok(effects)
     }
@@ -1938,6 +2019,7 @@ impl ServerRuntime {
             return None;
         }
         let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let is_visible = self.is_server_visible(server_id);
         let debounce = self.config.unread_sync_debounce;
         let mut effects = RuntimeEffects::default();
         let (posted_info, bg_notif) = {
@@ -2015,18 +2097,29 @@ impl ServerRuntime {
             {
                 effects.shell.push(ShellSignal::TabsChanged);
             }
-            effects.active_ws_events.push(event);
-        } else if let Some(notif) = bg_notif {
-            if self.apply_posted_to_non_active_tabs(
-                server_id,
-                &notif.session.user.id,
-                &notif.posted,
-                notif.crt_enabled,
-                false,
-            ) {
-                effects.shell.push(ShellSignal::TabsChanged);
+            effects.visible_ws_events.push(VisibleWsEvent {
+                server_id: server_id.clone(),
+                event,
+            });
+        } else {
+            if let Some(notif) = bg_notif {
+                if self.apply_posted_to_non_active_tabs(
+                    server_id,
+                    &notif.session.user.id,
+                    &notif.posted,
+                    notif.crt_enabled,
+                    false,
+                ) {
+                    effects.shell.push(ShellSignal::TabsChanged);
+                }
+                effects.notifications.push(notif);
             }
-            effects.notifications.push(notif);
+            if is_visible {
+                effects.visible_ws_events.push(VisibleWsEvent {
+                    server_id: server_id.clone(),
+                    event,
+                });
+            }
         }
         Some(effects)
     }
@@ -2645,6 +2738,7 @@ impl ServerRuntime {
         if let Some(slot) = self.slots.get_mut(server_id) {
             slot.mark_expired();
         }
+        self.force_evict_server(server_id, effects);
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
         });
@@ -2652,6 +2746,21 @@ impl ServerRuntime {
             server_id: server_id.clone(),
         });
         effects.shell.push(ShellSignal::TabsChanged);
+    }
+
+    fn maybe_evict_inactive(&self, server_id: &ServerId, effects: &mut RuntimeEffects) {
+        if !self.is_server_visible(server_id) && !effects.evict_caches.contains(server_id) {
+            effects.evict_caches.push(server_id.clone());
+        }
+    }
+
+    fn force_evict_server(&mut self, server_id: &ServerId, effects: &mut RuntimeEffects) {
+        if let Some(slot) = self.slots.get_mut(server_id) {
+            slot.popout_visibility_refs = 0;
+        }
+        if !effects.evict_caches.contains(server_id) {
+            effects.evict_caches.push(server_id.clone());
+        }
     }
 
     fn ensure_primary_tab(&mut self, server_id: &ServerId) -> ViewId {
@@ -2995,7 +3104,12 @@ fn merge_effects(dst: &mut RuntimeEffects, src: RuntimeEffects) {
         dst.workspace = src.workspace;
     }
     dst.notifications.extend(src.notifications);
-    dst.active_ws_events.extend(src.active_ws_events);
+    dst.visible_ws_events.extend(src.visible_ws_events);
+    for id in src.evict_caches {
+        if !dst.evict_caches.contains(&id) {
+            dst.evict_caches.push(id);
+        }
+    }
     dst.shell.extend(src.shell);
     dst.warnings.extend(src.warnings);
 }

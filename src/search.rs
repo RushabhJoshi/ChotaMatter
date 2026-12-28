@@ -1008,7 +1008,12 @@ pub(crate) fn channel_label_for_post(
     channel_id: &str,
 ) -> ChannelCardLabel {
     let ch = app.resolve_channel(channel_id);
-    resolve_channel_card_label(ch, &app.teams, &session.user.id, &app.users_by_id)
+    let empty_users = std::collections::HashMap::new();
+    let users = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    resolve_channel_card_label(ch, &app.teams, &session.user.id, users)
 }
 
 fn channel_autocomplete_candidates(
@@ -1032,7 +1037,10 @@ fn channel_autocomplete_candidates(
                 else {
                     continue;
                 };
-                let Some(user) = app.users_by_id.get(&teammate_id) else {
+                let Some(user) = app
+                    .active_cache()
+                    .and_then(|c| c.users_by_id.get(&teammate_id))
+                else {
                     continue;
                 };
                 (
@@ -1071,8 +1079,12 @@ fn channel_autocomplete_candidates(
 
 fn user_autocomplete_candidates(app: &LoginApp, prefix: &str) -> Vec<(String, String)> {
     let needle = prefix.to_lowercase();
-    let mut users: Vec<&MattermostUser> = app
-        .users_by_id
+    let empty_users = std::collections::HashMap::new();
+    let users_by_id = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    let mut users: Vec<&MattermostUser> = users_by_id
         .values()
         .filter(|u| !u.username.is_empty())
         .filter(|u| {
@@ -1417,12 +1429,13 @@ fn render_search_result_card(
 ) -> AnyElement {
     let post = &item.post;
     let author_avatar = app.avatar_image(&post.user_id);
-    let (author_name, author_initials, _) =
-        resolve_post_author(post, &app.users_by_id, name_format);
-    let author_username = app
-        .users_by_id
-        .get(&post.user_id)
-        .map(|u| format!("@{}", u.username));
+    let empty_users = std::collections::HashMap::new();
+    let users = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    let (author_name, author_initials, _) = resolve_post_author(post, users, name_format);
+    let author_username = users.get(&post.user_id).map(|u| format!("@{}", u.username));
     let ChannelCardLabel {
         channel_name,
         team_name,
