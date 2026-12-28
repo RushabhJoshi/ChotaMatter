@@ -61,6 +61,10 @@ pub(crate) fn hydrate_post_list_users(
 pub struct PostsScope<'a>(pub(crate) &'a ServerSession);
 
 impl<'a> PostsScope<'a> {
+    pub fn get(self, post_id: &str) -> Result<Post, MattermostError> {
+        self.0.get_json(&format!("/api/v4/posts/{post_id}"))
+    }
+
     pub fn create(self, request: &CreatePostRequest) -> Result<Post, MattermostError> {
         self.0.post_json("/api/v4/posts", request)
     }

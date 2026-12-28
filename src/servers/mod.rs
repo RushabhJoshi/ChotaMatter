@@ -19,12 +19,12 @@ pub use runtime::{
     ConnectionGeneration, LoadingGeneration, RuntimeError, ServerRowBadge, SyncGeneration,
     format_mention_badge,
 };
+pub use tabs::{TabContext, TabShortcut, TabSnapshot, ViewId, format_tab_link, parse_tab_shortcut};
 #[cfg(test)]
-pub use tabs::ViewKind;
-pub use tabs::{TabContext, TabShortcut, TabSnapshot, ViewId, parse_tab_shortcut};
+pub use tabs::{ViewKind, clamp_tab_drag_x};
 pub use ui::{
     AddServerFormState, EditServerFormState, GlobalServerShortcut, ServerSwitcherKeyAction,
-    ServerSwitcherState, parse_global_server_shortcut,
+    ServerSwitcherState, TabDragState, parse_global_server_shortcut,
 };
 pub(crate) use ui::{
     render_add_server_modal, render_add_server_onboarding, render_connection_error_view,
@@ -33,12 +33,11 @@ pub(crate) use ui::{
     render_server_switcher_dropdown, render_tab_bar,
 };
 pub use validation::{
-    ProbeError, ServerProbe, ServerRemoteInfo, validate_server_url_against_entries,
+    ProbeError, ServerProbe, ServerRemoteInfo, is_safe_browser_url,
+    validate_server_url_against_entries,
 };
 #[cfg(test)]
-pub use validation::{
-    UrlValidationResult, UrlValidationStatus, is_safe_browser_url, is_server_version_compatible,
-};
+pub use validation::{UrlValidationResult, UrlValidationStatus, is_server_version_compatible};
 
 #[cfg(test)]
 mod tests {
@@ -1365,6 +1364,302 @@ mod tests {
             parse_global_server_shortcut("2", true, false, false, true, true),
             Some(GlobalServerShortcut::SwitchToNumber(2))
         );
+    }
+
+    #[test]
+    fn move_tab_reorders_horizontally_selects_moved_tab_and_preserves_primary() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        rt.sign_in(
+            Some(&id_a),
+            fake_session("https://a.example.com", "u1", "tok-a"),
+        )
+        .unwrap();
+
+        let tab1 = rt.active_tab_snapshot(&id_a).unwrap().id;
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t1".into()),
+                team_name: Some("Eng".into()),
+                channel_id: Some("c1".into()),
+                channel_name: Some("Town Square".into()),
+                ..Default::default()
+            },
+        );
+        let (tab2, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t1".into()),
+                team_name: Some("Eng".into()),
+                channel_id: Some("c2".into()),
+                channel_name: Some("Off-Topic".into()),
+                ..Default::default()
+            },
+        );
+        let (tab3, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t1".into()),
+                team_name: Some("Eng".into()),
+                channel_id: Some("c3".into()),
+                channel_name: Some("Deploys".into()),
+                ..Default::default()
+            },
+        );
+
+        // Order is [tab1 (primary), tab2, tab3 (active)].
+        // Move tab3 to index 0 (left of tab1) -> [tab3, tab1, tab2], selects tab3.
+        let fx_left = rt
+            .move_tab(
+                &id_a,
+                &tab3,
+                &tab1,
+                Some(TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Eng".into()),
+                    channel_id: Some("c3".into()),
+                    channel_name: Some("Deploys".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert!(fx_left.shell.contains(&ShellSignal::TabsChanged));
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        let ids: Vec<_> = bar.tabs.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids, vec![tab3.clone(), tab1.clone(), tab2.clone()]);
+        assert_eq!(bar.active_tab_id, Some(tab3.clone()));
+        assert!(bar.tabs[1].is_primary, "primary flag must stay on tab1");
+        assert!(!bar.tabs[0].is_primary);
+
+        // Move non-active tab1 to index 2 (right of tab2) -> [tab3, tab2, tab1], selects tab1.
+        let fx_right = rt.move_tab(&id_a, &tab1, &tab2, None).unwrap();
+        assert!(fx_right.shell.contains(&ShellSignal::TabsChanged));
+        assert!(matches!(
+            fx_right.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref tab, .. }) if tab.id == tab1
+        ));
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        let ids: Vec<_> = bar.tabs.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(ids, vec![tab3.clone(), tab2.clone(), tab1.clone()]);
+        assert_eq!(bar.active_tab_id, Some(tab1.clone()));
+        assert!(bar.tabs[2].is_primary);
+
+        // Moving to its own position while already active is a no-op.
+        let noop = rt.move_tab(&id_a, &tab1, &tab1, None).unwrap();
+        assert!(noop.is_empty());
+
+        // Moving a non-active tab onto itself still selects it.
+        let self_sel = rt.move_tab(&id_a, &tab2, &tab2, None).unwrap();
+        assert!(matches!(
+            self_sel.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref tab, .. }) if tab.id == tab2
+        ));
+        assert_eq!(
+            rt.tab_bar_snapshot(&id_a).unwrap().active_tab_id,
+            Some(tab2)
+        );
+
+        // Error guards for unknown server / unknown view.
+        assert!(matches!(
+            rt.move_tab(&ServerId("missing".into()), &tab1, &tab3, None),
+            Err(RuntimeError::UnknownServer(_))
+        ));
+        assert!(matches!(
+            rt.move_tab(&id_a, &ViewId("ghost".into()), &tab1, None),
+            Err(RuntimeError::UnknownView(_))
+        ));
+        assert!(matches!(
+            rt.move_tab(&id_a, &tab1, &ViewId("ghost".into()), None),
+            Err(RuntimeError::UnknownView(_))
+        ));
+    }
+
+    #[test]
+    fn open_channel_in_new_tab_sets_target_preserves_leaving_and_enforces_global_view_limit() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        rt.sign_in(
+            Some(&id_a),
+            fake_session("https://a.example.com", "u1", "tok-a"),
+        )
+        .unwrap();
+        rt.sign_in(
+            Some(&id_b),
+            fake_session("https://b.example.com", "u2", "tok-b"),
+        )
+        .unwrap();
+        rt.switch_to(&id_a, None).unwrap();
+
+        let tab1 = rt.active_tab_snapshot(&id_a).unwrap().id;
+        let leaving = TabContext {
+            team_id: Some("t1".into()),
+            team_name: Some("Eng".into()),
+            channel_id: Some("c-town".into()),
+            channel_name: Some("Town Square".into()),
+            ..Default::default()
+        };
+        let target = TabContext {
+            team_id: Some("t1".into()),
+            team_name: Some("Eng".into()),
+            channel_id: Some("c-dm".into()),
+            channel_name: Some("alice".into()),
+            ..Default::default()
+        };
+
+        // Unknown server rejected.
+        assert!(matches!(
+            rt.open_channel_in_new_tab(&ServerId("missing".into()), target.clone(), None),
+            Err(RuntimeError::UnknownServer(_))
+        ));
+
+        // Opens channel in new secondary Tab, selects it, preserves tab1's leaving context.
+        let (tab2, fx) = rt
+            .open_channel_in_new_tab(&id_a, target, Some(leaving))
+            .unwrap();
+        assert_ne!(tab2, tab1);
+        assert!(fx.shell.contains(&ShellSignal::TabsChanged));
+        assert!(matches!(
+            fx.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref server_id, ref tab })
+                if server_id == &id_a
+                    && tab.id == tab2
+                    && tab.channel_id.as_deref() == Some("c-dm")
+                    && !tab.is_primary
+        ));
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        assert_eq!(bar.tabs.len(), 2);
+        assert_eq!(bar.tabs[0].channel_id.as_deref(), Some("c-town"));
+        assert!(bar.tabs[0].is_primary);
+        assert_eq!(bar.tabs[1].channel_id.as_deref(), Some("c-dm"));
+        assert!(!bar.tabs[1].is_primary);
+        assert_eq!(bar.active_tab_id, Some(tab2));
+
+        // Global view_limit (3 across both servers: A has 2, B has 1) blocks another Tab.
+        rt.set_view_limit(3).unwrap();
+        assert!(rt.is_view_limit_reached());
+        let err = rt
+            .open_channel_in_new_tab(
+                &id_a,
+                TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Eng".into()),
+                    channel_id: Some("c-off".into()),
+                    channel_name: Some("Off-Topic".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::ViewLimitReached { limit: 3 }));
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 2);
+    }
+
+    #[test]
+    fn format_tab_link_and_clamp_tab_drag_x_cover_all_cases() {
+        // Channel links (public & private)
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com/",
+                Some("eng"),
+                Some("town-square"),
+                Some("O"),
+                None,
+                None
+            ),
+            "https://mm.example.com/eng/channels/town-square"
+        );
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com",
+                Some("eng"),
+                Some("secret"),
+                Some("P"),
+                None,
+                None
+            ),
+            "https://mm.example.com/eng/channels/secret"
+        );
+        // DM with and without resolved teammate username
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com",
+                Some("eng"),
+                Some("u1__u2"),
+                Some("D"),
+                Some("alice"),
+                None
+            ),
+            "https://mm.example.com/eng/messages/@alice"
+        );
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com",
+                Some("eng"),
+                Some("u1__u2"),
+                Some("D"),
+                None,
+                None
+            ),
+            "https://mm.example.com/eng/messages/u1__u2"
+        );
+        // Group message
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com",
+                Some("eng"),
+                Some("gm-hash"),
+                Some("G"),
+                None,
+                None
+            ),
+            "https://mm.example.com/eng/messages/gm-hash"
+        );
+        // Thread permalink takes precedence
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com/",
+                Some("eng"),
+                Some("town-square"),
+                Some("O"),
+                None,
+                Some("post123")
+            ),
+            "https://mm.example.com/eng/pl/post123"
+        );
+        // Fallbacks: team only, bare server URL
+        assert_eq!(
+            format_tab_link(
+                "https://mm.example.com/",
+                Some("eng"),
+                None,
+                None,
+                None,
+                None
+            ),
+            "https://mm.example.com/eng"
+        );
+        assert_eq!(
+            format_tab_link("https://mm.example.com/", None, None, None, None, None),
+            "https://mm.example.com"
+        );
+
+        // Horizontal X-axis drag clamping
+        assert_eq!(clamp_tab_drag_x(-20.0, 0.0, 500.0, 10.0, 120.0), 0.0);
+        assert_eq!(clamp_tab_drag_x(100.0, 50.0, 500.0, 10.0, 120.0), 40.0);
+        assert_eq!(clamp_tab_drag_x(900.0, 50.0, 500.0, 10.0, 120.0), 380.0);
+        assert_eq!(clamp_tab_drag_x(80.0, 50.0, 100.0, 10.0, 150.0), 0.0);
     }
 
     #[test]

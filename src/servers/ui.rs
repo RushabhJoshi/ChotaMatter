@@ -5,10 +5,11 @@ use gpui_kit::component::{
     h_flex,
     input::Input,
     label::Label,
+    menu::{ContextMenuExt as _, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
+    AppContext as _, Context, DragMoveEvent, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, px,
 };
@@ -23,6 +24,7 @@ use super::runtime::{
     IncompatibleErrorViewState, LoadingScreenViewState, RuntimeEffects, RuntimeError,
     ServerConfirmAction, ServerId, ServerRowBadge, ServerRuntime,
 };
+use super::tabs::{ViewId, clamp_tab_drag_x};
 use super::validation::{
     ServerRemoteInfo, UrlValidationResult, derive_server_name_from_url, is_safe_browser_url,
     normalize_server_url,
@@ -556,6 +558,30 @@ pub(crate) fn render_server_switcher_button(
         .child(icon(AssetIconName::ChevronDown, 12., muted, cx))
 }
 
+#[derive(Debug, Clone)]
+pub struct TabDragState {
+    pub view_id: ViewId,
+    pub label: String,
+    pub grab_offset_x: f32,
+    pub pill_width: f32,
+    pub x: f32,
+}
+
+#[derive(Clone)]
+struct DraggedTab {
+    view_id: ViewId,
+    source_index: usize,
+    label: String,
+}
+
+struct InvisibleDragPreview;
+
+impl Render for InvisibleDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElement {
     let Some(server_id) = app.server_runtime.active_server_id() else {
         return div().id("tab-bar").h_flex().flex_1().min_w_0();
@@ -573,9 +599,12 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
     let danger = cx.theme().danger;
     let fg_on_accent = cx.theme().primary_foreground;
     let radius = cx.theme().radius;
+    let app_entity = cx.entity().downgrade();
+    let active_drag = app.tab_drag.clone().filter(|_| cx.has_active_drag());
 
     let mut bar = div()
         .id("tab-bar")
+        .relative()
         .h_flex()
         .flex_1()
         .min_w_0()
@@ -584,11 +613,35 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
         .gap_1()
         .pl_1p5()
         .pr_2()
-        .overflow_hidden();
+        .overflow_hidden()
+        .on_drag_move::<DraggedTab>(cx.listener(
+            move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                let dragged = event.drag(cx);
+                let bar_origin_x = f32::from(event.bounds.origin.x);
+                let bar_width = f32::from(event.bounds.size.width);
+                let cursor_x = f32::from(event.event.position.x);
+                if let Some(drag) = this.tab_drag.as_mut() {
+                    if drag.view_id == dragged.view_id {
+                        let next_x = clamp_tab_drag_x(
+                            cursor_x,
+                            bar_origin_x,
+                            bar_width,
+                            drag.grab_offset_x,
+                            drag.pill_width,
+                        );
+                        if (next_x - drag.x).abs() > 0.5 {
+                            drag.x = next_x;
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+        ));
 
     for (idx, tab) in snap.tabs.iter().enumerate() {
         let is_active = tab.is_active;
         let has_mentions = matches!(tab.badge, ServerRowBadge::Mentions(_));
+        let is_dragging_this = active_drag.as_ref().is_some_and(|d| d.view_id == tab.id);
         let badge_el = match &tab.badge {
             ServerRowBadge::SessionExpired => Some(
                 div()
@@ -607,7 +660,15 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
         };
         let tab_id_click = tab.id.clone();
         let tab_id_close = tab.id.clone();
+        let tab_id_drag = tab.id.clone();
+        let tab_id_drag_over = tab.id.clone();
+        let tab_id_drop = tab.id.clone();
+        let tab_id_copy = tab.id.clone();
+        let tab_id_menu_close = tab.id.clone();
+        let tab_drag_label = tab.title.clone();
         let can_close = tab.can_close;
+        let app_for_drag = app_entity.clone();
+        let app_for_menu = app_entity.clone();
 
         let pill = div()
             .id(("tab-item", idx))
@@ -619,17 +680,61 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
             .gap_1p5()
             .items_center()
             .rounded(radius)
+            .border_1()
+            .border_color(if is_active {
+                border
+            } else {
+                gpui_kit::transparent_black()
+            })
             .cursor_pointer()
-            .when(is_active, |s| {
-                s.bg(active_bg).border_1().border_color(border)
-            })
+            .when(is_active, |s| s.bg(active_bg))
             .when(!is_active, |s| s.hover(move |h| h.bg(hover_bg)))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            .when(is_dragging_this, |s| s.opacity(0.35))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                // Prevent TitleBar from turning a Tab drag/click into a window move,
+                // while letting the event bubble to `on_drag`.
                 window.prevent_default();
-                cx.stop_propagation();
             })
+            .on_drag(
+                DraggedTab {
+                    view_id: tab_id_drag,
+                    source_index: idx,
+                    label: tab_drag_label,
+                },
+                move |dragged, cursor_offset, _, cx| {
+                    let grab_offset_x = f32::from(cursor_offset.x).clamp(0.0, 224.0);
+                    let pill_width = (grab_offset_x + 48.0).clamp(96.0, 224.0);
+                    let view_id = dragged.view_id.clone();
+                    let label = dragged.label.clone();
+                    let _ = app_for_drag.update(cx, |this, cx| {
+                        this.tab_drag = Some(TabDragState {
+                            view_id,
+                            label,
+                            grab_offset_x,
+                            pill_width,
+                            x: 0.0,
+                        });
+                        cx.notify();
+                    });
+                    cx.new(|_| InvisibleDragPreview)
+                },
+            )
+            .drag_over::<DraggedTab>(move |style, dragged, _, _cx| {
+                if dragged.view_id == tab_id_drag_over {
+                    style
+                } else if dragged.source_index > idx {
+                    style.border_l_2().border_color(primary)
+                } else {
+                    style.border_r_2().border_color(primary)
+                }
+            })
+            .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                this.tab_drag = None;
+                this.reorder_tab_by_id(&dragged.view_id, &tab_id_drop, window, cx);
+            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
+                this.tab_drag = None;
                 this.switch_to_tab(tab_id_click.clone(), window, cx);
             }))
             .child(
@@ -665,8 +770,57 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
                         }))
                         .child(Label::new("×").text_xs().font_medium().text_color(muted)),
                 )
+            })
+            .context_menu(move |menu, _window, _cx| {
+                let app_copy = app_for_menu.clone();
+                let copy_id = tab_id_copy.clone();
+                let app_close = app_for_menu.clone();
+                let close_id = tab_id_menu_close.clone();
+                menu.item(PopupMenuItem::new("Copy Link").on_click(move |_, _, cx| {
+                    let _ = app_copy.update(cx, |this, cx| {
+                        this.copy_tab_link(copy_id.clone(), cx);
+                    });
+                }))
+                .when(can_close, |m| {
+                    m.separator()
+                        .item(PopupMenuItem::new("Close Tab").danger().on_click(
+                            move |_, window, cx| {
+                                let _ = app_close.update(cx, |this, cx| {
+                                    this.close_tab(close_id.clone(), window, cx);
+                                });
+                            },
+                        ))
+                })
             });
         bar = bar.child(pill);
+    }
+
+    if let Some(drag) = active_drag {
+        bar = bar.child(
+            div()
+                .absolute()
+                .top(px(4.))
+                .left(px(drag.x))
+                .h(px(28.))
+                .w(px(drag.pill_width))
+                .max_w(px(224.))
+                .px_2()
+                .h_flex()
+                .items_center()
+                .rounded(radius)
+                .border_1()
+                .border_color(primary)
+                .bg(active_bg)
+                .shadow_md()
+                .overflow_hidden()
+                .child(
+                    Label::new(drag.label)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(fg)
+                        .truncate(),
+                ),
+        );
     }
 
     if snap.is_view_limit_reached {

@@ -64,6 +64,21 @@ impl<'a> ChannelsScope<'a> {
         self.0.get_json(&format!("/api/v4/channels/{channel_id}"))
     }
 
+    pub fn by_name_for_team(
+        self,
+        team_id: &str,
+        channel_name: &str,
+    ) -> Result<Channel, MattermostError> {
+        self.0.get_json(&format!(
+            "/api/v4/teams/{team_id}/channels/name/{channel_name}"
+        ))
+    }
+
+    pub fn direct(self, other_user_id: &str) -> Result<Channel, MattermostError> {
+        let pair = [self.0.user_id(), other_user_id];
+        self.0.post_json("/api/v4/channels/direct", &pair)
+    }
+
     pub fn stats(self, channel_id: &str) -> Result<ChannelStats, MattermostError> {
         self.0
             .get_json(&format!("/api/v4/channels/{channel_id}/stats"))

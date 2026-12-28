@@ -4,6 +4,7 @@ mod composer;
 mod custom_status;
 mod icons;
 mod keywords;
+mod links;
 mod mattermost;
 mod notifications;
 mod profile;
@@ -179,6 +180,7 @@ pub(crate) struct LoginApp {
     pub(crate) server_runtime: servers::ServerRuntime,
     ws_handles: HashMap<servers::ServerId, websocket::WebSocketClientHandle>,
     pub(crate) server_switcher: servers::ServerSwitcherState,
+    pub(crate) tab_drag: Option<servers::TabDragState>,
     pub(crate) add_server_form: servers::AddServerFormState,
     pub(crate) add_server_url_input: Entity<InputState>,
     pub(crate) add_server_name_input: Entity<InputState>,
@@ -189,6 +191,8 @@ pub(crate) struct LoginApp {
     edit_server_syncing_name: bool,
     pub(crate) server_confirm_action: Option<servers::ServerConfirmAction>,
     pending_server_nav: Option<servers::ServerNavigationState>,
+    url_preview: links::UrlPreviewState,
+    pub(crate) url_hover_bridge: links::UrlHoverBridge,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -418,6 +422,11 @@ impl LoginApp {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
                 this.thread_composer.sync_submit_on_enter(mode, cx);
             }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.clear_url_preview(cx);
+                }
+            }),
         ];
 
         let (notification_click_tx, notification_click_rx) =
@@ -526,6 +535,7 @@ impl LoginApp {
             ),
             ws_handles: HashMap::new(),
             server_switcher: servers::ServerSwitcherState::default(),
+            tab_drag: None,
             add_server_form: servers::AddServerFormState::default(),
             add_server_url_input,
             add_server_name_input,
@@ -536,6 +546,8 @@ impl LoginApp {
             edit_server_syncing_name: false,
             server_confirm_action: None,
             pending_server_nav: None,
+            url_preview: links::UrlPreviewState::default(),
+            url_hover_bridge: links::UrlHoverBridge::default(),
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -5341,6 +5353,7 @@ impl LoginApp {
     }
 
     fn reset_workspace_for_server_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_url_preview(cx);
         self.account_menu = account::AccountMenuState::default();
         self.custom_status_modal = None;
         self.own_status = None;
@@ -5422,50 +5435,58 @@ impl LoginApp {
         self.switch_to_server(server_id, window, cx);
     }
 
-    fn current_tab_context(&self) -> servers::TabContext {
-        let team_name = self.active_team_id.as_deref().and_then(|tid| {
-            self.teams.iter().find(|t| t.id == tid).map(|t| {
-                if !t.display_name.trim().is_empty() {
-                    t.display_name.clone()
-                } else {
-                    t.name.clone()
-                }
-            })
-        });
-        let channel_name = self.selected_channel_id.as_deref().and_then(|ch_id| {
-            let ch = self
-                .sidebar_data
-                .as_ref()
-                .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
-                .or_else(|| {
-                    self.active_cache()
-                        .and_then(|c| c.channels_by_id.get(ch_id))
-                })?;
-            if ch.channel_type == "D"
-                && let Some(session) = self.session.as_ref()
-                && let Some(sidebar) = self.sidebar_data.as_ref()
-                && let Some(other_id) =
-                    mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)
-                && let Some(user) = sidebar.users_by_id.get(&other_id)
-            {
-                let name_format = self.display_settings().teammate_name_display;
-                let formatted = user.formatted_name(name_format.as_str());
-                if !formatted.is_empty() {
-                    return Some(if other_id == session.user.id {
-                        format!("{formatted} (you)")
-                    } else {
-                        formatted
-                    });
-                }
-            }
-            if !ch.display_name.trim().is_empty() {
-                Some(ch.display_name.clone())
-            } else if !ch.name.trim().is_empty() {
-                Some(ch.name.clone())
+    fn team_display_name_for_tab(&self, team_id: Option<&str>) -> Option<String> {
+        let tid = team_id?;
+        self.teams.iter().find(|t| t.id == tid).map(|t| {
+            if !t.display_name.trim().is_empty() {
+                t.display_name.clone()
             } else {
-                None
+                t.name.clone()
             }
-        });
+        })
+    }
+
+    fn channel_display_name_for_tab(&self, ch_id: &str) -> Option<String> {
+        let ch = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
+            .or_else(|| {
+                self.active_cache()
+                    .and_then(|c| c.channels_by_id.get(ch_id))
+            })?;
+        if ch.channel_type == "D"
+            && let Some(session) = self.session.as_ref()
+            && let Some(sidebar) = self.sidebar_data.as_ref()
+            && let Some(other_id) =
+                mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)
+            && let Some(user) = sidebar.users_by_id.get(&other_id)
+        {
+            let name_format = self.display_settings().teammate_name_display;
+            let formatted = user.formatted_name(name_format.as_str());
+            if !formatted.is_empty() {
+                return Some(if other_id == session.user.id {
+                    format!("{formatted} (you)")
+                } else {
+                    formatted
+                });
+            }
+        }
+        if !ch.display_name.trim().is_empty() {
+            Some(ch.display_name.clone())
+        } else if !ch.name.trim().is_empty() {
+            Some(ch.name.clone())
+        } else {
+            None
+        }
+    }
+
+    fn current_tab_context(&self) -> servers::TabContext {
+        let team_name = self.team_display_name_for_tab(self.active_team_id.as_deref());
+        let channel_name = self
+            .selected_channel_id
+            .as_deref()
+            .and_then(|ch_id| self.channel_display_name_for_tab(ch_id));
         servers::TabContext {
             team_id: self.active_team_id.clone(),
             team_name,
@@ -5520,6 +5541,119 @@ impl LoginApp {
                 self.show_toast(err.to_string(), true, cx);
             }
         }
+    }
+
+    pub(crate) fn open_channel_in_new_tab(
+        &mut self,
+        channel_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        let target = servers::TabContext {
+            team_id: self.active_team_id.clone(),
+            team_name: self.team_display_name_for_tab(self.active_team_id.as_deref()),
+            channel_name: self.channel_display_name_for_tab(&channel_id),
+            channel_id: Some(channel_id),
+            active_thread_root_id: None,
+            rhs_mode: search::RhsMode::Closed,
+        };
+        match self
+            .server_runtime
+            .open_channel_in_new_tab(&server_id, target, Some(leaving))
+        {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn reorder_tab_by_id(
+        &mut self,
+        dragged_id: &servers::ViewId,
+        target_id: &servers::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .move_tab(&server_id, dragged_id, target_id, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn copy_tab_link(&mut self, view_id: servers::ViewId, cx: &mut Context<Self>) {
+        let (Some(server_id), Some(session)) = (
+            self.server_runtime.active_server_id(),
+            self.session.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(tab) = self
+            .server_runtime
+            .tab_bar_snapshot(&server_id)
+            .and_then(|snap| snap.tabs.into_iter().find(|t| t.id == view_id))
+        else {
+            return;
+        };
+        let team_slug = tab
+            .team_id
+            .as_deref()
+            .and_then(|tid| self.teams.iter().find(|t| t.id == tid))
+            .map(|t| t.name.as_str());
+        let channel = tab.channel_id.as_deref().and_then(|ch_id| {
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
+                .or_else(|| {
+                    self.active_cache()
+                        .and_then(|c| c.channels_by_id.get(ch_id))
+                })
+        });
+        let dm_username = channel.and_then(|ch| {
+            if ch.channel_type != "D" {
+                return None;
+            }
+            let other_id = mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)?;
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.users_by_id.get(&other_id))
+                .or_else(|| {
+                    self.active_cache()
+                        .and_then(|c| c.users_by_id.get(&other_id))
+                })
+                .map(|u| u.username.as_str())
+        });
+        let link = servers::format_tab_link(
+            &session.server_url,
+            team_slug,
+            channel.map(|c| c.name.as_str()),
+            channel.map(|c| c.channel_type.as_str()),
+            dm_username,
+            tab.active_thread_root_id.as_deref(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.show_toast("Link copied to clipboard", false, cx);
     }
 
     pub(crate) fn switch_to_tab(
@@ -5643,6 +5777,7 @@ impl LoginApp {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.clear_url_preview(cx);
         if self.session.is_none() {
             return;
         }
@@ -5696,6 +5831,514 @@ impl LoginApp {
             self.sync_composer_drafts(w, cx);
         }
         self.sync_tab_unreads_from_sidebar();
+    }
+
+    pub(crate) fn clear_url_preview(&mut self, cx: &mut Context<Self>) {
+        if self.url_preview.clear() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_message_link_hover(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_url) = self.active_session.as_ref().map(|s| s.server_url()) else {
+            self.clear_url_preview(cx);
+            return;
+        };
+        let was_visible = self.url_preview.visible_url().is_some();
+        let next_gen = self.url_preview.on_hover(raw_url, server_url);
+        let is_visible = self.url_preview.visible_url().is_some();
+        if was_visible != is_visible || next_gen.is_some() {
+            cx.notify();
+        }
+        if let Some(generation) = next_gen {
+            let entity = cx.entity().downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(links::URL_PREVIEW_TIMEOUT)
+                        .await;
+                    let _ = cx.update(|_window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.url_preview.on_timeout(generation) {
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .detach();
+        }
+    }
+
+    fn schedule_url_preview_unhover_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.url_preview.is_active() {
+            return;
+        }
+        let epoch = self.url_hover_bridge.bump_check_epoch();
+        let bridge = self.url_hover_bridge.clone();
+        let entity = cx.entity().downgrade();
+        cx.notify();
+        window.on_next_frame(move |window, _cx| {
+            window.on_next_frame(move |_window, cx| {
+                if bridge.current_check_epoch() != epoch {
+                    return;
+                }
+                if !bridge.was_painted_for(epoch) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.clear_url_preview(cx);
+                    });
+                }
+            });
+        });
+    }
+
+    pub(crate) fn handle_message_link_click(
+        &mut self,
+        raw_url: &str,
+        open_mode: links::LinkOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_url) = self.active_session.as_ref().map(|s| s.server_url()) else {
+            return;
+        };
+        match links::classify_link(raw_url, server_url) {
+            links::LinkClassification::InternalRoute { route, .. } => {
+                self.navigate_to_same_server_route(route, open_mode, window, cx);
+            }
+            links::LinkClassification::InternalOther { url }
+            | links::LinkClassification::External { url } => {
+                cx.open_url(&url);
+            }
+            links::LinkClassification::Ignored => {}
+        }
+    }
+
+    fn open_new_tab_checked(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return false;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self.server_runtime.open_new_tab(&server_id, Some(leaving)) {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                true
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+                false
+            }
+        }
+    }
+
+    fn navigate_to_resolved_link(
+        &mut self,
+        team_id: Option<String>,
+        channel_id: Option<String>,
+        root_post_id: Option<String>,
+        open_mode: links::LinkOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open_mode == links::LinkOpenMode::NewTab && !self.open_new_tab_checked(window, cx) {
+            return;
+        }
+        let team_changed =
+            team_id.is_some() && team_id.as_deref() != self.active_team_id.as_deref();
+        if team_changed && let Some(tid) = team_id {
+            self.active_team_id = Some(tid);
+            self.pending_jump = channel_id.map(|ch_id| PendingJump {
+                channel_id: ch_id,
+                thread_root_id: root_post_id,
+            });
+            self.search.mode = search::RhsMode::Closed;
+            if let Some(cache) = self.ensure_active_cache_mut() {
+                cache.active_thread = None;
+                cache.active_timeline = Arc::new(Vec::new());
+            }
+            self.selected_channel_id = None;
+            self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+            self.refresh_sidebar(cx);
+        } else {
+            let target_channel_id = channel_id
+                .clone()
+                .or_else(|| self.selected_channel_id.clone());
+            if let Some(ch_id) = channel_id
+                && self.selected_channel_id.as_deref() != Some(ch_id.as_str())
+            {
+                self.select_channel(ch_id, cx);
+            }
+            if let (Some(ch_id), Some(root_id)) = (target_channel_id, root_post_id) {
+                self.open_thread_in_channel(ch_id, root_id, Some(window), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn navigate_to_same_server_route(
+        &mut self,
+        route: links::SameServerRoute,
+        open_mode: links::LinkOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let resolve_team_id = |team_name: &str| {
+            self.teams
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(team_name))
+                .map(|t| t.id.clone())
+        };
+
+        if open_mode == links::LinkOpenMode::NewTab
+            && self.server_runtime.total_view_count() >= self.server_runtime.view_limit()
+        {
+            let limit = self.server_runtime.view_limit();
+            self.show_toast(
+                format!(
+                    "View limit reached ({limit} across all servers). Close a tab to open another."
+                ),
+                true,
+                cx,
+            );
+            return;
+        }
+
+        match route {
+            links::SameServerRoute::Channel { team, name } => {
+                let team_id = resolve_team_id(&team).or_else(|| self.active_team_id.clone());
+                let cached = self
+                    .sidebar_data
+                    .as_ref()
+                    .and_then(|d| {
+                        d.channels.iter().find(|c| {
+                            c.name.eq_ignore_ascii_case(&name)
+                                && (team_id.is_none()
+                                    || c.team_id.is_empty()
+                                    || Some(c.team_id.as_str()) == team_id.as_deref())
+                        })
+                    })
+                    .or_else(|| {
+                        self.active_cache().and_then(|sc| {
+                            sc.channels_by_id.values().find(|c| {
+                                c.name.eq_ignore_ascii_case(&name)
+                                    && (team_id.is_none()
+                                        || c.team_id.is_empty()
+                                        || Some(c.team_id.as_str()) == team_id.as_deref())
+                            })
+                        })
+                    })
+                    .map(|c| c.id.clone());
+                if let Some(ch_id) = cached {
+                    self.navigate_to_resolved_link(
+                        team_id,
+                        Some(ch_id),
+                        None,
+                        open_mode,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let Some(tid) = team_id else {
+                    self.show_toast(format!("Could not find team '{team}'."), true, cx);
+                    return;
+                };
+                let entity = cx.entity().downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        let fetch_team_id = tid.clone();
+                        let fetch_name = name.clone();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                mm.channels().by_name_for_team(&fetch_team_id, &fetch_name)
+                            })
+                            .await;
+                        let _ = cx.update(|window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.server_runtime.active_server_id().as_ref()
+                                    != Some(&server_id)
+                                {
+                                    return;
+                                }
+                                match res {
+                                    Ok(ch) => {
+                                        let ch_id = ch.id.clone();
+                                        this.workspace_caches
+                                            .entry(server_id)
+                                            .or_default()
+                                            .channels_by_id
+                                            .insert(ch_id.clone(), ch);
+                                        this.navigate_to_resolved_link(
+                                            Some(tid),
+                                            Some(ch_id),
+                                            None,
+                                            open_mode,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.show_toast(err.to_string(), true, cx);
+                                    }
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+            }
+            links::SameServerRoute::Messages { team, identifier } => {
+                let team_id = resolve_team_id(&team).or_else(|| self.active_team_id.clone());
+                let me_id = self.session.as_ref().map(|s| s.user.id.clone());
+                if let Some(username) = identifier.strip_prefix('@') {
+                    let cached_user_id = self
+                        .active_cache()
+                        .into_iter()
+                        .flat_map(|sc| sc.users_by_id.values())
+                        .chain(
+                            self.sidebar_data
+                                .iter()
+                                .flat_map(|s| s.users_by_id.values()),
+                        )
+                        .find(|u| u.username.eq_ignore_ascii_case(username))
+                        .map(|u| u.id.clone());
+                    if let (Some(me), Some(other_id)) =
+                        (me_id.as_deref(), cached_user_id.as_deref())
+                    {
+                        let cached_dm = self
+                            .sidebar_data
+                            .as_ref()
+                            .and_then(|d| {
+                                d.channels.iter().find(|c| {
+                                    c.channel_type == "D"
+                                        && mattermost::get_user_id_from_channel_name(me, &c.name)
+                                            .as_deref()
+                                            == Some(other_id)
+                                })
+                            })
+                            .or_else(|| {
+                                self.active_cache().and_then(|sc| {
+                                    sc.channels_by_id.values().find(|c| {
+                                        c.channel_type == "D"
+                                            && mattermost::get_user_id_from_channel_name(
+                                                me, &c.name,
+                                            )
+                                            .as_deref()
+                                                == Some(other_id)
+                                    })
+                                })
+                            })
+                            .map(|c| c.id.clone());
+                        if let Some(ch_id) = cached_dm {
+                            self.navigate_to_resolved_link(
+                                team_id,
+                                Some(ch_id),
+                                None,
+                                open_mode,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                    }
+                    let entity = cx.entity().downgrade();
+                    let username = username.to_string();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let other_id = match cached_user_id {
+                                        Some(id) => id,
+                                        None => {
+                                            let users = mm
+                                                .users()
+                                                .by_usernames(std::slice::from_ref(&username))?;
+                                            users.into_values().next().map(|u| u.id).ok_or_else(
+                                                || {
+                                                    mattermost::MattermostError::InvalidInput(
+                                                        format!("User '@{username}' not found."),
+                                                    )
+                                                },
+                                            )?
+                                        }
+                                    };
+                                    mm.channels().direct(&other_id)
+                                })
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.server_runtime.active_server_id().as_ref()
+                                        != Some(&server_id)
+                                    {
+                                        return;
+                                    }
+                                    match res {
+                                        Ok(ch) => {
+                                            let ch_id = ch.id.clone();
+                                            this.workspace_caches
+                                                .entry(server_id)
+                                                .or_default()
+                                                .channels_by_id
+                                                .insert(ch_id.clone(), ch);
+                                            this.navigate_to_resolved_link(
+                                                team_id,
+                                                Some(ch_id),
+                                                None,
+                                                open_mode,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.show_toast(err.to_string(), true, cx);
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                        .detach();
+                } else {
+                    let cached = self
+                        .sidebar_data
+                        .as_ref()
+                        .and_then(|d| {
+                            d.channels
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(&identifier))
+                        })
+                        .or_else(|| {
+                            self.active_cache().and_then(|sc| {
+                                sc.channels_by_id
+                                    .values()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&identifier))
+                            })
+                        })
+                        .map(|c| c.id.clone());
+                    if let Some(ch_id) = cached {
+                        self.navigate_to_resolved_link(
+                            team_id,
+                            Some(ch_id),
+                            None,
+                            open_mode,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let Some(tid) = team_id else {
+                        self.show_toast(format!("Could not find team '{team}'."), true, cx);
+                        return;
+                    };
+                    let entity = cx.entity().downgrade();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let fetch_team_id = tid.clone();
+                            let fetch_name = identifier.clone();
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    mm.channels().by_name_for_team(&fetch_team_id, &fetch_name)
+                                })
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.server_runtime.active_server_id().as_ref()
+                                        != Some(&server_id)
+                                    {
+                                        return;
+                                    }
+                                    match res {
+                                        Ok(ch) => {
+                                            let ch_id = ch.id.clone();
+                                            this.workspace_caches
+                                                .entry(server_id)
+                                                .or_default()
+                                                .channels_by_id
+                                                .insert(ch_id.clone(), ch);
+                                            this.navigate_to_resolved_link(
+                                                Some(tid),
+                                                Some(ch_id),
+                                                None,
+                                                open_mode,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.show_toast(err.to_string(), true, cx);
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                        .detach();
+                }
+            }
+            links::SameServerRoute::Permalink { team, post_id } => {
+                let team_id = resolve_team_id(&team);
+                if let Some(post) = self.find_post(&post_id) {
+                    let ch_id = post.channel_id.clone();
+                    let root_id = if post.root_id.is_empty() {
+                        post.id.clone()
+                    } else {
+                        post.root_id.clone()
+                    };
+                    self.navigate_to_resolved_link(
+                        team_id,
+                        Some(ch_id),
+                        Some(root_id),
+                        open_mode,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let entity = cx.entity().downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { mm.posts().get(&post_id) })
+                            .await;
+                        let _ = cx.update(|window, cx| {
+                            let _ = entity.update(cx, |this, cx| match res {
+                                Ok(post) => {
+                                    let ch_id = post.channel_id.clone();
+                                    let root_id = if post.root_id.is_empty() {
+                                        post.id.clone()
+                                    } else {
+                                        post.root_id.clone()
+                                    };
+                                    this.navigate_to_resolved_link(
+                                        team_id,
+                                        Some(ch_id),
+                                        Some(root_id),
+                                        open_mode,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    this.show_toast(err.to_string(), true, cx);
+                                }
+                            });
+                        });
+                    })
+                    .detach();
+            }
+        }
     }
 
     pub(crate) fn reload_active_view(&mut self, cx: &mut Context<Self>) {
@@ -8145,6 +8788,9 @@ impl Render for LoginApp {
             .v_flex()
             .size_full()
             .bg(cx.theme().secondary)
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, cx| {
+                this.schedule_url_preview_unhover_check(window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
                 if this.server_confirm_action.is_some() {
@@ -8498,6 +9144,9 @@ impl Render for LoginApp {
             })
             .when_some(self.server_confirm_action.as_ref(), |this, action| {
                 this.child(servers::render_server_confirm_modal(self, action, cx))
+            })
+            .when_some(self.url_preview.visible_url(), |this, url| {
+                this.child(links::render_url_preview_overlay(url, cx))
             })
             .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
                 this.child(chat::render_toast(msg.clone(), *is_error, cx))

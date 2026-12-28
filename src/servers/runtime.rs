@@ -854,7 +854,6 @@ impl ServerRuntime {
         self.views.len()
     }
 
-    #[cfg(test)]
     pub fn is_view_limit_reached(&self) -> bool {
         self.total_view_count() >= self.view_limit()
     }
@@ -936,6 +935,24 @@ impl ServerRuntime {
         server_id: &ServerId,
         leaving: Option<TabContext>,
     ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
+        self.create_secondary_tab(server_id, None, leaving)
+    }
+
+    pub fn open_channel_in_new_tab(
+        &mut self,
+        server_id: &ServerId,
+        target: TabContext,
+        leaving: Option<TabContext>,
+    ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
+        self.create_secondary_tab(server_id, Some(target), leaving)
+    }
+
+    fn create_secondary_tab(
+        &mut self,
+        server_id: &ServerId,
+        target: Option<TabContext>,
+        leaving: Option<TabContext>,
+    ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
         if !self.servers.iter().any(|s| s.id == server_id.0) {
             return Err(RuntimeError::UnknownServer(server_id.clone()));
         }
@@ -957,7 +974,10 @@ impl ServerRuntime {
             .views
             .get(&active_id)
             .expect("active tab exists in views");
-        let new_tab = TabState::clone_secondary_from(source);
+        let mut new_tab = TabState::clone_secondary_from(source);
+        if let Some(ctx) = target {
+            new_tab.apply_context(ctx);
+        }
         let new_id = new_tab.id.clone();
 
         self.views.insert(new_id.clone(), new_tab);
@@ -1002,6 +1022,59 @@ impl ServerRuntime {
             .insert(server_id.clone(), target_view_id.clone());
         let mut effects = RuntimeEffects::default();
         if self.active_server_id().as_ref() == Some(server_id)
+            && let Some(tab_snap) = self.active_tab_snapshot(server_id)
+        {
+            effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                server_id: server_id.clone(),
+                tab: tab_snap,
+            });
+        }
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok(effects)
+    }
+
+    pub fn move_tab(
+        &mut self,
+        server_id: &ServerId,
+        dragged_id: &ViewId,
+        target_id: &ViewId,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let Some(from_idx) = order.iter().position(|id| id == dragged_id) else {
+            return Err(RuntimeError::UnknownView(dragged_id.clone()));
+        };
+        let Some(to_idx) = order.iter().position(|id| id == target_id) else {
+            return Err(RuntimeError::UnknownView(target_id.clone()));
+        };
+        if !self.views.contains_key(dragged_id) {
+            return Err(RuntimeError::UnknownView(dragged_id.clone()));
+        }
+        if !self.views.contains_key(target_id) {
+            return Err(RuntimeError::UnknownView(target_id.clone()));
+        }
+        if let Some(ctx) = leaving {
+            self.sync_active_tab_context(server_id, ctx);
+        }
+
+        let active_changed = self.active_tabs.get(server_id) != Some(dragged_id);
+        let order_changed = from_idx != to_idx;
+        if !order_changed && !active_changed {
+            return Ok(RuntimeEffects::default());
+        }
+
+        if order_changed && let Some(order) = self.tab_order.get_mut(server_id) {
+            let moved = order.remove(from_idx);
+            order.insert(to_idx, moved);
+        }
+        self.active_tabs
+            .insert(server_id.clone(), dragged_id.clone());
+
+        let mut effects = RuntimeEffects::default();
+        if active_changed
+            && self.active_server_id().as_ref() == Some(server_id)
             && let Some(tab_snap) = self.active_tab_snapshot(server_id)
         {
             effects.workspace = Some(WorkspaceTransition::ActivateTab {
