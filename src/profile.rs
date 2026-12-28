@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px, rgba,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, rgba,
 };
 
 use crate::LoginApp;
@@ -18,6 +18,7 @@ use crate::mattermost::{
     MattermostUser, ServerClientConfig, UpdatePasswordRequest, UpdateUserProfileRequest, UserAudit,
     UserSession,
 };
+use crate::zoom::rem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileTab {
@@ -810,7 +811,7 @@ fn render_profile_section(
                                         .gap_1()
                                         .px_1p5()
                                         .py_0p5()
-                                        .rounded(px(4.))
+                                        .rounded(rem(4.))
                                         .bg(cx.theme().secondary)
                                         .child(icon(
                                             AssetIconName::Lock,
@@ -941,7 +942,7 @@ fn render_profile_picture_section(
                             .gap_1()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(4.))
+                            .rounded(rem(4.))
                             .bg(cx.theme().secondary)
                             .child(icon(
                                 AssetIconName::Lock,
@@ -967,7 +968,7 @@ fn render_profile_picture_section(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(64.))
+                        .size(rem(64.))
                         .rounded_full()
                         .bg(cx.theme().muted)
                         .overflow_hidden()
@@ -1084,7 +1085,7 @@ fn render_security_tab_sections(
                                             .gap_1()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded(px(4.))
+                                            .rounded(rem(4.))
                                             .bg(cx.theme().secondary)
                                             .child(icon(
                                                 AssetIconName::Lock,
@@ -1287,7 +1288,7 @@ fn render_security_tab_sections(
                 .justify_between()
                 .gap_3()
                 .p_2p5()
-                .rounded(px(6.))
+                .rounded(rem(6.))
                 .bg(cx.theme().secondary)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -1392,7 +1393,7 @@ fn render_security_tab_sections(
                         .w_full()
                         .gap_0p5()
                         .p_2p5()
-                        .rounded(px(6.))
+                        .rounded(rem(6.))
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
@@ -1596,10 +1597,10 @@ pub fn render_profile_modal(
             div()
                 .id("profile-modal-card")
                 .v_flex()
-                .w(px(760.))
-                .h(px(560.))
-                .max_w(px(760.))
-                .max_h(px(560.))
+                .w(rem(760.))
+                .h(rem(560.))
+                .max_w(rem(760.))
+                .max_h(rem(560.))
                 .rounded(cx.theme().radius_lg)
                 .bg(cx.theme().background)
                 .border_1()
@@ -1612,7 +1613,7 @@ pub fn render_profile_modal(
                     div()
                         .h_flex()
                         .w_full()
-                        .h(px(52.))
+                        .h(rem(52.))
                         .px_4()
                         .items_center()
                         .justify_between()
@@ -1644,8 +1645,8 @@ pub fn render_profile_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(px(6.))
+                                .size(rem(28.))
+                                .rounded(rem(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
@@ -1663,7 +1664,7 @@ pub fn render_profile_modal(
                         .child(
                             div()
                                 .v_flex()
-                                .w(px(190.))
+                                .w(rem(190.))
                                 .h_full()
                                 .p_2()
                                 .gap_1()
@@ -1704,7 +1705,7 @@ pub fn render_profile_modal(
                                                 .gap_2()
                                                 .px_3()
                                                 .py_2()
-                                                .rounded(px(6.))
+                                                .rounded(rem(6.))
                                                 .cursor_pointer()
                                                 .when(is_active, |s| s.bg(cx.theme().accent))
                                                 .when(!is_active, |s| {
@@ -1755,7 +1756,7 @@ pub fn render_profile_modal(
                                             .mt_3()
                                             .px_3()
                                             .py_2()
-                                            .rounded(px(6.))
+                                            .rounded(rem(6.))
                                             .border_1()
                                             .border_color(cx.theme().primary)
                                             .bg(cx.theme().secondary)
@@ -1782,7 +1783,7 @@ pub fn render_profile_modal(
                                             .mt_3()
                                             .px_3()
                                             .py_2()
-                                            .rounded(px(6.))
+                                            .rounded(rem(6.))
                                             .border_1()
                                             .border_color(cx.theme().danger)
                                             .bg(cx.theme().secondary)

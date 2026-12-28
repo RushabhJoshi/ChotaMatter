@@ -10037,7 +10037,7 @@ impl LoginApp {
     fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
-            .w(px(400.))
+            .w(zoom::rem(400.))
             .p_6()
             .gap_4()
             .rounded(cx.theme().radius_lg)
