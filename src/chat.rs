@@ -1242,8 +1242,8 @@ fn render_channel_header(
             ..
         } => {
             let username = app
-                .users_by_id
-                .get(teammate_id)
+                .active_cache()
+                .and_then(|c| c.users_by_id.get(teammate_id))
                 .map(|u| format!("@{}", u.username));
             Some((username, status.clone(), *is_self))
         }
@@ -3553,8 +3553,10 @@ fn render_thread_panel(
         if post.delete_at > 0 && idx > 0 {
             continue;
         }
-        let (author_name, author_initials, author_is_bot) =
-            resolve_post_author(post, &app.users_by_id, name_format);
+        let (author_name, author_initials, author_is_bot) = match app.active_cache() {
+            Some(cache) => resolve_post_author(post, &cache.users_by_id, name_format),
+            None => ("Unknown User".to_string(), "?".to_string(), false),
+        };
         let timestamp = format_post_time(post.create_at, tz, military_time);
         let short_timestamp = timestamp
             .split_whitespace()
@@ -3573,7 +3575,9 @@ fn render_thread_panel(
         let is_deleted = post.delete_at > 0;
 
         let thread_post_id = format!("thread-{}", post.id);
-        let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
+        let is_expanded = app
+            .active_cache()
+            .is_some_and(|c| c.expanded_post_ids.contains(&thread_post_id));
         let author_avatar = app.avatar_image(&post.user_id);
         let author_status = resolve_post_author_status(
             &post.user_id,
@@ -3835,7 +3839,8 @@ pub fn render_chat_session(
     };
 
     let channel_id = item.channel.id.clone();
-    let cache = app.chat_caches.get(&channel_id);
+    let active_cache = app.active_cache();
+    let cache = active_cache.and_then(|c| c.chat_caches.get(&channel_id));
     let is_initial_loading = cache.is_none_or(|c| c.is_loading && !c.has_loaded_once);
     let empty_error = cache
         .filter(|c| c.chronological_ids.is_empty())
@@ -3844,7 +3849,9 @@ pub fn render_chat_session(
         .filter(|c| !c.chronological_ids.is_empty())
         .and_then(|c| c.error.clone());
 
-    let timeline = app.active_timeline.clone();
+    let timeline = active_cache
+        .map(|c| c.active_timeline.clone())
+        .unwrap_or_else(|| Arc::new(Vec::new()));
     let row_count = timeline.len();
     let display = app.display_settings();
     let crt_enabled = display.collapsed_reply_threads;
@@ -3852,7 +3859,9 @@ pub fn render_chat_session(
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
-    let expanded_post_ids = app.expanded_post_ids.clone();
+    let expanded_post_ids = active_cache
+        .map(|c| c.expanded_post_ids.clone())
+        .unwrap_or_default();
     let highlight_keys: Arc<[crate::keywords::KeywordPattern]> = app
         .session
         .as_ref()
@@ -4044,7 +4053,7 @@ pub fn render_chat_session(
                 this.child(crate::search::render_search_panel(app, session, cx))
             }
             crate::search::RhsMode::Thread => {
-                if let Some(thread) = app.active_thread.as_ref() {
+                if let Some(thread) = app.active_cache().and_then(|c| c.active_thread.as_ref()) {
                     let thread_channel_title = if thread.channel_id == channel_id {
                         item.display_name.clone()
                     } else {

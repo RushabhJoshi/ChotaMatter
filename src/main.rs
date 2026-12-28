@@ -69,6 +69,39 @@ struct PendingJump {
     thread_root_id: Option<String>,
 }
 
+/// Heavy workspace caches for a single visible **Server** (`ADR-0004`).
+/// Resident while the **Server** is active in the main window or holds at least
+/// one open **Popout Window** visibility reference in **Server Runtime**.
+#[derive(Default)]
+pub(crate) struct ServerWorkspaceCache {
+    pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
+    pub(crate) channels_by_id: HashMap<String, mattermost::Channel>,
+    pub(crate) in_flight_channel_fetches: HashSet<String>,
+    pub(crate) users_by_id: HashMap<String, MattermostUser>,
+    pub(crate) avatars: HashMap<String, AvatarState>,
+    pub(crate) file_previews: HashMap<String, AvatarState>,
+    pub(crate) image_preview_overrides: HashMap<String, bool>,
+    pub(crate) in_flight_status_fetches: HashSet<String>,
+    pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
+    pub(crate) active_thread: Option<chat::ActiveThreadState>,
+    pub(crate) expanded_post_ids: HashSet<String>,
+}
+
+impl ServerWorkspaceCache {
+    fn clear_heavy(&mut self) {
+        self.chat_caches.clear();
+        self.channels_by_id.clear();
+        self.in_flight_channel_fetches.clear();
+        self.users_by_id.clear();
+        self.avatars.clear();
+        self.file_previews.clear();
+        self.image_preview_overrides.clear();
+        self.in_flight_status_fetches.clear();
+        self.active_timeline = Arc::new(Vec::new());
+        self.expanded_post_ids.clear();
+    }
+}
+
 pub(crate) struct LoginApp {
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
@@ -93,18 +126,9 @@ pub(crate) struct LoginApp {
     pub(crate) filter_input: Entity<InputState>,
     pub(crate) filter_query: String,
     pub(crate) unread_only: bool,
-    pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
-    pub(crate) channels_by_id: HashMap<String, mattermost::Channel>,
-    pub(crate) in_flight_channel_fetches: HashSet<String>,
-    pub(crate) users_by_id: HashMap<String, MattermostUser>,
-    pub(crate) avatars: HashMap<String, AvatarState>,
-    pub(crate) file_previews: HashMap<String, AvatarState>,
-    pub(crate) image_preview_overrides: HashMap<String, bool>,
-    pub(crate) in_flight_status_fetches: HashSet<String>,
-    pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
+    pub(crate) workspace_caches: HashMap<servers::ServerId, ServerWorkspaceCache>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
-    pub(crate) active_thread: Option<chat::ActiveThreadState>,
     pending_jump: Option<PendingJump>,
     pub(crate) channel_composer: composer::ComposerState,
     pub(crate) thread_composer: composer::ComposerState,
@@ -112,7 +136,6 @@ pub(crate) struct LoginApp {
     pub(crate) thread_composer_key: Option<String>,
     pub(crate) composer_drafts: HashMap<String, composer::ComposerDraft>,
     pub(crate) custom_emojis: Vec<mattermost::CustomEmoji>,
-    pub(crate) expanded_post_ids: HashSet<String>,
     pub(crate) hovered_post_key: Option<String>,
     pub(crate) quick_reaction_emojis: Vec<String>,
     pub(crate) post_overlay: Option<chat::PostOverlayState>,
@@ -451,18 +474,9 @@ impl LoginApp {
             filter_input,
             filter_query: String::new(),
             unread_only: false,
-            chat_caches: HashMap::new(),
-            channels_by_id: HashMap::new(),
-            in_flight_channel_fetches: HashSet::new(),
-            users_by_id: HashMap::new(),
-            avatars: HashMap::new(),
-            file_previews: HashMap::new(),
-            image_preview_overrides: HashMap::new(),
-            in_flight_status_fetches: HashSet::new(),
-            active_timeline: Arc::new(Vec::new()),
+            workspace_caches: HashMap::new(),
             message_scroller,
             thread_scroller: ScrollHandle::new(),
-            active_thread: None,
             pending_jump: None,
             channel_composer,
             thread_composer,
@@ -470,7 +484,6 @@ impl LoginApp {
             thread_composer_key: None,
             composer_drafts: HashMap::new(),
             custom_emojis: Vec::new(),
-            expanded_post_ids: HashSet::new(),
             hovered_post_key: None,
             quick_reaction_emojis: vec![
                 "+1".to_string(),
@@ -545,6 +558,31 @@ impl LoginApp {
         self.active_session.clone()
     }
 
+    pub(crate) fn active_cache(&self) -> Option<&ServerWorkspaceCache> {
+        let id = self.server_runtime.active_server_id()?;
+        self.workspace_caches.get(&id)
+    }
+
+    fn ensure_active_cache_mut(&mut self) -> Option<&mut ServerWorkspaceCache> {
+        let id = self.server_runtime.active_server_id()?;
+        Some(self.workspace_caches.entry(id).or_default())
+    }
+
+    fn evict_server_caches(&mut self, server_id: &servers::ServerId) {
+        self.workspace_caches.remove(server_id);
+    }
+
+    fn known_active_user_ids(&self) -> HashSet<String> {
+        self.active_cache()
+            .map(|c| c.users_by_id.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn active_thread_root_id(&self) -> Option<String> {
+        self.active_cache()
+            .and_then(|c| c.active_thread.as_ref().map(|t| t.root_post_id.clone()))
+    }
+
     fn apply_runtime_effects(
         &mut self,
         effects: servers::RuntimeEffects,
@@ -573,10 +611,14 @@ impl LoginApp {
             }
         }
 
+        for server_id in effects.evict_caches {
+            self.evict_server_caches(&server_id);
+        }
+
         if let Some(transition) = effects.workspace {
             match transition {
                 servers::WorkspaceTransition::Activate {
-                    server_id: _,
+                    server_id,
                     server_url,
                     session,
                     own_status,
@@ -589,6 +631,7 @@ impl LoginApp {
                             state.set_value(server_url, w, cx);
                         });
                     }
+                    self.workspace_caches.entry(server_id).or_default();
                     self.pending_server_nav = restore_nav;
                     if let Some(nav) = self.pending_server_nav.as_ref() {
                         self.composer_drafts = nav.composer_drafts.clone();
@@ -729,13 +772,13 @@ impl LoginApp {
             );
         }
 
-        let mut active_dirty = false;
-        for event in effects.active_ws_events {
-            if self.handle_websocket_event(event, cx) {
-                active_dirty = true;
+        let mut visible_dirty = false;
+        for vis in effects.visible_ws_events {
+            if self.handle_websocket_event_for_server(&vis.server_id, vis.event, cx) {
+                visible_dirty = true;
             }
         }
-        if active_dirty {
+        if visible_dirty {
             cx.notify();
         }
 
@@ -952,16 +995,11 @@ impl LoginApp {
     }
 
     pub(crate) fn clear_active_workspace_caches(&mut self, cx: &mut Context<Self>) {
-        self.chat_caches.clear();
-        self.channels_by_id.clear();
-        self.in_flight_channel_fetches.clear();
-        self.users_by_id.clear();
-        self.avatars.clear();
-        self.file_previews.clear();
-        self.image_preview_overrides.clear();
-        self.in_flight_status_fetches.clear();
-        self.active_timeline = Arc::new(Vec::new());
-        self.expanded_post_ids.clear();
+        if let Some(server_id) = self.server_runtime.active_server_id()
+            && let Some(cache) = self.workspace_caches.get_mut(&server_id)
+        {
+            cache.clear_heavy();
+        }
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
     }
 
@@ -1036,11 +1074,16 @@ impl LoginApp {
         .detach();
     }
 
-    fn handle_websocket_event(
+    fn handle_websocket_event_for_server(
         &mut self,
+        server_id: &servers::ServerId,
         event: websocket::WebSocketEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        let is_active = self.server_runtime.active_server_id().as_ref() == Some(server_id);
+        if !is_active {
+            return self.handle_inactive_visible_ws_event(server_id, event);
+        }
         match event {
             websocket::WebSocketEvent::Posted(posted) => {
                 let Some(current_user_id) = self.session.as_ref().map(|s| s.user.id.clone()) else {
@@ -1049,11 +1092,27 @@ impl LoginApp {
                 let channel_id = posted.post.channel_id.clone();
                 let is_active_channel =
                     self.selected_channel_id.as_deref() == Some(channel_id.as_str());
-                let is_active_thread = self.active_thread.as_ref().is_some_and(|thread| {
-                    thread.channel_id == channel_id
-                        && (posted.post.root_id == thread.root_post_id
-                            || posted.post.id == thread.root_post_id)
-                });
+                let (is_active_thread, timeline_updated) = {
+                    let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+                    let is_active_thread = server_cache.active_thread.as_ref().is_some_and(|t| {
+                        t.channel_id == channel_id
+                            && (posted.post.root_id == t.root_post_id
+                                || posted.post.id == t.root_post_id)
+                    });
+                    let mut timeline_updated = false;
+                    if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                        && cache.has_loaded_once
+                    {
+                        timeline_updated =
+                            chat::append_realtime_post_to_cache(cache, posted.post.clone());
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::append_realtime_post_to_thread(thread, posted.post.clone())
+                    {
+                        self.thread_scroller.scroll_to_bottom();
+                    }
+                    (is_active_thread, timeline_updated)
+                };
 
                 let crt_enabled = self.display_settings().collapsed_reply_threads;
                 if let Some(sidebar) = self.sidebar_data.as_mut() {
@@ -1066,20 +1125,6 @@ impl LoginApp {
                         is_active_thread,
                         crt_enabled,
                     );
-                }
-
-                let mut timeline_updated = false;
-                if let Some(cache) = self.chat_caches.get_mut(&channel_id)
-                    && cache.has_loaded_once
-                {
-                    timeline_updated =
-                        chat::append_realtime_post_to_cache(cache, posted.post.clone());
-                }
-
-                if let Some(thread) = self.active_thread.as_mut()
-                    && chat::append_realtime_post_to_thread(thread, posted.post.clone())
-                {
-                    self.thread_scroller.scroll_to_bottom();
                 }
 
                 if is_active_channel && timeline_updated {
@@ -1156,6 +1201,80 @@ impl LoginApp {
         }
     }
 
+    /// Routes live WebSocket mutations into the retained `ServerWorkspaceCache` of an
+    /// inactive **Server** that is kept visible by open **Popout Windows** (`ADR-0004`).
+    fn handle_inactive_visible_ws_event(
+        &mut self,
+        server_id: &servers::ServerId,
+        event: websocket::WebSocketEvent,
+    ) -> bool {
+        let Some(server_cache) = self.workspace_caches.get_mut(server_id) else {
+            return false;
+        };
+        match event {
+            websocket::WebSocketEvent::Posted(posted) => {
+                let mut changed = false;
+                let channel_id = posted.post.channel_id.clone();
+                if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                    && cache.has_loaded_once
+                    && chat::append_realtime_post_to_cache(cache, posted.post.clone())
+                {
+                    changed = true;
+                }
+                if let Some(thread) = server_cache.active_thread.as_mut()
+                    && chat::append_realtime_post_to_thread(thread, posted.post)
+                {
+                    changed = true;
+                }
+                changed
+            }
+            websocket::WebSocketEvent::PostEdited(edited_post) => {
+                let mut changed = false;
+                for cache in server_cache.chat_caches.values_mut() {
+                    if chat::apply_post_edited_to_cache(cache, &edited_post) {
+                        changed = true;
+                    }
+                }
+                if let Some(thread) = server_cache.active_thread.as_mut()
+                    && chat::apply_post_edited_to_thread(thread, &edited_post)
+                {
+                    changed = true;
+                }
+                changed
+            }
+            websocket::WebSocketEvent::PostDeleted(deleted_post) => {
+                let mut changed = false;
+                for cache in server_cache.chat_caches.values_mut() {
+                    if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
+                        changed = true;
+                    }
+                }
+                if let Some(thread) = server_cache.active_thread.as_mut()
+                    && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
+                {
+                    changed = true;
+                }
+                changed
+            }
+            websocket::WebSocketEvent::UserUpdated(user) => {
+                let picture_updated =
+                    server_cache
+                        .users_by_id
+                        .get(&user.id)
+                        .is_some_and(|existing| {
+                            user.last_picture_update > 0
+                                && existing.last_picture_update != user.last_picture_update
+                        });
+                if picture_updated {
+                    server_cache.avatars.remove(&user.id);
+                }
+                server_cache.users_by_id.insert(user.id.clone(), user);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn apply_post_mutation_across_views(
         &mut self,
         update_cache: impl Fn(&mut chat::ChannelChatCache) -> bool,
@@ -1166,18 +1285,20 @@ impl LoginApp {
         let mut updated_active_channel = false;
         let mut changed = false;
         let active_channel = self.selected_channel_id.clone();
-        for (ch_id, cache) in &mut self.chat_caches {
-            if update_cache(cache) {
-                changed = true;
-                if active_channel.as_deref() == Some(ch_id.as_str()) {
-                    updated_active_channel = true;
+        if let Some(server_cache) = self.ensure_active_cache_mut() {
+            for (ch_id, cache) in &mut server_cache.chat_caches {
+                if update_cache(cache) {
+                    changed = true;
+                    if active_channel.as_deref() == Some(ch_id.as_str()) {
+                        updated_active_channel = true;
+                    }
                 }
             }
-        }
-        if let Some(thread) = self.active_thread.as_mut()
-            && update_thread(thread)
-        {
-            changed = true;
+            if let Some(thread) = server_cache.active_thread.as_mut()
+                && update_thread(thread)
+            {
+                changed = true;
+            }
         }
         if update_rhs(self.search.mode, &mut self.search.results) {
             changed = true;
@@ -1332,7 +1453,7 @@ impl LoginApp {
             .as_ref()
             .and_then(|s| s.members_by_channel.get(&posted.post.channel_id));
         let crt_enabled = self.display_settings().collapsed_reply_threads;
-        let active_thread_root_id = self.active_thread.as_ref().map(|t| t.root_post_id.as_str());
+        let active_thread_root_id = self.active_thread_root_id();
         let fallback_channel_display_name = self
             .sidebar_data
             .as_ref()
@@ -1340,8 +1461,8 @@ impl LoginApp {
             .map(|c| c.display_name.as_str())
             .unwrap_or("");
         let fallback_sender_name = self
-            .users_by_id
-            .get(&posted.post.user_id)
+            .active_cache()
+            .and_then(|c| c.users_by_id.get(&posted.post.user_id))
             .map(|u| u.username.as_str())
             .unwrap_or("");
 
@@ -1353,7 +1474,7 @@ impl LoginApp {
             crt_enabled,
             self.window_is_active,
             self.selected_channel_id.as_deref(),
-            active_thread_root_id,
+            active_thread_root_id.as_deref(),
             fallback_channel_display_name,
             fallback_sender_name,
             posted,
@@ -1606,7 +1727,7 @@ impl LoginApp {
             navigation: servers::ServerNavigationState {
                 active_team_id: self.active_team_id.clone(),
                 selected_channel_id: self.selected_channel_id.clone(),
-                active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+                active_thread_root_id: self.active_thread_root_id(),
                 composer_drafts: self.composer_drafts.clone(),
             },
         })
@@ -1905,8 +2026,10 @@ impl LoginApp {
     ) -> search::RhsTransition {
         let transition = search::transition_rhs(self.search.mode, action);
         self.search.mode = transition.next_mode;
-        if transition.clear_thread {
-            self.active_thread = None;
+        if transition.clear_thread
+            && let Some(cache) = self.ensure_active_cache_mut()
+        {
+            cache.active_thread = None;
         }
         if transition.clear_search_query {
             self.search.query.clear();
@@ -1923,7 +2046,7 @@ impl LoginApp {
     pub(crate) fn close_rhs(&mut self, cx: &mut Context<Self>) {
         if self.search.mode != search::RhsMode::Closed
             || self.search.dropdown_open
-            || self.active_thread.is_some()
+            || self.active_thread_root_id().is_some()
         {
             self.apply_rhs_transition(search::RhsAction::Close, None, cx);
             self.search.dropdown_open = false;
@@ -1979,7 +2102,7 @@ impl LoginApp {
 
         let tz_offset = search::time_zone_offset_seconds(&self.display_settings().timezone);
         let request = mattermost::PostSearchRequest::recent_mentions(terms, tz_offset, page);
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2036,7 +2159,7 @@ impl LoginApp {
         self.search.results.clear();
         cx.notify();
 
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2081,7 +2204,9 @@ impl LoginApp {
         match result {
             Ok(mut payload) => {
                 let users = std::mem::take(&mut payload.users);
-                self.merge_users(users, cx);
+                if let Some(server_id) = self.server_runtime.active_server_id() {
+                    self.merge_users_for_server(&server_id, users, cx);
+                }
                 self.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                 let post_list = payload.post_list;
                 let returned_count = post_list.order.len();
@@ -2248,7 +2373,7 @@ impl LoginApp {
             page,
             per_page: search::SEARCH_PAGE_SIZE,
         };
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2279,7 +2404,10 @@ impl LoginApp {
         self.sidebar_data
             .as_ref()
             .and_then(|data| data.channels.iter().find(|c| c.id == channel_id))
-            .or_else(|| self.channels_by_id.get(channel_id))
+            .or_else(|| {
+                self.active_cache()
+                    .and_then(|c| c.channels_by_id.get(channel_id))
+            })
     }
 
     pub(crate) fn ensure_channels_loaded(
@@ -2290,6 +2418,9 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
 
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
@@ -2297,20 +2428,29 @@ impl LoginApp {
             if channel_id.is_empty() || !seen.insert(channel_id.clone()) {
                 continue;
             }
-            if self.resolve_channel(&channel_id).is_some()
-                || self.in_flight_channel_fetches.contains(&channel_id)
-            {
+            let already_in_flight = self
+                .workspace_caches
+                .get(&server_id)
+                .is_some_and(|c| c.in_flight_channel_fetches.contains(&channel_id));
+            if self.resolve_channel(&channel_id).is_some() || already_in_flight {
                 continue;
             }
-            self.in_flight_channel_fetches.insert(channel_id.clone());
             missing.push(channel_id);
         }
 
         if missing.is_empty() {
             return;
         }
+        {
+            let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+            for channel_id in &missing {
+                server_cache
+                    .in_flight_channel_fetches
+                    .insert(channel_id.clone());
+            }
+        }
 
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
         cx.spawn(async move |this, cx| {
             let missing_for_bg = missing.clone();
             let (fetched_channels, fetched_users) =
@@ -2343,15 +2483,18 @@ impl LoginApp {
                     .await;
 
             let _ = this.update(cx, |this, cx| {
+                let Some(server_cache) = this.workspace_caches.get_mut(&server_id) else {
+                    return;
+                };
                 for cid in &missing {
-                    this.in_flight_channel_fetches.remove(cid);
+                    server_cache.in_flight_channel_fetches.remove(cid);
                 }
                 let updated = !fetched_channels.is_empty() || !fetched_users.is_empty();
                 for ch in fetched_channels {
-                    this.channels_by_id.insert(ch.id.clone(), ch);
+                    server_cache.channels_by_id.insert(ch.id.clone(), ch);
                 }
                 if !fetched_users.is_empty() {
-                    this.merge_users(fetched_users, cx);
+                    this.merge_users_for_server(&server_id, fetched_users, cx);
                 }
                 if updated {
                     cx.notify();
@@ -2551,8 +2694,11 @@ impl LoginApp {
                             None
                         };
                         this.sidebar_error = None;
-                        if let Some(sidebar) = &workspace.sidebar {
-                            this.merge_users(
+                        if let Some(sidebar) = &workspace.sidebar
+                            && let Some(active_id) = request_server_id.as_ref()
+                        {
+                            this.merge_users_for_server(
+                                active_id,
                                 sidebar
                                     .users_by_id
                                     .iter()
@@ -2639,13 +2785,18 @@ impl LoginApp {
         self.selected_channel_id = None;
         self.pending_jump = None;
         self.apply_rhs_transition(search::RhsAction::SwitchTeam, None, cx);
-        self.active_timeline = Arc::new(Vec::new());
+        if let Some(cache) = self.ensure_active_cache_mut() {
+            cache.active_timeline = Arc::new(Vec::new());
+        }
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
         self.refresh_sidebar(cx);
     }
 
     pub(crate) fn refresh_sidebar(&mut self, cx: &mut Context<Self>) {
         let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
             return;
         };
         let current_user = self.session.as_ref().map(|s| s.user.clone());
@@ -2669,19 +2820,25 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if this.server_runtime.active_server_id().as_ref() != Some(&server_id) {
+                    return;
+                }
                 this.sidebar_loading = false;
                 match result {
                     Ok(sidebar) => {
                         this.sidebar_error = None;
-                        this.merge_users(
+                        this.merge_users_for_server(
+                            &server_id,
                             sidebar
                                 .users_by_id
                                 .iter()
                                 .map(|(k, v)| (k.clone(), v.clone())),
                             cx,
                         );
-                        for ch in &sidebar.channels {
-                            this.channels_by_id.insert(ch.id.clone(), ch.clone());
+                        if let Some(cache) = this.workspace_caches.get_mut(&server_id) {
+                            for ch in &sidebar.channels {
+                                cache.channels_by_id.insert(ch.id.clone(), ch.clone());
+                            }
                         }
                         if let Some(pending) = this.pending_jump.take() {
                             this.sidebar_data = Some(sidebar);
@@ -2855,22 +3012,41 @@ impl LoginApp {
     }
 
     pub(crate) fn avatar_image(&self, user_id: &str) -> Option<Arc<gpui_kit::Image>> {
-        match self.avatars.get(user_id) {
+        match self.active_cache()?.avatars.get(user_id) {
             Some(AvatarState::Ready(image)) => Some(image.clone()),
             _ => None,
         }
     }
 
     pub(crate) fn ensure_avatar_loaded(&mut self, user_id: &str, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.ensure_avatar_loaded_for_server(&server_id, user_id, cx);
+    }
+
+    fn ensure_avatar_loaded_for_server(
+        &mut self,
+        server_id: &servers::ServerId,
+        user_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = user_id.trim();
-        if trimmed.is_empty() || self.avatars.contains_key(trimmed) {
+        if trimmed.is_empty() {
             return;
         }
         let Some(mm) = self.server_session() else {
             return;
         };
+        let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+        if server_cache.avatars.contains_key(trimmed) {
+            return;
+        }
         let target_id = trimmed.to_string();
-        self.avatars.insert(target_id.clone(), AvatarState::Loading);
+        let server_id = server_id.clone();
+        server_cache
+            .avatars
+            .insert(target_id.clone(), AvatarState::Loading);
 
         cx.spawn(async move |this, cx| {
             let fetch_id = target_id.clone();
@@ -2880,6 +3056,9 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                let Some(server_cache) = this.workspace_caches.get_mut(&server_id) else {
+                    return;
+                };
                 let next_state = match result {
                     Ok(fetched) => {
                         match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
@@ -2891,29 +3070,21 @@ impl LoginApp {
                     }
                     Err(_) => AvatarState::Failed,
                 };
-                this.avatars.insert(target_id, next_state);
+                server_cache.avatars.insert(target_id, next_state);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(crate) fn ensure_avatars_loaded(
-        &mut self,
-        user_ids: impl IntoIterator<Item = String>,
-        cx: &mut Context<Self>,
-    ) {
-        for user_id in user_ids {
-            self.ensure_avatar_loaded(&user_id, cx);
-        }
-    }
-
     pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&AvatarState> {
-        self.file_previews.get(file_id.trim())
+        self.active_cache()?.file_previews.get(file_id.trim())
     }
 
     pub(crate) fn is_image_preview_expanded(&self, file_id: &str) -> bool {
-        let override_state = self.image_preview_overrides.get(file_id.trim()).copied();
+        let override_state = self
+            .active_cache()
+            .and_then(|c| c.image_preview_overrides.get(file_id.trim()).copied());
         chat::resolve_image_preview_expanded(
             self.display_settings().collapse_previews,
             override_state,
@@ -2931,12 +3102,15 @@ impl LoginApp {
             return;
         }
         let next = !self.is_image_preview_expanded(trimmed);
-        self.image_preview_overrides
-            .insert(trimmed.to_string(), next);
-        if next {
-            if matches!(self.file_previews.get(trimmed), Some(AvatarState::Failed)) {
-                self.file_previews.remove(trimmed);
+        if let Some(cache) = self.ensure_active_cache_mut() {
+            cache
+                .image_preview_overrides
+                .insert(trimmed.to_string(), next);
+            if next && matches!(cache.file_previews.get(trimmed), Some(AvatarState::Failed)) {
+                cache.file_previews.remove(trimmed);
             }
+        }
+        if next {
             self.ensure_file_preview_loaded(trimmed, has_preview_image, cx);
         }
         cx.notify();
@@ -2949,14 +3123,22 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         let trimmed = file_id.trim();
-        if trimmed.is_empty() || self.file_previews.contains_key(trimmed) {
+        if trimmed.is_empty() {
             return;
         }
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+        if server_cache.file_previews.contains_key(trimmed) {
+            return;
+        }
         let target_id = trimmed.to_string();
-        self.file_previews
+        server_cache
+            .file_previews
             .insert(target_id.clone(), AvatarState::Loading);
 
         cx.spawn(async move |this, cx| {
@@ -2967,6 +3149,9 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                let Some(server_cache) = this.workspace_caches.get_mut(&server_id) else {
+                    return;
+                };
                 let next_state = match result {
                     Ok(fetched) => {
                         match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
@@ -2978,7 +3163,7 @@ impl LoginApp {
                     }
                     Err(_) => AvatarState::Failed,
                 };
-                this.file_previews.insert(target_id, next_state);
+                server_cache.file_previews.insert(target_id, next_state);
                 cx.notify();
             });
         })
@@ -2999,8 +3184,8 @@ impl LoginApp {
 
     fn ensure_active_thread_image_previews(&mut self, cx: &mut Context<Self>) {
         let thread_images: Vec<(String, bool)> = self
-            .active_thread
-            .as_ref()
+            .active_cache()
+            .and_then(|c| c.active_thread.as_ref())
             .map(|t| {
                 t.posts_by_id
                     .values()
@@ -3028,27 +3213,36 @@ impl LoginApp {
         self.ensure_user_statuses_loaded(author_ids, cx);
     }
 
-    fn merge_users(
+    fn merge_users_for_server(
         &mut self,
+        server_id: &servers::ServerId,
         users: impl IntoIterator<Item = (String, MattermostUser)>,
         cx: &mut Context<Self>,
     ) {
+        let is_active = self.server_runtime.active_server_id().as_ref() == Some(server_id);
         let mut user_ids_to_load = Vec::new();
-        for (id, user) in users {
-            let picture_updated = self.users_by_id.get(&id).is_some_and(|existing| {
-                user.last_picture_update > 0
-                    && existing.last_picture_update != user.last_picture_update
-            });
-            if picture_updated {
-                self.avatars.remove(&id);
+        {
+            let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+            for (id, user) in users {
+                let picture_updated = server_cache.users_by_id.get(&id).is_some_and(|existing| {
+                    user.last_picture_update > 0
+                        && existing.last_picture_update != user.last_picture_update
+                });
+                if picture_updated {
+                    server_cache.avatars.remove(&id);
+                }
+                if is_active && let Some(sidebar) = self.sidebar_data.as_mut() {
+                    sidebar.users_by_id.insert(id.clone(), user.clone());
+                }
+                server_cache.users_by_id.insert(id.clone(), user);
+                user_ids_to_load.push(id);
             }
-            if let Some(sidebar) = self.sidebar_data.as_mut() {
-                sidebar.users_by_id.insert(id.clone(), user.clone());
-            }
-            self.users_by_id.insert(id.clone(), user);
-            user_ids_to_load.push(id);
         }
-        self.ensure_avatars_loaded(user_ids_to_load, cx);
+        if is_active {
+            for id in user_ids_to_load {
+                self.ensure_avatar_loaded_for_server(server_id, &id, cx);
+            }
+        }
     }
 
     fn ensure_user_statuses_loaded<'a>(
@@ -3059,22 +3253,26 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
         let empty_statuses = HashMap::new();
         let known_statuses = self
             .sidebar_data
             .as_ref()
             .map(|d| &d.statuses_by_user_id)
             .unwrap_or(&empty_statuses);
+        let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
         let missing = mattermost::collect_missing_status_user_ids(
             user_ids,
             known_statuses,
-            &self.in_flight_status_fetches,
+            &server_cache.in_flight_status_fetches,
         );
         if missing.is_empty() {
             return;
         }
         for id in &missing {
-            self.in_flight_status_fetches.insert(id.clone());
+            server_cache.in_flight_status_fetches.insert(id.clone());
         }
         cx.spawn(async move |this, cx| {
             let fetch_ids = missing.clone();
@@ -3083,8 +3281,13 @@ impl LoginApp {
                 .spawn(async move { mm.users().statuses(&fetch_ids) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                for id in &missing {
-                    this.in_flight_status_fetches.remove(id);
+                if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                    for id in &missing {
+                        server_cache.in_flight_status_fetches.remove(id);
+                    }
+                }
+                if this.server_runtime.active_server_id().as_ref() != Some(&server_id) {
+                    return;
                 }
                 if let Ok(statuses) = result
                     && let Some(sidebar) = this.sidebar_data.as_mut()
@@ -3189,24 +3392,46 @@ impl LoginApp {
     }
 
     fn rebuild_active_timeline(&mut self, preserve_anchor: bool, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
         let Some(channel_id) = self.selected_channel_id.clone() else {
-            self.active_timeline = Arc::new(Vec::new());
+            if let Some(cache) = self.workspace_caches.get_mut(&server_id) {
+                cache.active_timeline = Arc::new(Vec::new());
+            }
             self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
             return;
         };
-        let (Some(session), Some(item), Some(cache)) = (
-            self.session.as_ref(),
-            self.resolve_selected_channel_item(&channel_id),
-            self.chat_caches.get(&channel_id),
-        ) else {
-            self.active_timeline = Arc::new(Vec::new());
+        let Some(session) = self.session.as_ref() else {
+            if let Some(cache) = self.workspace_caches.get_mut(&server_id) {
+                cache.active_timeline = Arc::new(Vec::new());
+            }
+            self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+            return;
+        };
+        let Some(item) = self.resolve_selected_channel_item(&channel_id) else {
+            if let Some(cache) = self.workspace_caches.get_mut(&server_id) {
+                cache.active_timeline = Arc::new(Vec::new());
+            }
+            self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+            return;
+        };
+        let Some(server_cache) = self.workspace_caches.get(&server_id) else {
+            self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+            return;
+        };
+        let Some(cache) = server_cache.chat_caches.get(&channel_id) else {
+            if let Some(server_cache) = self.workspace_caches.get_mut(&server_id) {
+                server_cache.active_timeline = Arc::new(Vec::new());
+            }
             self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
             return;
         };
 
         let prev_offset = self.message_scroller.read(cx).logical_scroll_top();
         let anchor_post_id = if preserve_anchor {
-            self.active_timeline
+            server_cache
+                .active_timeline
                 .get(prev_offset.item_ix)
                 .and_then(|row| row.post_id().map(str::to_string))
         } else {
@@ -3226,7 +3451,7 @@ impl LoginApp {
         let new_rows = chat::build_timeline_rows_with_settings(
             cache,
             &item,
-            &self.users_by_id,
+            &server_cache.users_by_id,
             &session.user,
             &display,
             &advanced,
@@ -3241,11 +3466,13 @@ impl LoginApp {
             chat::UnreadScrollTarget::Bottom
         };
         let new_len = new_rows.len();
-        self.active_timeline = Arc::new(new_rows);
+        let timeline = Arc::new(new_rows);
+        if let Some(server_cache) = self.workspace_caches.get_mut(&server_id) {
+            server_cache.active_timeline = timeline.clone();
+        }
 
         if let Some(anchor_id) = anchor_post_id
-            && let Some(new_idx) = self
-                .active_timeline
+            && let Some(new_idx) = timeline
                 .iter()
                 .position(|r| r.post_id() == Some(anchor_id.as_str()))
         {
@@ -3272,8 +3499,7 @@ impl LoginApp {
             });
         }
 
-        let timeline_images: Vec<(String, bool)> = self
-            .active_timeline
+        let timeline_images: Vec<(String, bool)> = timeline
             .iter()
             .filter_map(|row| match row {
                 chat::TimelineRow::Post { files, .. } => Some(files.iter()),
@@ -3312,13 +3538,18 @@ impl LoginApp {
 
         {
             let unread_scroll_position = self.advanced_settings().unread_scroll_position;
-            let cache = self.chat_caches.entry(channel_id.clone()).or_default();
-            if !is_unread
-                || unread_scroll_position == settings::UnreadScrollPosition::StartFromNewest
-            {
-                cache.initial_last_viewed_at = 0;
-            } else if cache.initial_last_viewed_at == 0 && last_viewed_at > 0 {
-                cache.initial_last_viewed_at = last_viewed_at;
+            if let Some(server_cache) = self.ensure_active_cache_mut() {
+                let cache = server_cache
+                    .chat_caches
+                    .entry(channel_id.clone())
+                    .or_default();
+                if !is_unread
+                    || unread_scroll_position == settings::UnreadScrollPosition::StartFromNewest
+                {
+                    cache.initial_last_viewed_at = 0;
+                } else if cache.initial_last_viewed_at == 0 && last_viewed_at > 0 {
+                    cache.initial_last_viewed_at = last_viewed_at;
+                }
             }
         }
 
@@ -3399,10 +3630,17 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
 
         let is_older_page = before_post_id.is_some();
         {
-            let cache = self.chat_caches.entry(channel_id.clone()).or_default();
+            let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+            let cache = server_cache
+                .chat_caches
+                .entry(channel_id.clone())
+                .or_default();
             if is_older_page {
                 if cache.is_loading_older {
                     return;
@@ -3418,7 +3656,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
         let gm_usernames_to_resolve: Vec<String> = self
             .sidebar_data
             .as_ref()
@@ -3426,8 +3664,10 @@ impl LoginApp {
             .filter(|c| c.channel_type == "G")
             .map(|c| {
                 let known_usernames: HashSet<&str> = self
-                    .users_by_id
-                    .values()
+                    .workspace_caches
+                    .get(&server_id)
+                    .into_iter()
+                    .flat_map(|sc| sc.users_by_id.values())
                     .map(|u| u.username.as_str())
                     .collect();
                 c.display_name
@@ -3454,31 +3694,47 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if !this.workspace_caches.contains_key(&server_id) {
+                    return;
+                }
+                let is_active = this.server_runtime.active_server_id().as_ref() == Some(&server_id);
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
-                        let cache = this.chat_caches.entry(channel_id.clone()).or_default();
-                        if is_older_page {
-                            cache.is_loading_older = false;
-                        } else {
-                            cache.is_loading = false;
+                        this.merge_users_for_server(&server_id, users, cx);
+                        if is_active {
+                            this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
                         }
-                        chat::merge_posts_into_cache(cache, payload, is_older_page);
+                        if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                            let cache = server_cache
+                                .chat_caches
+                                .entry(channel_id.clone())
+                                .or_default();
+                            if is_older_page {
+                                cache.is_loading_older = false;
+                            } else {
+                                cache.is_loading = false;
+                            }
+                            chat::merge_posts_into_cache(cache, payload, is_older_page);
+                        }
                     }
                     Err(err) => {
-                        let cache = this.chat_caches.entry(channel_id.clone()).or_default();
-                        if is_older_page {
-                            cache.is_loading_older = false;
-                        } else {
-                            cache.is_loading = false;
+                        if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                            let cache = server_cache
+                                .chat_caches
+                                .entry(channel_id.clone())
+                                .or_default();
+                            if is_older_page {
+                                cache.is_loading_older = false;
+                            } else {
+                                cache.is_loading = false;
+                            }
+                            cache.error = Some(err.to_string().into());
                         }
-                        cache.error = Some(err.to_string().into());
                     }
                 }
 
-                if this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                if is_active && this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
                     this.rebuild_active_timeline(is_older_page, cx);
                 }
                 cx.notify();
@@ -3494,7 +3750,10 @@ impl LoginApp {
     }
 
     pub(crate) fn load_older_posts(&mut self, channel_id: String, cx: &mut Context<Self>) {
-        let Some(cache) = self.chat_caches.get(&channel_id) else {
+        let Some(cache) = self
+            .active_cache()
+            .and_then(|c| c.chat_caches.get(&channel_id))
+        else {
             return;
         };
         if cache.is_loading_older || !cache.has_older {
@@ -3528,10 +3787,16 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
 
         let mut initial_posts = HashMap::new();
         let mut initial_order = Vec::new();
-        if let Some(cache) = self.chat_caches.get(&channel_id)
+        if let Some(cache) = self
+            .workspace_caches
+            .get(&server_id)
+            .and_then(|c| c.chat_caches.get(&channel_id))
             && let Some(root) = cache.posts_by_id.get(&root_post_id)
         {
             initial_posts.insert(root.id.clone(), root.clone());
@@ -3540,7 +3805,10 @@ impl LoginApp {
 
         self.apply_rhs_transition(search::RhsAction::OpenThread, None, cx);
         self.search.dropdown_open = false;
-        self.active_thread = Some(chat::ActiveThreadState {
+        self.workspace_caches
+            .entry(server_id.clone())
+            .or_default()
+            .active_thread = Some(chat::ActiveThreadState {
             channel_id: channel_id.clone(),
             root_post_id: root_post_id.clone(),
             posts_by_id: initial_posts,
@@ -3555,7 +3823,7 @@ impl LoginApp {
         }
         cx.notify();
 
-        let known_user_ids: HashSet<String> = self.users_by_id.keys().cloned().collect();
+        let known_user_ids = self.known_active_user_ids();
         cx.spawn(async move |this, cx| {
             let root_id = root_post_id.clone();
             let result = cx
@@ -3564,45 +3832,61 @@ impl LoginApp {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if !this.workspace_caches.contains_key(&server_id) {
+                    return;
+                }
+                let is_active = this.server_runtime.active_server_id().as_ref() == Some(&server_id);
                 match result {
                     Ok(mut payload) => {
                         let users = std::mem::take(&mut payload.users);
-                        this.merge_users(users, cx);
-                        this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                        this.merge_users_for_server(&server_id, users, cx);
+                        if is_active {
+                            this.ensure_post_authors_statuses_loaded(&payload.post_list.posts, cx);
+                        }
                         let reply_count = payload
                             .post_list
                             .posts
                             .values()
                             .filter(|p| p.id != root_post_id && p.delete_at == 0)
                             .count() as i64;
-                        if let Some(cache) = this.chat_caches.get_mut(&channel_id)
-                            && let Some(root) = cache.posts_by_id.get_mut(&root_post_id)
-                            && root.reply_count != reply_count
-                        {
-                            root.reply_count = reply_count;
-                            if this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
-                                this.rebuild_active_timeline(false, cx);
+                        let mut rebuild_timeline = false;
+                        if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                            if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                                && let Some(root) = cache.posts_by_id.get_mut(&root_post_id)
+                                && root.reply_count != reply_count
+                            {
+                                root.reply_count = reply_count;
+                                rebuild_timeline = is_active
+                                    && this.selected_channel_id.as_deref()
+                                        == Some(channel_id.as_str());
+                            }
+                            if let Some(thread) = server_cache.active_thread.as_mut()
+                                && thread.root_post_id == root_post_id
+                            {
+                                thread.is_loading = false;
+                                thread.error = None;
+                                thread.posts_by_id = payload.post_list.posts;
+                                let mut ids: Vec<String> =
+                                    thread.posts_by_id.keys().cloned().collect();
+                                ids.sort_by(|a, b| {
+                                    let pa = &thread.posts_by_id[a];
+                                    let pb = &thread.posts_by_id[b];
+                                    pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+                                });
+                                thread.chronological_ids = ids;
                             }
                         }
-                        if let Some(thread) = this.active_thread.as_mut()
-                            && thread.root_post_id == root_post_id
-                        {
-                            thread.is_loading = false;
-                            thread.error = None;
-                            thread.posts_by_id = payload.post_list.posts;
-                            let mut ids: Vec<String> = thread.posts_by_id.keys().cloned().collect();
-                            ids.sort_by(|a, b| {
-                                let pa = &thread.posts_by_id[a];
-                                let pb = &thread.posts_by_id[b];
-                                pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
-                            });
-                            thread.chronological_ids = ids;
+                        if rebuild_timeline {
+                            this.rebuild_active_timeline(false, cx);
+                        }
+                        if is_active {
                             this.thread_scroller.scroll_to_bottom();
                             this.ensure_active_thread_image_previews(cx);
                         }
                     }
                     Err(err) => {
-                        if let Some(thread) = this.active_thread.as_mut()
+                        if let Some(server_cache) = this.workspace_caches.get_mut(&server_id)
+                            && let Some(thread) = server_cache.active_thread.as_mut()
                             && thread.root_post_id == root_post_id
                         {
                             thread.is_loading = false;
@@ -3736,7 +4020,7 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(thread) = &self.active_thread {
+        if let Some(thread) = self.active_cache().and_then(|c| c.active_thread.as_ref()) {
             let target = composer::ComposerTarget::Thread {
                 channel_id: thread.channel_id.clone(),
                 root_id: thread.root_post_id.clone(),
@@ -4054,9 +4338,8 @@ impl LoginApp {
         }
 
         let next_thread_key = self
-            .active_thread
-            .as_ref()
-            .map(|t| format!("thread:{}", t.root_post_id));
+            .active_thread_root_id()
+            .map(|root_id| format!("thread:{root_id}"));
         if self.thread_composer_key != next_thread_key {
             if let Some(prev_key) = self.thread_composer_key.take() {
                 let draft = self.thread_composer.to_draft(cx);
@@ -4453,6 +4736,7 @@ impl LoginApp {
 
         let entity = cx.entity().downgrade();
         let channel_id = target.channel_id().to_string();
+        let server_id = self.server_runtime.active_server_id();
         window
             .spawn(cx, async move |cx| {
                 let result = cx
@@ -4478,8 +4762,8 @@ impl LoginApp {
                                     }
                                 }
                                 this.composer_drafts.remove(&target_key);
-                                if let Some(sid) = this.server_runtime.active_server_id() {
-                                    this.server_runtime.remove_draft(&sid, &target_key);
+                                if let Some(sid) = server_id.as_ref() {
+                                    this.server_runtime.remove_draft(sid, &target_key);
                                 }
 
                                 let mut post_list = mattermost::PostList::default();
@@ -4491,36 +4775,47 @@ impl LoginApp {
                                     users: HashMap::new(),
                                     stats: None,
                                 };
-                                let cache = this.chat_caches.entry(channel_id.clone()).or_default();
-                                let is_new_post = !cache.posts_by_id.contains_key(&post.id);
-                                chat::merge_posts_into_cache(cache, payload, false);
-                                if is_new_post
-                                    && !post.root_id.is_empty()
-                                    && let Some(root) = cache.posts_by_id.get_mut(&post.root_id)
+                                let is_active_server =
+                                    this.server_runtime.active_server_id() == server_id;
+                                if let Some(sid) = server_id.as_ref()
+                                    && let Some(server_cache) = this.workspace_caches.get_mut(sid)
                                 {
-                                    root.reply_count += 1;
+                                    let cache = server_cache
+                                        .chat_caches
+                                        .entry(channel_id.clone())
+                                        .or_default();
+                                    let is_new_post = !cache.posts_by_id.contains_key(&post.id);
+                                    chat::merge_posts_into_cache(cache, payload, false);
+                                    if is_new_post
+                                        && !post.root_id.is_empty()
+                                        && let Some(root) = cache.posts_by_id.get_mut(&post.root_id)
+                                    {
+                                        root.reply_count += 1;
+                                    }
+
+                                    if let Some(thread) = server_cache.active_thread.as_mut()
+                                        && thread.channel_id == channel_id
+                                        && (post.root_id == thread.root_post_id
+                                            || post.id == thread.root_post_id)
+                                    {
+                                        if !thread.posts_by_id.contains_key(&post.id) {
+                                            thread.chronological_ids.push(post.id.clone());
+                                        }
+                                        thread.posts_by_id.insert(post.id.clone(), post);
+                                        thread.chronological_ids.sort_by(|a, b| {
+                                            let pa = &thread.posts_by_id[a];
+                                            let pb = &thread.posts_by_id[b];
+                                            pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
+                                        });
+                                        if is_active_server && is_thread {
+                                            this.thread_scroller.scroll_to_bottom();
+                                        }
+                                    }
                                 }
 
-                                if let Some(thread) = this.active_thread.as_mut()
-                                    && thread.channel_id == channel_id
-                                    && (post.root_id == thread.root_post_id
-                                        || post.id == thread.root_post_id)
-                                {
-                                    if !thread.posts_by_id.contains_key(&post.id) {
-                                        thread.chronological_ids.push(post.id.clone());
-                                    }
-                                    thread.posts_by_id.insert(post.id.clone(), post);
-                                    thread.chronological_ids.sort_by(|a, b| {
-                                        let pa = &thread.posts_by_id[a];
-                                        let pb = &thread.posts_by_id[b];
-                                        pa.create_at.cmp(&pb.create_at).then_with(|| a.cmp(b))
-                                    });
-                                    if is_thread {
-                                        this.thread_scroller.scroll_to_bottom();
-                                    }
-                                }
-
-                                if this.selected_channel_id.as_deref() == Some(channel_id.as_str())
+                                if is_active_server
+                                    && this.selected_channel_id.as_deref()
+                                        == Some(channel_id.as_str())
                                 {
                                     this.rebuild_active_timeline(!is_thread, cx);
                                     if !is_thread {
@@ -4548,8 +4843,10 @@ impl LoginApp {
     }
 
     pub(crate) fn toggle_post_expanded(&mut self, post_id: String, cx: &mut Context<Self>) {
-        if !self.expanded_post_ids.remove(&post_id) {
-            self.expanded_post_ids.insert(post_id);
+        if let Some(server_cache) = self.ensure_active_cache_mut()
+            && !server_cache.expanded_post_ids.remove(&post_id)
+        {
+            server_cache.expanded_post_ids.insert(post_id);
         }
         cx.notify();
     }
@@ -5072,17 +5369,7 @@ impl LoginApp {
         self.sidebar_loading = false;
         self.sidebar_error = None;
         self.selected_channel_id = None;
-        self.chat_caches.clear();
-        self.channels_by_id.clear();
-        self.in_flight_channel_fetches.clear();
-        self.users_by_id.clear();
-        self.avatars.clear();
-        self.file_previews.clear();
-        self.image_preview_overrides.clear();
-        self.in_flight_status_fetches.clear();
-        self.active_timeline = Arc::new(Vec::new());
         self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
-        self.active_thread = None;
         self.pending_jump = None;
         self.search.mode = search::RhsMode::Closed;
         self.search.dropdown_open = false;
@@ -5090,7 +5377,6 @@ impl LoginApp {
         self.thread_composer_key = None;
         self.composer_drafts.clear();
         self.custom_emojis.clear();
-        self.expanded_post_ids.clear();
         self.hovered_post_key = None;
         self.post_overlay = None;
         self.post_emoji_query.clear();
@@ -5165,7 +5451,10 @@ impl LoginApp {
             .sidebar_data
             .as_ref()
             .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
-            .or_else(|| self.channels_by_id.get(ch_id))?;
+            .or_else(|| {
+                self.active_cache()
+                    .and_then(|c| c.channels_by_id.get(ch_id))
+            })?;
         if ch.channel_type == "D"
             && let Some(session) = self.session.as_ref()
             && let Some(sidebar) = self.sidebar_data.as_ref()
@@ -5203,7 +5492,7 @@ impl LoginApp {
             team_name,
             channel_id: self.selected_channel_id.clone(),
             channel_name,
-            active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+            active_thread_root_id: self.active_thread_root_id(),
             rhs_mode: self.search.mode,
         }
     }
@@ -5336,7 +5625,10 @@ impl LoginApp {
             self.sidebar_data
                 .as_ref()
                 .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
-                .or_else(|| self.channels_by_id.get(ch_id))
+                .or_else(|| {
+                    self.active_cache()
+                        .and_then(|c| c.channels_by_id.get(ch_id))
+                })
         });
         let dm_username = channel.and_then(|ch| {
             if ch.channel_type != "D" {
@@ -5346,7 +5638,10 @@ impl LoginApp {
             self.sidebar_data
                 .as_ref()
                 .and_then(|s| s.users_by_id.get(&other_id))
-                .or_else(|| self.users_by_id.get(&other_id))
+                .or_else(|| {
+                    self.active_cache()
+                        .and_then(|c| c.users_by_id.get(&other_id))
+                })
                 .map(|u| u.username.as_str())
         });
         let link = servers::format_tab_link(
@@ -5497,9 +5792,11 @@ impl LoginApp {
                 thread_root_id: tab.active_thread_root_id.clone(),
             });
             self.search.mode = search::RhsMode::Closed;
-            self.active_thread = None;
+            if let Some(cache) = self.ensure_active_cache_mut() {
+                cache.active_thread = None;
+                cache.active_timeline = Arc::new(Vec::new());
+            }
             self.selected_channel_id = None;
-            self.active_timeline = Arc::new(Vec::new());
             self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
             self.refresh_sidebar(cx);
         } else {
@@ -5510,20 +5807,22 @@ impl LoginApp {
             }
             match (tab.rhs_mode, tab.active_thread_root_id) {
                 (search::RhsMode::Thread, Some(root_id)) => {
-                    let already_open = self
-                        .active_thread
-                        .as_ref()
-                        .is_some_and(|t| t.root_post_id == root_id);
+                    let already_open =
+                        self.active_thread_root_id().as_deref() == Some(root_id.as_str());
                     if !already_open {
                         self.open_thread(root_id, window.as_deref_mut(), cx);
                     }
                 }
                 (search::RhsMode::Closed, _) => {
-                    self.active_thread = None;
+                    if let Some(cache) = self.ensure_active_cache_mut() {
+                        cache.active_thread = None;
+                    }
                     self.search.mode = search::RhsMode::Closed;
                 }
                 (mode, _) => {
-                    self.active_thread = None;
+                    if let Some(cache) = self.ensure_active_cache_mut() {
+                        cache.active_thread = None;
+                    }
                     self.search.mode = mode;
                 }
             }
@@ -5658,9 +5957,11 @@ impl LoginApp {
                 thread_root_id: root_post_id,
             });
             self.search.mode = search::RhsMode::Closed;
-            self.active_thread = None;
+            if let Some(cache) = self.ensure_active_cache_mut() {
+                cache.active_thread = None;
+                cache.active_timeline = Arc::new(Vec::new());
+            }
             self.selected_channel_id = None;
-            self.active_timeline = Arc::new(Vec::new());
             self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
             self.refresh_sidebar(cx);
         } else {
@@ -5687,6 +5988,9 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         let Some(mm) = self.server_session() else {
+            return;
+        };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
             return;
         };
         let resolve_team_id = |team_name: &str| {
@@ -5725,11 +6029,13 @@ impl LoginApp {
                         })
                     })
                     .or_else(|| {
-                        self.channels_by_id.values().find(|c| {
-                            c.name.eq_ignore_ascii_case(&name)
-                                && (team_id.is_none()
-                                    || c.team_id.is_empty()
-                                    || Some(c.team_id.as_str()) == team_id.as_deref())
+                        self.active_cache().and_then(|sc| {
+                            sc.channels_by_id.values().find(|c| {
+                                c.name.eq_ignore_ascii_case(&name)
+                                    && (team_id.is_none()
+                                        || c.team_id.is_empty()
+                                        || Some(c.team_id.as_str()) == team_id.as_deref())
+                            })
                         })
                     })
                     .map(|c| c.id.clone());
@@ -5760,21 +6066,32 @@ impl LoginApp {
                             })
                             .await;
                         let _ = cx.update(|window, cx| {
-                            let _ = entity.update(cx, |this, cx| match res {
-                                Ok(ch) => {
-                                    let ch_id = ch.id.clone();
-                                    this.channels_by_id.insert(ch_id.clone(), ch);
-                                    this.navigate_to_resolved_link(
-                                        Some(tid),
-                                        Some(ch_id),
-                                        None,
-                                        open_mode,
-                                        window,
-                                        cx,
-                                    );
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.server_runtime.active_server_id().as_ref()
+                                    != Some(&server_id)
+                                {
+                                    return;
                                 }
-                                Err(err) => {
-                                    this.show_toast(err.to_string(), true, cx);
+                                match res {
+                                    Ok(ch) => {
+                                        let ch_id = ch.id.clone();
+                                        this.workspace_caches
+                                            .entry(server_id)
+                                            .or_default()
+                                            .channels_by_id
+                                            .insert(ch_id.clone(), ch);
+                                        this.navigate_to_resolved_link(
+                                            Some(tid),
+                                            Some(ch_id),
+                                            None,
+                                            open_mode,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.show_toast(err.to_string(), true, cx);
+                                    }
                                 }
                             });
                         });
@@ -5786,8 +6103,9 @@ impl LoginApp {
                 let me_id = self.session.as_ref().map(|s| s.user.id.clone());
                 if let Some(username) = identifier.strip_prefix('@') {
                     let cached_user_id = self
-                        .users_by_id
-                        .values()
+                        .active_cache()
+                        .into_iter()
+                        .flat_map(|sc| sc.users_by_id.values())
                         .chain(
                             self.sidebar_data
                                 .iter()
@@ -5810,11 +6128,15 @@ impl LoginApp {
                                 })
                             })
                             .or_else(|| {
-                                self.channels_by_id.values().find(|c| {
-                                    c.channel_type == "D"
-                                        && mattermost::get_user_id_from_channel_name(me, &c.name)
+                                self.active_cache().and_then(|sc| {
+                                    sc.channels_by_id.values().find(|c| {
+                                        c.channel_type == "D"
+                                            && mattermost::get_user_id_from_channel_name(
+                                                me, &c.name,
+                                            )
                                             .as_deref()
-                                            == Some(other_id)
+                                                == Some(other_id)
+                                    })
                                 })
                             })
                             .map(|c| c.id.clone());
@@ -5856,21 +6178,32 @@ impl LoginApp {
                                 })
                                 .await;
                             let _ = cx.update(|window, cx| {
-                                let _ = entity.update(cx, |this, cx| match res {
-                                    Ok(ch) => {
-                                        let ch_id = ch.id.clone();
-                                        this.channels_by_id.insert(ch_id.clone(), ch);
-                                        this.navigate_to_resolved_link(
-                                            team_id,
-                                            Some(ch_id),
-                                            None,
-                                            open_mode,
-                                            window,
-                                            cx,
-                                        );
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.server_runtime.active_server_id().as_ref()
+                                        != Some(&server_id)
+                                    {
+                                        return;
                                     }
-                                    Err(err) => {
-                                        this.show_toast(err.to_string(), true, cx);
+                                    match res {
+                                        Ok(ch) => {
+                                            let ch_id = ch.id.clone();
+                                            this.workspace_caches
+                                                .entry(server_id)
+                                                .or_default()
+                                                .channels_by_id
+                                                .insert(ch_id.clone(), ch);
+                                            this.navigate_to_resolved_link(
+                                                team_id,
+                                                Some(ch_id),
+                                                None,
+                                                open_mode,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.show_toast(err.to_string(), true, cx);
+                                        }
                                     }
                                 });
                             });
@@ -5886,9 +6219,11 @@ impl LoginApp {
                                 .find(|c| c.name.eq_ignore_ascii_case(&identifier))
                         })
                         .or_else(|| {
-                            self.channels_by_id
-                                .values()
-                                .find(|c| c.name.eq_ignore_ascii_case(&identifier))
+                            self.active_cache().and_then(|sc| {
+                                sc.channels_by_id
+                                    .values()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&identifier))
+                            })
                         })
                         .map(|c| c.id.clone());
                     if let Some(ch_id) = cached {
@@ -5918,21 +6253,32 @@ impl LoginApp {
                                 })
                                 .await;
                             let _ = cx.update(|window, cx| {
-                                let _ = entity.update(cx, |this, cx| match res {
-                                    Ok(ch) => {
-                                        let ch_id = ch.id.clone();
-                                        this.channels_by_id.insert(ch_id.clone(), ch);
-                                        this.navigate_to_resolved_link(
-                                            Some(tid),
-                                            Some(ch_id),
-                                            None,
-                                            open_mode,
-                                            window,
-                                            cx,
-                                        );
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this.server_runtime.active_server_id().as_ref()
+                                        != Some(&server_id)
+                                    {
+                                        return;
                                     }
-                                    Err(err) => {
-                                        this.show_toast(err.to_string(), true, cx);
+                                    match res {
+                                        Ok(ch) => {
+                                            let ch_id = ch.id.clone();
+                                            this.workspace_caches
+                                                .entry(server_id)
+                                                .or_default()
+                                                .channels_by_id
+                                                .insert(ch_id.clone(), ch);
+                                            this.navigate_to_resolved_link(
+                                                Some(tid),
+                                                Some(ch_id),
+                                                None,
+                                                open_mode,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            this.show_toast(err.to_string(), true, cx);
+                                        }
                                     }
                                 });
                             });
@@ -6007,10 +6353,12 @@ impl LoginApp {
         if self.session.is_none() {
             return;
         }
-        self.chat_caches.clear();
-        self.avatars.clear();
-        self.file_previews.clear();
-        self.image_preview_overrides.clear();
+        if let Some(server_cache) = self.ensure_active_cache_mut() {
+            server_cache.chat_caches.clear();
+            server_cache.avatars.clear();
+            server_cache.file_previews.clear();
+            server_cache.image_preview_overrides.clear();
+        }
         if let Some(user_id) = self.session.as_ref().map(|s| s.user.id.clone()) {
             self.ensure_avatar_loaded(&user_id, cx);
         }
@@ -6080,12 +6428,13 @@ impl LoginApp {
     }
 
     pub(crate) fn find_post(&self, post_id: &str) -> Option<&mattermost::Post> {
-        if let Some(thread) = &self.active_thread
+        let server_cache = self.active_cache()?;
+        if let Some(thread) = &server_cache.active_thread
             && let Some(post) = thread.posts_by_id.get(post_id)
         {
             return Some(post);
         }
-        for cache in self.chat_caches.values() {
+        for cache in server_cache.chat_caches.values() {
             if let Some(post) = cache.posts_by_id.get(post_id) {
                 return Some(post);
             }
@@ -6101,18 +6450,20 @@ impl LoginApp {
         let mut updated_active = false;
         let active_channel = self.selected_channel_id.clone();
 
-        for (ch_id, cache) in &mut self.chat_caches {
-            if let Some(post) = cache.posts_by_id.get_mut(post_id) {
-                f(post);
-                if active_channel.as_deref() == Some(ch_id.as_str()) {
-                    updated_active = true;
+        if let Some(server_cache) = self.ensure_active_cache_mut() {
+            for (ch_id, cache) in &mut server_cache.chat_caches {
+                if let Some(post) = cache.posts_by_id.get_mut(post_id) {
+                    f(post);
+                    if active_channel.as_deref() == Some(ch_id.as_str()) {
+                        updated_active = true;
+                    }
                 }
             }
-        }
-        if let Some(thread) = &mut self.active_thread
-            && let Some(post) = thread.posts_by_id.get_mut(post_id)
-        {
-            f(post);
+            if let Some(thread) = &mut server_cache.active_thread
+                && let Some(post) = thread.posts_by_id.get_mut(post_id)
+            {
+                f(post);
+            }
         }
         updated_active
     }
@@ -6403,6 +6754,9 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
         let Some(post) = self.find_post(&post_id) else {
             return;
         };
@@ -6412,7 +6766,8 @@ impl LoginApp {
         let updated_active = self.update_post_in_caches(&post_id, |p| {
             p.is_pinned = !was_pinned;
         });
-        if let Some(cache) = self.chat_caches.get_mut(&channel_id)
+        if let Some(server_cache) = self.workspace_caches.get_mut(&server_id)
+            && let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
             && let Some(stats) = cache.stats.as_mut()
         {
             if was_pinned {
@@ -6453,19 +6808,31 @@ impl LoginApp {
                     );
                 }
                 Err(err) => {
-                    let rebuilt = this.update_post_in_caches(&post_id, |p| {
-                        p.is_pinned = was_pinned;
-                    });
-                    if let Some(cache) = this.chat_caches.get_mut(&channel_id)
-                        && let Some(stats) = cache.stats.as_mut()
-                    {
-                        if was_pinned {
-                            stats.pinnedpost_count += 1;
-                        } else {
-                            stats.pinnedpost_count = (stats.pinnedpost_count - 1).max(0);
+                    let is_active =
+                        this.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                    if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                        for cache in server_cache.chat_caches.values_mut() {
+                            if let Some(p) = cache.posts_by_id.get_mut(&post_id) {
+                                p.is_pinned = was_pinned;
+                            }
+                        }
+                        if let Some(thread) = server_cache.active_thread.as_mut()
+                            && let Some(p) = thread.posts_by_id.get_mut(&post_id)
+                        {
+                            p.is_pinned = was_pinned;
+                        }
+                        if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                            && let Some(stats) = cache.stats.as_mut()
+                        {
+                            if was_pinned {
+                                stats.pinnedpost_count += 1;
+                            } else {
+                                stats.pinnedpost_count = (stats.pinnedpost_count - 1).max(0);
+                            }
                         }
                     }
-                    if rebuilt {
+                    if is_active && this.selected_channel_id.as_deref() == Some(channel_id.as_str())
+                    {
                         this.rebuild_active_timeline(true, cx);
                     }
                     this.show_toast(err, true, cx);
@@ -6479,6 +6846,9 @@ impl LoginApp {
         let Some(mm) = self.server_session() else {
             return;
         };
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
         let pid = post_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -6488,7 +6858,10 @@ impl LoginApp {
 
             let _ = this.update(cx, |this, cx| match result {
                 Ok(unread) => {
-                    if let Some(sidebar) = this.sidebar_data.as_mut()
+                    let is_active =
+                        this.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                    if is_active
+                        && let Some(sidebar) = this.sidebar_data.as_mut()
                         && let Some(member) = sidebar.members_by_channel.get_mut(&unread.channel_id)
                     {
                         member.last_viewed_at = unread.last_viewed_at;
@@ -6497,10 +6870,14 @@ impl LoginApp {
                         member.msg_count_root = unread.msg_count_root;
                         member.mention_count_root = unread.mention_count_root;
                     }
-                    if let Some(cache) = this.chat_caches.get_mut(&unread.channel_id) {
+                    if let Some(server_cache) = this.workspace_caches.get_mut(&server_id)
+                        && let Some(cache) = server_cache.chat_caches.get_mut(&unread.channel_id)
+                    {
                         cache.initial_last_viewed_at = unread.last_viewed_at;
                     }
-                    if this.selected_channel_id.as_deref() == Some(unread.channel_id.as_str()) {
+                    if is_active
+                        && this.selected_channel_id.as_deref() == Some(unread.channel_id.as_str())
+                    {
                         this.rebuild_active_timeline(true, cx);
                     }
                     this.show_toast("Marked as unread", false, cx);
@@ -6882,7 +7259,9 @@ impl LoginApp {
                 if let Some(user) = maybe_user {
                     self.apply_updated_user(user);
                 }
-                self.avatars.remove(expected_user_id);
+                if let Some(cache) = self.ensure_active_cache_mut() {
+                    cache.avatars.remove(expected_user_id);
+                }
                 self.ensure_avatar_loaded(expected_user_id, cx);
                 if let Some(modal) = self.profile_modal.as_mut() {
                     modal.finish_picture_ok();
@@ -7346,7 +7725,9 @@ impl LoginApp {
         {
             sess.user.timezone = timezone.clone();
         }
-        if let Some(u) = self.users_by_id.get_mut(user_id) {
+        if let Some(cache) = self.ensure_active_cache_mut()
+            && let Some(u) = cache.users_by_id.get_mut(user_id)
+        {
             u.timezone = timezone.clone();
         }
         if let Some(sidebar) = self.sidebar_data.as_mut()
@@ -7366,7 +7747,9 @@ impl LoginApp {
         {
             sess.user.notify_props = notify_props.clone();
         }
-        if let Some(u) = self.users_by_id.get_mut(user_id) {
+        if let Some(cache) = self.ensure_active_cache_mut()
+            && let Some(u) = cache.users_by_id.get_mut(user_id)
+        {
             u.notify_props = notify_props.clone();
         }
         if let Some(sidebar) = self.sidebar_data.as_mut()
@@ -7389,7 +7772,9 @@ impl LoginApp {
         if is_own && let Some(modal) = self.profile_modal.as_mut() {
             modal.sync_draft_from_user(&user);
         }
-        self.users_by_id.insert(user.id.clone(), user.clone());
+        if let Some(cache) = self.ensure_active_cache_mut() {
+            cache.users_by_id.insert(user.id.clone(), user.clone());
+        }
         if let Some(sidebar) = self.sidebar_data.as_mut() {
             sidebar.users_by_id.insert(user.id.clone(), user);
         }
@@ -7777,8 +8162,8 @@ impl LoginApp {
     ) {
         self.clear_timezone_search(window, cx);
         let clears_previews = pending.clears_image_preview_overrides();
-        if clears_previews {
-            self.image_preview_overrides.clear();
+        if clears_previews && let Some(cache) = self.ensure_active_cache_mut() {
+            cache.image_preview_overrides.clear();
         }
         self.sync_preferences_to_workspace(cx);
         if clears_previews {
@@ -7986,6 +8371,7 @@ impl LoginApp {
             metadata: None,
         };
 
+        let server_id = self.server_runtime.active_server_id();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -7995,7 +8381,10 @@ impl LoginApp {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(created) => {
                     this.forward_modal = None;
-                    if let Some(cache) = this.chat_caches.get_mut(&target_channel_id) {
+                    if let Some(sid) = server_id.as_ref()
+                        && let Some(server_cache) = this.workspace_caches.get_mut(sid)
+                        && let Some(cache) = server_cache.chat_caches.get_mut(&target_channel_id)
+                    {
                         cache
                             .posts_by_id
                             .insert(created.id.clone(), created.clone());
@@ -8003,7 +8392,9 @@ impl LoginApp {
                             cache.chronological_ids.push(created.id);
                         }
                     }
-                    if this.selected_channel_id.as_deref() == Some(target_channel_id.as_str()) {
+                    if this.server_runtime.active_server_id() == server_id
+                        && this.selected_channel_id.as_deref() == Some(target_channel_id.as_str())
+                    {
                         this.rebuild_active_timeline(false, cx);
                     }
                     this.show_toast("Message forwarded", false, cx);
@@ -8522,7 +8913,7 @@ impl Render for LoginApp {
                     return;
                 }
                 if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
-                    let thread_focused = this.active_thread.is_some()
+                    let thread_focused = this.active_thread_root_id().is_some()
                         && this
                             .thread_composer
                             .input
@@ -8569,7 +8960,7 @@ impl Render for LoginApp {
                     } else if this.search.dropdown_open {
                         this.close_search_dropdown(cx);
                     } else if this.search.mode != search::RhsMode::Closed
-                        || this.active_thread.is_some()
+                        || this.active_thread_root_id().is_some()
                     {
                         this.close_rhs(cx);
                     }
