@@ -1,6 +1,7 @@
 mod account;
 mod autostart;
 mod chat;
+mod close_lifecycle;
 mod composer;
 mod custom_status;
 mod desktop;
@@ -209,6 +210,7 @@ pub(crate) struct LoginApp {
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
     main_window_handle: AnyWindowHandle,
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
+    pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
@@ -509,6 +511,7 @@ impl LoginApp {
                 }
             }),
             cx.on_app_quit(|this, _cx| {
+                this.close_lifecycle.mark_will_quit();
                 this.record_and_flush_window_bounds(None);
                 async {}
             }),
@@ -537,11 +540,11 @@ impl LoginApp {
 
         let self_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = self_for_close.update(cx, |app, cx| {
-                app.record_and_flush_window_bounds(Some(window));
-                app.close_all_popouts_and_quit(cx);
-            });
-            true
+            self_for_close
+                .update(cx, |app, cx| {
+                    app.request_main_window_close(Some(window), cx)
+                })
+                .unwrap_or(true)
         });
 
         let app = Self {
@@ -661,6 +664,7 @@ impl LoginApp {
                     None,
                 )
             },
+            close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
             closing_all_popouts: false,
@@ -1400,6 +1404,105 @@ impl LoginApp {
         if let Err(err) = self.bounds_tracker.flush_to_path(&path) {
             eprintln!("Warning: failed to save window bounds: {err}");
         }
+    }
+
+    fn is_on_last_tab(&self) -> bool {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return true;
+        };
+        self.server_runtime
+            .tab_bar_snapshot(&server_id)
+            .is_none_or(|snap| snap.tabs.len() <= 1)
+    }
+
+    fn quit_immediately(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        self.close_lifecycle.mark_will_quit();
+        self.record_and_flush_window_bounds(window);
+        self.close_all_popouts_and_quit(cx);
+    }
+
+    /// Routes a **Main Window** close request through [`close_lifecycle::CloseLifecycleState`].
+    ///
+    /// Returns `true` when the caller should allow the native window to close now.
+    fn request_main_window_close(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = self.close_lifecycle.request_close(
+            close_lifecycle::ClosePlatform::current(),
+            self.desktop.settings(),
+        ) else {
+            return false;
+        };
+        match action {
+            close_lifecycle::CloseAction::QuitImmediately => {
+                self.quit_immediately(window, cx);
+                true
+            }
+            close_lifecycle::CloseAction::HideToDock | close_lifecycle::CloseAction::HideToTray => {
+                self.record_and_flush_window_bounds(window);
+                cx.hide();
+                false
+            }
+            close_lifecycle::CloseAction::ShowMinimizeToTrayDialog
+            | close_lifecycle::CloseAction::ShowCloseConfirmDialog => {
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn set_close_dialog_checkbox(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.close_lifecycle.set_dialog_checkbox(checked);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_lifecycle.cancel_close();
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_close_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let dont_ask_again = self
+            .close_lifecycle
+            .dialog()
+            .is_some_and(close_lifecycle::CloseDialogState::checkbox_checked);
+        let mut next = self.desktop.settings().clone();
+        let (_action, persist) = self
+            .close_lifecycle
+            .confirm_close(dont_ask_again, &mut next);
+        if persist {
+            self.desktop.update_settings(next);
+            if let Err(err) = self.desktop.save_settings() {
+                eprintln!("Warning: failed to save desktop settings: {err}");
+            }
+        }
+        self.quit_immediately(Some(window), cx);
+    }
+
+    pub(crate) fn confirm_minimize_to_tray_dialog(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dont_show_again = self
+            .close_lifecycle
+            .dialog()
+            .is_some_and(close_lifecycle::CloseDialogState::checkbox_checked);
+        let mut next = self.desktop.settings().clone();
+        let (_action, persist) = self
+            .close_lifecycle
+            .confirm_minimize_to_tray(dont_show_again, &mut next);
+        if persist {
+            self.desktop.update_settings(next);
+            if let Err(err) = self.desktop.save_settings() {
+                eprintln!("Warning: failed to save desktop settings: {err}");
+            }
+        }
+        self.record_and_flush_window_bounds(Some(window));
+        cx.hide();
+        cx.notify();
     }
 
     fn close_all_popouts_and_quit(&mut self, cx: &mut Context<Self>) {
@@ -9908,13 +10011,14 @@ impl LoginApp {
 
         TitleBar::new()
             .on_close_window(move |_, window, cx| {
-                let snap = snapshot_window_bounds(window);
-                let _ = main_for_close.update(cx, |this, cx| {
-                    this.bounds_tracker.observe(snap);
-                    this.record_and_flush_window_bounds(None);
-                    this.close_all_popouts_and_quit(cx);
-                });
-                window.remove_window();
+                let should_close = main_for_close
+                    .update(cx, |this, cx| {
+                        this.request_main_window_close(Some(window), cx)
+                    })
+                    .unwrap_or(false);
+                if should_close {
+                    window.remove_window();
+                }
             })
             .child(
                 div()
@@ -10117,6 +10221,23 @@ impl Render for LoginApp {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                if close_lifecycle::is_quit_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    this.quit_immediately(Some(window), cx);
+                    return;
+                }
+                if this.close_lifecycle.dialog().is_some() {
+                    if ks.key == "escape" {
+                        this.cancel_close_dialog(cx);
+                    }
+                    return;
+                }
                 if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
                     &ks.key,
                     ks.modifiers.control,
@@ -10196,7 +10317,31 @@ impl Render for LoginApp {
                     window.toggle_fullscreen();
                     return;
                 }
+                if close_lifecycle::is_close_main_window_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    this.request_main_window_close(Some(window), cx);
+                    return;
+                }
                 if this.session.is_none() {
+                    if matches!(
+                        servers::parse_tab_shortcut(
+                            &ks.key,
+                            ks.modifiers.control,
+                            ks.modifiers.shift,
+                            ks.modifiers.alt,
+                            ks.modifiers.platform,
+                            cfg!(target_os = "macos"),
+                        ),
+                        Some(servers::TabShortcut::CloseTab | servers::TabShortcut::CloseWindow)
+                    ) {
+                        this.request_main_window_close(Some(window), cx);
+                    }
                     return;
                 }
                 if let Some(modal) = this.profile_modal.as_ref() {
@@ -10232,10 +10377,15 @@ impl Render for LoginApp {
                     match tab_shortcut {
                         servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
                         servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
-                        servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
+                        servers::TabShortcut::CloseTab => {
+                            if this.is_on_last_tab() {
+                                this.request_main_window_close(Some(window), cx);
+                            } else {
+                                this.close_active_tab(window, cx);
+                            }
+                        }
                         servers::TabShortcut::CloseWindow => {
-                            this.record_and_flush_window_bounds(Some(window));
-                            this.close_all_popouts_and_quit(cx);
+                            this.request_main_window_close(Some(window), cx);
                         }
                         servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
                         servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
@@ -10497,6 +10647,9 @@ impl Render for LoginApp {
             .when_some(self.server_confirm_action.as_ref(), |this, action| {
                 this.child(servers::render_server_confirm_modal(self, action, cx))
             })
+            .when_some(self.close_lifecycle.dialog().copied(), |this, dialog| {
+                this.child(close_lifecycle::render_close_dialog_modal(&dialog, cx))
+            })
             .when_some(self.url_preview.visible_url(), |this, url| {
                 this.child(links::render_url_preview_overlay(url, cx))
             })
@@ -10595,7 +10748,22 @@ fn main() {
     let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
     let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
 
-    application().with_assets(assets::AllAssets).run(move |cx| {
+    let main_window_slot: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app = application().with_assets(assets::AllAssets);
+    if cfg!(target_os = "macos") {
+        let reopen_slot = std::rc::Rc::clone(&main_window_slot);
+        app.on_reopen(move |cx| {
+            cx.activate(true);
+            if let Some(handle) = *reopen_slot.borrow() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
+        });
+    }
+    let main_window_slot_for_run = std::rc::Rc::clone(&main_window_slot);
+    app.run(move |cx| {
         init(cx);
 
         let guard_for_quit = std::sync::Arc::clone(&guard_for_quit);
@@ -10665,6 +10833,7 @@ fn main() {
             initial_mode,
             saved_bounds,
         );
+        let main_window_slot_for_open = std::rc::Rc::clone(&main_window_slot_for_run);
         let desktop_lifecycle = desktop_lifecycle.clone();
         open_window(
             WindowOptions {
@@ -10680,6 +10849,7 @@ fn main() {
             cx,
             move |window, cx| {
                 let handle = window.window_handle();
+                *main_window_slot_for_open.borrow_mut() = Some(handle);
                 if cfg!(not(target_os = "windows")) {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, _| {
