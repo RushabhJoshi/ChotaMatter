@@ -15,6 +15,7 @@ mod search;
 mod servers;
 mod settings;
 mod sidebar;
+mod single_instance;
 mod sound;
 mod wake_channel;
 mod websocket;
@@ -219,6 +220,7 @@ impl LoginApp {
         cx: &mut Context<Self>,
         desktop: desktop::DesktopLifecycle,
         bounds_tracker: window_bounds::MainWindowBoundsTracker,
+        single_instance_rx: Option<wake_channel::Receiver<single_instance::InstanceMessage>>,
     ) -> Self {
         let config_path = desktop.config_path();
         let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
@@ -233,6 +235,33 @@ impl LoginApp {
             ),
         );
         app.bounds_tracker = bounds_tracker;
+        if let Some(rx) = single_instance_rx {
+            let window_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Some(batch) = rx.recv_batch().await {
+                    for message in batch {
+                        let entity = this.clone();
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                let _ = entity.update(cx, |app, cx| {
+                                    if let single_instance::InstanceMessage::OpenDeepLink(url) =
+                                        message
+                                    {
+                                        app.handle_deep_link(&url, Some(window), cx);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(url) = app.desktop.take_pending_deep_link() {
+            app.handle_deep_link(&url, Some(window), cx);
+        }
         app.restore_saved_session(window, cx);
         app
     }
@@ -1270,6 +1299,17 @@ impl LoginApp {
         }
     }
 
+    fn handle_deep_link(
+        &mut self,
+        _url: &str,
+        _window: Option<&mut Window>,
+        _cx: &mut Context<Self>,
+    ) {
+        // Section 3.12 will wire full mattermost:// navigation into the primary tab.
+        #[cfg(debug_assertions)]
+        eprintln!("Debug: received deep link (navigation pending Section 3.12)");
+    }
+
     fn activate_main_window(&self, cx: &mut Context<Self>) {
         let main_win = self.main_window_handle;
         cx.defer(move |cx| {
@@ -1385,6 +1425,7 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_WIDTH),
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
+                            app_id: Some(single_instance::APP_ID.to_string()),
                             window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
@@ -10473,8 +10514,39 @@ fn main() {
         }
     }
 
+    let mut instance_rx = None;
+    let instance_guard = if let Some(dir) = desktop_lifecycle.data_dir() {
+        let message = single_instance::message_for_deep_link(desktop_lifecycle.pending_deep_link());
+        match single_instance::acquire(dir, message) {
+            Ok(single_instance::AcquireOutcome::Primary { guard, rx }) => {
+                instance_rx = Some(rx);
+                Some(guard)
+            }
+            Ok(single_instance::AcquireOutcome::SecondaryNotified) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to initialize single-instance lock: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
+    let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
+
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
+
+        let guard_for_quit = std::sync::Arc::clone(&guard_for_quit);
+        cx.on_app_quit(move |_| {
+            let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+            drop(guard);
+            async {}
+        })
+        .detach();
 
         let displays = display_rects(cx);
         let saved_bounds = desktop_lifecycle.bounds_info_path().and_then(|path| {
@@ -10543,6 +10615,7 @@ fn main() {
                     px(window_bounds::MIN_WINDOW_WIDTH as f32),
                     px(window_bounds::MIN_WINDOW_HEIGHT as f32),
                 )),
+                app_id: Some(single_instance::APP_ID.to_string()),
                 window_decorations: desktop_lifecycle.window_decorations(),
                 ..TitleBar::window_options()
             },
@@ -10568,7 +10641,7 @@ fn main() {
                         });
                     });
                 }
-                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker))
+                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx))
             },
         )
         .detach_and_log_err(cx);
