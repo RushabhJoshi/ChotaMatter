@@ -6,8 +6,11 @@ mod tabs;
 mod ui;
 mod validation;
 
-pub use config::default_config_path;
-pub use credentials::KeyringCredentialStore;
+pub use config::default_data_dir;
+#[cfg(test)]
+pub(crate) use config::{ServerConfigEntry, load_config, save_config};
+pub(crate) use config::{load_desktop_settings, save_desktop_settings};
+pub use credentials::{CredentialScope, KeyringCredentialStore};
 #[cfg(test)]
 pub use credentials::{CredentialStore, InMemoryCredentialStore};
 pub use popouts::{
