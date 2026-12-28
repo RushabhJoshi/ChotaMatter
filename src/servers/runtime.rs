@@ -1013,17 +1013,26 @@ impl ServerRuntime {
         let Some(popout) = self.popouts.get(view_id) else {
             return effects;
         };
-        if let PopoutTarget::Thread {
-            channel_id,
-            root_post_id,
-            ..
-        } = &popout.target
-        {
-            effects.popouts.push(PopoutEffect::MarkRead {
-                server_id: popout.server_id.clone(),
-                channel_id: channel_id.clone(),
-                thread_root_id: Some(root_post_id.clone()),
-            });
+        match &popout.target {
+            PopoutTarget::Thread {
+                channel_id,
+                root_post_id,
+                ..
+            } => {
+                effects.popouts.push(PopoutEffect::MarkRead {
+                    server_id: popout.server_id.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root_id: Some(root_post_id.clone()),
+                });
+            }
+            PopoutTarget::Channel { channel_id, .. } => {
+                effects.popouts.push(PopoutEffect::MarkRead {
+                    server_id: popout.server_id.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root_id: None,
+                });
+            }
+            _ => {}
         }
         effects
     }
@@ -1119,17 +1128,7 @@ impl ServerRuntime {
         }
 
         // Convert the Tab into a Channel Popout Window (net view delta = 0; bypasses view_limit).
-        let was_primary = self.views.get(view_id).is_some_and(|t| t.is_primary);
-        self.views.remove(view_id);
-        if let Some(order) = self.tab_order.get_mut(server_id) {
-            order.remove(idx);
-        }
-        if was_primary && let Some(neighbor) = self.views.get_mut(&neighbor_id) {
-            neighbor.is_primary = true;
-        }
-        if was_active {
-            self.active_tabs.insert(server_id.clone(), neighbor_id);
-        }
+        self.remove_tab_internal(server_id, view_id, idx, neighbor_id, was_active);
 
         let server_name = if entry.name.trim().is_empty() {
             entry.url.as_str()
@@ -1221,6 +1220,8 @@ impl ServerRuntime {
                     channel_name: popout.channel_name,
                     active_thread_root_id: None,
                     rhs_mode: crate::search::RhsMode::Closed,
+                    rhs_query: None,
+                    scroll_offset: None,
                     has_unreads: false,
                     mentions: 0,
                 };
@@ -1233,14 +1234,18 @@ impl ServerRuntime {
                     .insert(popout.server_id.clone(), new_tab_id);
 
                 if switched_server {
-                    if let Some(WorkspaceTransition::Activate { restore_nav, .. }) =
-                        effects.workspace.as_mut()
-                    {
-                        let mut nav = restore_nav.take().unwrap_or_default();
-                        nav.active_team_id = team_id;
-                        nav.selected_channel_id = Some(channel_id);
-                        nav.active_thread_root_id = None;
-                        *restore_nav = Some(nav);
+                    match effects.workspace.as_mut() {
+                        Some(WorkspaceTransition::Activate { restore_nav, .. })
+                        | Some(WorkspaceTransition::AwaitRestore { restore_nav, .. }) => {
+                            let mut nav = restore_nav.take().unwrap_or_default();
+                            nav.active_team_id = team_id;
+                            nav.selected_channel_id = Some(channel_id);
+                            nav.active_thread_root_id = None;
+                            self.navigation_states
+                                .insert(popout.server_id.clone(), nav.clone());
+                            *restore_nav = Some(nav);
+                        }
+                        _ => {}
                     }
                 } else if let Some(tab_snap) = self.active_tab_snapshot(&popout.server_id) {
                     effects.workspace = Some(WorkspaceTransition::ActivateTab {
@@ -1375,6 +1380,8 @@ impl ServerRuntime {
                 channel_id: tab.channel_id.clone(),
                 active_thread_root_id: tab.active_thread_root_id.clone(),
                 rhs_mode: tab.rhs_mode,
+                rhs_query: tab.rhs_query.clone(),
+                scroll_offset: tab.scroll_offset,
             })
             .collect();
         let total_views = self.total_view_count();
@@ -1601,6 +1608,27 @@ impl ServerRuntime {
         self.switch_tab(server_id, &target_id, leaving)
     }
 
+    fn remove_tab_internal(
+        &mut self,
+        server_id: &ServerId,
+        view_id: &ViewId,
+        idx: usize,
+        neighbor_id: ViewId,
+        was_active: bool,
+    ) {
+        let was_primary = self.views.get(view_id).is_some_and(|t| t.is_primary);
+        self.views.remove(view_id);
+        if let Some(order) = self.tab_order.get_mut(server_id) {
+            order.remove(idx);
+        }
+        if was_primary && let Some(neighbor) = self.views.get_mut(&neighbor_id) {
+            neighbor.is_primary = true;
+        }
+        if was_active {
+            self.active_tabs.insert(server_id.clone(), neighbor_id);
+        }
+    }
+
     pub fn close_tab(
         &mut self,
         server_id: &ServerId,
@@ -1627,19 +1655,7 @@ impl ServerRuntime {
             self.sync_active_tab_context(server_id, ctx);
         }
         let was_active = self.active_tabs.get(server_id) == Some(view_id);
-        let was_primary = self.views.get(view_id).is_some_and(|t| t.is_primary);
-
-        self.views.remove(view_id);
-        if let Some(order) = self.tab_order.get_mut(server_id) {
-            order.remove(idx);
-        }
-
-        if was_primary && let Some(neighbor) = self.views.get_mut(&neighbor_id) {
-            neighbor.is_primary = true;
-        }
-        if was_active {
-            self.active_tabs.insert(server_id.clone(), neighbor_id);
-        }
+        self.remove_tab_internal(server_id, view_id, idx, neighbor_id, was_active);
 
         let mut effects = RuntimeEffects::default();
         if was_active

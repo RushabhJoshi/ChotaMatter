@@ -1450,9 +1450,11 @@ fn render_channel_header(
                         .xsmall()
                         .ghost()
                         .tooltip(if app.server_runtime.is_view_limit_reached() {
-                            "View limit reached across all servers"
+                            SharedString::from(crate::servers::format_view_limit_message(
+                                app.server_runtime.view_limit(),
+                            ))
                         } else {
-                            "Pop Out"
+                            SharedString::from("Pop Out")
                         })
                         .disabled(app.server_runtime.is_view_limit_reached())
                         .icon(AssetIconName::ExternalLink)
@@ -2771,6 +2773,7 @@ fn attach_author_and_badges(
 
 struct PostRowUiState {
     hovered: bool,
+    focused: bool,
     overlay_kind: Option<PostOverlayKind>,
     saved: bool,
     quick_emojis: Vec<String>,
@@ -2782,6 +2785,10 @@ struct PostRowUiState {
 
 fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
     let hovered = app.hovered_post_key.as_deref() == Some(row_key);
+    let focused = app
+        .highlighted_post_id
+        .as_ref()
+        .is_some_and(|(id, _)| id == post_id);
     let overlay_kind = app
         .post_overlay
         .as_ref()
@@ -2793,6 +2800,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let advanced = app.advanced_settings();
     PostRowUiState {
         hovered,
+        focused,
         overlay_kind,
         saved,
         quick_emojis,
@@ -2864,6 +2872,7 @@ fn render_post_row_element(
             .map(|entity| post_row_ui_state(entity.read(cx), row_key, post_id))
             .unwrap_or_else(|| PostRowUiState {
                 hovered: false,
+                focused: false,
                 overlay_kind: None,
                 saved: false,
                 quick_emojis: vec!["+1".into(), "birthday".into(), "tada".into()],
@@ -2916,7 +2925,10 @@ fn render_post_row_element(
                 .pb(if is_last { px(20.) } else { px(4.) })
                 .gap_3()
         })
-        .when(show_hover_bar, |this| {
+        .when(ui_state.focused, |this| {
+            this.bg(cx.theme().primary.opacity(0.12))
+        })
+        .when(show_hover_bar && !ui_state.focused, |this| {
             this.bg(cx.theme().secondary.opacity(0.45))
         })
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
@@ -3714,9 +3726,11 @@ fn render_thread_panel(
                                 .xsmall()
                                 .ghost()
                                 .tooltip(if app.server_runtime.is_view_limit_reached() {
-                                    "View limit reached across all servers"
+                                    SharedString::from(crate::servers::format_view_limit_message(
+                                        app.server_runtime.view_limit(),
+                                    ))
                                 } else {
-                                    "Pop Out"
+                                    SharedString::from("Pop Out")
                                 })
                                 .disabled(app.server_runtime.is_view_limit_reached())
                                 .icon(AssetIconName::ExternalLink)

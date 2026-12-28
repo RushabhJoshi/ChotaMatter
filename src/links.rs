@@ -113,10 +113,15 @@ fn parse_same_server_route(relative_path: &str) -> Option<SameServerRoute> {
     let target = parts.next()?;
 
     match section {
-        "channels" => Some(SameServerRoute::Channel {
-            team: team.to_string(),
-            name: target.to_string(),
-        }),
+        "channels" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(SameServerRoute::Channel {
+                team: team.to_string(),
+                name: target.to_string(),
+            })
+        }
         "messages" => {
             if parts.next().is_some() {
                 return None;
@@ -603,6 +608,16 @@ mod tests {
             }
         );
         assert!(!other_internal.should_show_url_preview());
+
+        let extra_channel_segment =
+            classify_link("https://mm.example.com/eng/channels/general/extra", SERVER);
+        assert_eq!(
+            extra_channel_segment,
+            LinkClassification::InternalOther {
+                url: "https://mm.example.com/eng/channels/general/extra".to_string(),
+            }
+        );
+        assert!(!extra_channel_segment.should_show_url_preview());
     }
 
     #[test]

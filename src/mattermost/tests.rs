@@ -3523,3 +3523,58 @@ fn client_ping_checks_endpoint_and_preserves_tls_failure_kinds() {
     let empty_url_err = client.ping("   ").expect_err("empty URL must fail");
     assert!(matches!(empty_url_err, MattermostError::InvalidInput(_)));
 }
+
+#[test]
+fn rejects_invalid_path_segments_in_channel_and_post_scopes() {
+    let transport = Arc::new(InMemoryTransport::new());
+    let client = MattermostClient::with_transport(transport);
+    let session = client
+        .session(&LoginSuccess {
+            server_url: "https://mm.example.com".to_string(),
+            token: Some("tok".to_string()),
+            user: MattermostUser {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            },
+        })
+        .expect("valid session");
+
+    for bad in ["", "a/b", "a?b", "a#b", "a b", "a\nb", "..", "."] {
+        assert!(
+            matches!(
+                session.channels().by_name_for_team("team1", bad),
+                Err(MattermostError::InvalidInput(_))
+            ),
+            "expected InvalidInput for channel_name={bad:?}"
+        );
+        assert!(
+            matches!(
+                session.channels().by_name_for_team(bad, "general"),
+                Err(MattermostError::InvalidInput(_))
+            ),
+            "expected InvalidInput for team_id={bad:?}"
+        );
+        assert!(
+            matches!(
+                session.posts().get(bad),
+                Err(MattermostError::InvalidInput(_))
+            ),
+            "expected InvalidInput for post_id={bad:?}"
+        );
+        assert!(
+            matches!(
+                session.posts().mark_thread_read(bad, "root1", 12345),
+                Err(MattermostError::InvalidInput(_))
+            ),
+            "expected InvalidInput for mark_thread_read team_id={bad:?}"
+        );
+        assert!(
+            matches!(
+                session.posts().mark_thread_read("team1", bad, 12345),
+                Err(MattermostError::InvalidInput(_))
+            ),
+            "expected InvalidInput for mark_thread_read thread_id={bad:?}"
+        );
+    }
+}

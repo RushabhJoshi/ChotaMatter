@@ -50,6 +50,28 @@ pub enum ViewKind {
     Window,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TabScrollOffset {
+    pub item_ix: usize,
+    /// Rounded offset inside `item_ix` in hundredths of a pixel so tab structs remain `Eq`.
+    pub offset_in_item_centipx: i32,
+}
+
+impl TabScrollOffset {
+    pub fn from_px(item_ix: usize, offset_in_item_px: f32) -> Self {
+        let clamped = (offset_in_item_px * 100.0).round();
+        let centipx = clamped.clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+        Self {
+            item_ix,
+            offset_in_item_centipx: centipx,
+        }
+    }
+
+    pub fn offset_in_item_px(self) -> f32 {
+        self.offset_in_item_centipx as f32 / 100.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TabContext {
     pub team_id: Option<String>,
@@ -58,6 +80,8 @@ pub struct TabContext {
     pub channel_name: Option<String>,
     pub active_thread_root_id: Option<String>,
     pub rhs_mode: RhsMode,
+    pub rhs_query: Option<String>,
+    pub scroll_offset: Option<TabScrollOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +96,8 @@ pub struct TabState {
     pub channel_name: Option<String>,
     pub active_thread_root_id: Option<String>,
     pub rhs_mode: RhsMode,
+    pub rhs_query: Option<String>,
+    pub scroll_offset: Option<TabScrollOffset>,
     pub has_unreads: bool,
     pub mentions: i64,
 }
@@ -89,6 +115,8 @@ impl TabState {
             channel_name: None,
             active_thread_root_id: None,
             rhs_mode: RhsMode::Closed,
+            rhs_query: None,
+            scroll_offset: None,
             has_unreads: false,
             mentions: 0,
         }
@@ -106,6 +134,8 @@ impl TabState {
             channel_name: source.channel_name.clone(),
             active_thread_root_id: None,
             rhs_mode: RhsMode::Closed,
+            rhs_query: None,
+            scroll_offset: None,
             has_unreads: false,
             mentions: 0,
         }
@@ -118,6 +148,8 @@ impl TabState {
         self.channel_name = ctx.channel_name;
         self.active_thread_root_id = ctx.active_thread_root_id;
         self.rhs_mode = ctx.rhs_mode;
+        self.rhs_query = ctx.rhs_query;
+        self.scroll_offset = ctx.scroll_offset;
     }
 
     pub fn reset_for_session_teardown(&mut self) {
@@ -128,6 +160,8 @@ impl TabState {
         self.channel_name = None;
         self.active_thread_root_id = None;
         self.rhs_mode = RhsMode::Closed;
+        self.rhs_query = None;
+        self.scroll_offset = None;
         self.has_unreads = false;
         self.mentions = 0;
     }
@@ -150,6 +184,8 @@ pub struct TabSnapshot {
     pub channel_id: Option<String>,
     pub active_thread_root_id: Option<String>,
     pub rhs_mode: RhsMode,
+    pub rhs_query: Option<String>,
+    pub scroll_offset: Option<TabScrollOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +292,7 @@ pub enum TabShortcut {
     NewTab,
     NewWindow,
     CloseTab,
+    CloseWindow,
     NextTab,
     PreviousTab,
     SwitchToNumber(usize),
@@ -304,6 +341,14 @@ pub fn parse_tab_shortcut(
         });
     }
 
+    if key.eq_ignore_ascii_case("w") {
+        return Some(if shift {
+            TabShortcut::CloseWindow
+        } else {
+            TabShortcut::CloseTab
+        });
+    }
+
     if shift {
         return None;
     }
@@ -313,9 +358,6 @@ pub fn parse_tab_shortcut(
     }
     if key.eq_ignore_ascii_case("n") {
         return Some(TabShortcut::NewWindow);
-    }
-    if key.eq_ignore_ascii_case("w") {
-        return Some(TabShortcut::CloseTab);
     }
     parse_shortcut_digit(key).map(TabShortcut::SwitchToNumber)
 }

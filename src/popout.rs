@@ -380,11 +380,30 @@ impl PopoutWindowApp {
 
     pub(crate) fn apply_shared_draft(
         &mut self,
+        draft_key: &str,
         draft: Option<ComposerDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.thread_input.as_ref() else {
+        let target_input = match &self.target {
+            PopoutTarget::Channel { channel_id, .. }
+                if draft_key == format!("channel:{channel_id}") =>
+            {
+                self.channel_input.as_ref()
+            }
+            PopoutTarget::Thread { root_post_id, .. }
+                if draft_key == format!("thread:{root_post_id}") =>
+            {
+                self.thread_input.as_ref()
+            }
+            PopoutTarget::Channel { .. } => self
+                .thread_state
+                .as_ref()
+                .filter(|t| draft_key == format!("thread:{}", t.root_post_id))
+                .and(self.thread_input.as_ref()),
+            _ => None,
+        };
+        let Some(input) = target_input else {
             return;
         };
         let next_text = draft.map(|d| d.text).unwrap_or_default();
@@ -813,7 +832,10 @@ impl PopoutWindowApp {
                 })
                 .detach();
             }
-            PopoutTarget::RecentMentions { .. } => {
+            PopoutTarget::RecentMentions {
+                team_id,
+                is_cross_team,
+            } => {
                 let Some(terms) = build_recent_mentions_query(&session.user) else {
                     self.rhs_results.clear();
                     self.rhs_loading = false;
@@ -823,13 +845,14 @@ impl PopoutWindowApp {
                 self.rhs_loading = true;
                 self.rhs_error = None;
                 cx.notify();
+                let search_team_id = (!is_cross_team).then_some(team_id).flatten();
                 let request = PostSearchRequest::recent_mentions(terms, tz_offset, 0);
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move {
                             mm.posts()
-                                .search(None, &request, &known_user_ids)
+                                .search(search_team_id.as_deref(), &request, &known_user_ids)
                                 .map_err(|e| e.to_string())
                         })
                         .await;
@@ -1062,6 +1085,17 @@ impl PopoutWindowApp {
         self.thread_input = Some(input);
         cx.notify();
 
+        self.fetch_inline_thread(root_post_id, cx);
+    }
+
+    fn fetch_inline_thread(&mut self, root_post_id: String, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread_state.as_mut()
+            && thread.root_post_id == root_post_id
+        {
+            thread.is_loading = true;
+            thread.error = None;
+            cx.notify();
+        }
         let Some((mm, known_user_ids)) = ({
             let app = self.main_app.read(cx);
             app.server_session_for(&self.server_id).map(|mm| {
@@ -1119,6 +1153,30 @@ impl PopoutWindowApp {
             });
         })
         .detach();
+    }
+
+    fn refresh_rhs_or_thread(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.target, PopoutTarget::Channel { .. }) {
+            match self.inline_rhs_mode {
+                RhsMode::RecentMentions => self.fetch_inline_rhs_mentions(cx),
+                RhsMode::SavedMessages => self.fetch_inline_rhs_saved(cx),
+                RhsMode::SearchResults => {
+                    let q = self.inline_search_query.clone();
+                    self.submit_inline_search(q, cx);
+                }
+                RhsMode::Thread => {
+                    if let Some(root_id) =
+                        self.thread_state.as_ref().map(|t| t.root_post_id.clone())
+                    {
+                        self.fetch_inline_thread(root_id, cx);
+                    }
+                }
+                RhsMode::Closed => {}
+            }
+            cx.notify();
+        } else {
+            self.refresh_content(cx);
+        }
     }
 
     fn fetch_inline_rhs_mentions(&mut self, cx: &mut Context<Self>) {
@@ -1300,7 +1358,11 @@ impl PopoutWindowApp {
                                 if let Some(thread) = this.thread_state.as_mut() {
                                     append_realtime_post_to_thread(thread, post);
                                 }
-                                this.scroller.scroll_to_bottom();
+                                if matches!(this.target, PopoutTarget::Channel { .. }) {
+                                    this.rhs_scroller.scroll_to_bottom();
+                                } else {
+                                    this.scroller.scroll_to_bottom();
+                                }
                             }
                             Err(err) => {
                                 this.thread_error = Some(err.into());
@@ -1566,6 +1628,51 @@ impl PopoutWindowApp {
             )
     }
 
+    fn render_post_markdown(
+        &self,
+        id: SharedString,
+        message: String,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let click_main = self.main_app.clone();
+        let click_sid = self.server_id.clone();
+        let hover_self = cx.entity().downgrade();
+        let hover_bridge = self.url_hover_bridge.clone();
+
+        TextView::markdown(id, message)
+            .selectable(true)
+            .on_link_click(move |url, event, _window, cx| {
+                let is_middle = matches!(
+                    event,
+                    ClickEvent::Mouse(mouse) if mouse.down.button == MouseButton::Middle
+                );
+                let mods = event.modifiers();
+                let open_mode = links::link_open_mode(
+                    is_middle,
+                    mods.control,
+                    mods.platform,
+                    cfg!(target_os = "macos"),
+                );
+                let _ = click_main.update(cx, |app, cx| {
+                    app.handle_popout_link_click(&click_sid, url.as_ref(), open_mode, cx);
+                });
+            })
+            .link_tooltip(move |url, window, cx| {
+                let hover_self = hover_self.clone();
+                links::create_link_hover_tooltip_with_handler(
+                    url.clone(),
+                    hover_bridge.clone(),
+                    move |raw_url, window, cx| {
+                        let _ = hover_self.update(cx, |this, cx| {
+                            this.on_link_hover(raw_url, window, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                )
+            })
+    }
+
     fn render_channel_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.main_app.read(cx);
         let display = app.display_settings();
@@ -1578,10 +1685,6 @@ impl PopoutWindowApp {
             .get(&self.server_id)
             .map(|c| &c.users_by_id)
             .unwrap_or(&empty_users);
-        let self_weak_links = cx.entity().downgrade();
-        let main_for_links = self.main_app.clone();
-        let sid_for_links = self.server_id.clone();
-        let bridge = self.url_hover_bridge.clone();
 
         let rows: Vec<AnyElement> = self
             .channel_posts
@@ -1593,46 +1696,11 @@ impl PopoutWindowApp {
                 let ts = format_post_time(post.create_at, tz, military_time);
                 let avatar = app.avatar_image_for_server(&self.server_id, &post.user_id);
                 let post_for_reply = post.clone();
-                let click_main = main_for_links.clone();
-                let click_sid = sid_for_links.clone();
-                let hover_self = self_weak_links.clone();
-                let hover_bridge = bridge.clone();
-
-                let body = TextView::markdown(
+                let body = self.render_post_markdown(
                     SharedString::from(format!("popout-ch-post-{idx}-{}", post.id)),
                     post.message.clone(),
-                )
-                .selectable(true)
-                .on_link_click(move |url, event, _window, cx| {
-                    let is_middle = matches!(
-                        event,
-                        ClickEvent::Mouse(mouse) if mouse.down.button == MouseButton::Middle
-                    );
-                    let mods = event.modifiers();
-                    let open_mode = links::link_open_mode(
-                        is_middle,
-                        mods.control,
-                        mods.platform,
-                        cfg!(target_os = "macos"),
-                    );
-                    let _ = click_main.update(cx, |app, cx| {
-                        app.handle_popout_link_click(&click_sid, url.as_ref(), open_mode, cx);
-                    });
-                })
-                .link_tooltip(move |url, window, cx| {
-                    let hover_self = hover_self.clone();
-                    links::create_link_hover_tooltip_with_handler(
-                        url.clone(),
-                        hover_bridge.clone(),
-                        move |raw_url, window, cx| {
-                            let _ = hover_self.update(cx, |this, cx| {
-                                this.on_link_hover(raw_url, window, cx);
-                            });
-                        },
-                        window,
-                        cx,
-                    )
-                });
+                    cx,
+                );
 
                 div()
                     .id(("popout-ch-row", idx))
@@ -2015,21 +2083,27 @@ impl PopoutWindowApp {
                                                 })),
                                         ),
                                 )
-                                .child(
-                                    Label::new(if post.delete_at > 0 {
-                                        "(message deleted)".to_string()
-                                    } else {
-                                        post.message.clone()
-                                    })
-                                    .text_sm()
-                                    .text_color(
-                                        if post.delete_at > 0 {
-                                            cx.theme().muted_foreground
-                                        } else {
-                                            cx.theme().foreground
-                                        },
-                                    ),
-                                ),
+                                .child(if post.delete_at > 0 {
+                                    Label::new("(message deleted)")
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(cx.theme().foreground)
+                                        .child(self.render_post_markdown(
+                                            SharedString::from(format!(
+                                                "popout-thread-post-{idx}-{}",
+                                                post.id
+                                            )),
+                                            post.message.clone(),
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                }),
                         )
                         .into_any_element(),
                 );
@@ -2120,7 +2194,7 @@ impl PopoutWindowApp {
                                         .xsmall()
                                         .label("Retry")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_content(cx);
+                                            this.refresh_rhs_or_thread(cx);
                                         })),
                                 ),
                         )
@@ -2236,25 +2310,44 @@ impl PopoutWindowApp {
                             ),
                     )
                     .child(
-                        Label::new(post.message.clone())
+                        div()
+                            .w_full()
+                            .min_w_0()
                             .text_sm()
-                            .text_color(cx.theme().foreground),
+                            .text_color(cx.theme().foreground)
+                            .child(self.render_post_markdown(
+                                SharedString::from(format!("popout-rhs-post-{idx}-{}", post.id)),
+                                post.message.clone(),
+                                cx,
+                            )),
                     )
                     .into_any_element()
             })
             .collect();
 
-        let header_label = match &self.target {
-            PopoutTarget::Channel { .. } => self.title.clone(),
-            PopoutTarget::RecentMentions { .. } => "Recent Mentions".to_string(),
-            PopoutTarget::SavedMessages { .. } => "Saved Messages".to_string(),
-            PopoutTarget::Search { query, .. } => format!("Search: {query}"),
-            PopoutTarget::Thread { .. } => "Thread".to_string(),
-        };
-        let empty_label = match &self.target {
-            PopoutTarget::RecentMentions { .. } => "No recent mentions.",
-            PopoutTarget::SavedMessages { .. } => "No saved messages yet.",
-            _ => "No results found.",
+        let (header_label, empty_label) = match &self.target {
+            PopoutTarget::Channel { .. } => match self.inline_rhs_mode {
+                RhsMode::RecentMentions => ("Recent Mentions".to_string(), "No recent mentions."),
+                RhsMode::SavedMessages => ("Saved Messages".to_string(), "No saved messages yet."),
+                RhsMode::SearchResults => (
+                    if self.inline_search_query.trim().is_empty() {
+                        "Search".to_string()
+                    } else {
+                        format!("Search: {}", self.inline_search_query)
+                    },
+                    "No results found.",
+                ),
+                RhsMode::Thread => ("Thread".to_string(), "No results found."),
+                RhsMode::Closed => (self.title.clone(), "No results found."),
+            },
+            PopoutTarget::RecentMentions { .. } => {
+                ("Recent Mentions".to_string(), "No recent mentions.")
+            }
+            PopoutTarget::SavedMessages { .. } => {
+                ("Saved Messages".to_string(), "No saved messages yet.")
+            }
+            PopoutTarget::Search { query, .. } => (format!("Search: {query}"), "No results found."),
+            PopoutTarget::Thread { .. } => ("Thread".to_string(), "No results found."),
         };
 
         let is_inline = matches!(self.target, PopoutTarget::Channel { .. });
@@ -2292,7 +2385,7 @@ impl PopoutWindowApp {
                             .tooltip("Refresh")
                             .icon(AssetIconName::RefreshCw)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_content(cx);
+                                this.refresh_rhs_or_thread(cx);
                             })),
                     ),
             )

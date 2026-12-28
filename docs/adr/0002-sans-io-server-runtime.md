@@ -1,6 +1,6 @@
 # Sans-I/O Server Runtime with Continuous WebSockets
 
-**Server Runtime** (`crate::servers`) is a single deep Sans-I/O state machine returning structured `RuntimeEffects` (`ws`, `tasks`, `timers`, `connection_timers`, `workspace`, `notifications`, `visible_ws_events`, `evict_caches`, `shell`, `warnings`) while owning `config.json` and an injected synchronous `CredentialStore` (`KeyringCredentialStore` in production, `InMemoryCredentialStore` in tests). `LoginApp` maintains one WebSocket handle map keyed by `ServerId` so switching between signed-in **Servers** promotes live background sessions immediately with zero WebSocket reconnects and routes all WebSocket events through **Server Runtime**.
+**Server Runtime** (`crate::servers`) is a single deep Sans-I/O state machine returning structured `RuntimeEffects` (`ws`, `tasks`, `timers`, `connection_timers`, `workspace`, `notifications`, `visible_ws_events`, `evict_caches`, `popouts`, `shell`, `warnings`) while owning `config.json` and an injected synchronous `CredentialStore` (`KeyringCredentialStore` in production, `InMemoryCredentialStore` in tests). `LoginApp` maintains one WebSocket handle map keyed by `ServerId` so switching between signed-in **Servers** promotes live background sessions immediately with zero WebSocket reconnects and routes all WebSocket events through **Server Runtime**.
 
 ## Considered Options
 

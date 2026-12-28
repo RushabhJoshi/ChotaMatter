@@ -591,6 +591,21 @@ fn parse_json_response<T: DeserializeOwned>(
     }
 }
 
+pub(crate) fn validate_path_segment(label: &str, segment: &str) -> Result<(), MattermostError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return Err(MattermostError::InvalidInput(format!(
+            "Invalid {label} path segment."
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {
