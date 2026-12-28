@@ -1,4 +1,5 @@
 mod account;
+mod autostart;
 mod chat;
 mod composer;
 mod custom_status;
@@ -14,9 +15,11 @@ mod search;
 mod servers;
 mod settings;
 mod sidebar;
+mod single_instance;
 mod sound;
 mod wake_channel;
 mod websocket;
+mod window_bounds;
 mod zoom;
 
 use std::collections::{HashMap, HashSet};
@@ -36,8 +39,8 @@ use mattermost::{
     Team, TeamSidebarData, build_sidebar_sections_with_display,
 };
 
-const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+const DEFAULT_WINDOW_WIDTH: f32 = window_bounds::DEFAULT_WINDOW_WIDTH as f32;
+const DEFAULT_WINDOW_HEIGHT: f32 = window_bounds::DEFAULT_WINDOW_HEIGHT as f32;
 
 #[derive(Clone)]
 pub(crate) enum AvatarState {
@@ -205,6 +208,7 @@ pub(crate) struct LoginApp {
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
     main_window_handle: AnyWindowHandle,
+    bounds_tracker: window_bounds::MainWindowBoundsTracker,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
@@ -216,6 +220,8 @@ impl LoginApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         desktop: desktop::DesktopLifecycle,
+        bounds_tracker: window_bounds::MainWindowBoundsTracker,
+        single_instance_rx: Option<wake_channel::Receiver<single_instance::InstanceMessage>>,
     ) -> Self {
         let config_path = desktop.config_path();
         let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
@@ -229,6 +235,34 @@ impl LoginApp {
                 Box::new(cred_store),
             ),
         );
+        app.bounds_tracker = bounds_tracker;
+        if let Some(rx) = single_instance_rx {
+            let window_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Some(batch) = rx.recv_batch().await {
+                    for message in batch {
+                        let entity = this.clone();
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                let _ = entity.update(cx, |app, cx| {
+                                    if let single_instance::InstanceMessage::OpenDeepLink(url) =
+                                        message
+                                    {
+                                        app.handle_deep_link(&url, Some(window), cx);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(url) = app.desktop.take_pending_deep_link() {
+            app.handle_deep_link(&url, Some(window), cx);
+        }
         app.restore_saved_session(window, cx);
         app
     }
@@ -465,10 +499,18 @@ impl LoginApp {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
                 this.thread_composer.sync_submit_on_enter(mode, cx);
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.record_window_bounds_and_schedule_save(window, cx);
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.clear_url_preview(cx);
+                    this.record_and_flush_window_bounds(Some(window));
                 }
+            }),
+            cx.on_app_quit(|this, _cx| {
+                this.record_and_flush_window_bounds(None);
+                async {}
             }),
         ];
 
@@ -494,8 +536,9 @@ impl LoginApp {
         .detach();
 
         let self_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let _ = self_for_close.update(cx, |app, cx| {
+                app.record_and_flush_window_bounds(Some(window));
                 app.close_all_popouts_and_quit(cx);
             });
             true
@@ -603,6 +646,21 @@ impl LoginApp {
             url_preview: links::UrlPreviewState::default(),
             url_hover_bridge: links::UrlHoverBridge::default(),
             main_window_handle: window_handle,
+            bounds_tracker: {
+                let snap = snapshot_window_bounds(window);
+                let initial = window_bounds::SavedWindowBounds {
+                    x: snap.x,
+                    y: snap.y,
+                    width: snap.width,
+                    height: snap.height,
+                    maximized: false,
+                };
+                window_bounds::MainWindowBoundsTracker::new(
+                    initial,
+                    window_bounds::StartupWindowMode::Windowed,
+                    None,
+                )
+            },
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
             closing_all_popouts: false,
@@ -1243,6 +1301,17 @@ impl LoginApp {
         }
     }
 
+    fn handle_deep_link(
+        &mut self,
+        _url: &str,
+        _window: Option<&mut Window>,
+        _cx: &mut Context<Self>,
+    ) {
+        // Section 3.12 will wire full mattermost:// navigation into the primary tab.
+        #[cfg(debug_assertions)]
+        eprintln!("Debug: received deep link (navigation pending Section 3.12)");
+    }
+
     fn activate_main_window(&self, cx: &mut Context<Self>) {
         let main_win = self.main_window_handle;
         cx.defer(move |cx| {
@@ -1295,6 +1364,42 @@ impl LoginApp {
             });
         }
         cx.notify();
+    }
+
+    fn record_window_bounds_and_schedule_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.desktop.bounds_info_path().is_none() {
+            return;
+        }
+        let snap = snapshot_window_bounds(window);
+        if !self.bounds_tracker.observe(snap) {
+            return;
+        }
+        let token = self.bounds_tracker.schedule_debounce();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(window_bounds::BOUNDS_SAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |app, _cx| {
+                if let Some(path) = app.desktop.bounds_info_path()
+                    && let Err(err) = app.bounds_tracker.flush_token_to_path(&path, token)
+                {
+                    eprintln!("Warning: failed to save window bounds: {err}");
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn record_and_flush_window_bounds(&mut self, window: Option<&Window>) {
+        let Some(path) = self.desktop.bounds_info_path() else {
+            return;
+        };
+        if let Some(window) = window {
+            self.bounds_tracker.observe(snapshot_window_bounds(window));
+        }
+        if let Err(err) = self.bounds_tracker.flush_to_path(&path) {
+            eprintln!("Warning: failed to save window bounds: {err}");
+        }
     }
 
     fn close_all_popouts_and_quit(&mut self, cx: &mut Context<Self>) {
@@ -1366,6 +1471,7 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_WIDTH),
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
+                            app_id: Some(single_instance::APP_ID.to_string()),
                             window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
@@ -9802,7 +9908,10 @@ impl LoginApp {
 
         TitleBar::new()
             .on_close_window(move |_, window, cx| {
+                let snap = snapshot_window_bounds(window);
                 let _ = main_for_close.update(cx, |this, cx| {
+                    this.bounds_tracker.observe(snap);
+                    this.record_and_flush_window_bounds(None);
                     this.close_all_popouts_and_quit(cx);
                 });
                 window.remove_window();
@@ -10076,6 +10185,17 @@ impl Render for LoginApp {
                     }
                     servers::ServerSwitcherKeyAction::Ignored => {}
                 }
+                if window_bounds::is_toggle_fullscreen_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    window.toggle_fullscreen();
+                    return;
+                }
                 if this.session.is_none() {
                     return;
                 }
@@ -10113,7 +10233,10 @@ impl Render for LoginApp {
                         servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
                         servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
                         servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
-                        servers::TabShortcut::CloseWindow => this.close_all_popouts_and_quit(cx),
+                        servers::TabShortcut::CloseWindow => {
+                            this.record_and_flush_window_bounds(Some(window));
+                            this.close_all_popouts_and_quit(cx);
+                        }
                         servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
                         servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
                         servers::TabShortcut::SwitchToNumber(number) => {
@@ -10383,6 +10506,36 @@ impl Render for LoginApp {
     }
 }
 
+fn snapshot_window_bounds(window: &Window) -> window_bounds::WindowBoundsSnapshot {
+    let raw = window.window_bounds();
+    let is_fullscreen = window.is_fullscreen() || matches!(raw, WindowBounds::Fullscreen(_));
+    let is_maximized = window.is_maximized() || matches!(raw, WindowBounds::Maximized(_));
+    let rect = raw.get_bounds();
+    window_bounds::WindowBoundsSnapshot {
+        x: f32::from(rect.origin.x).round() as i32,
+        y: f32::from(rect.origin.y).round() as i32,
+        width: f32::from(rect.size.width).round().max(0.0) as u32,
+        height: f32::from(rect.size.height).round().max(0.0) as u32,
+        is_maximized,
+        is_fullscreen,
+    }
+}
+
+fn display_rects(cx: &App) -> Vec<window_bounds::DisplayRect> {
+    cx.displays()
+        .into_iter()
+        .map(|display| {
+            let b = display.bounds();
+            window_bounds::DisplayRect {
+                x: f32::from(b.origin.x).round() as i32,
+                y: f32::from(b.origin.y).round() as i32,
+                width: f32::from(b.size.width).round().max(0.0) as u32,
+                height: f32::from(b.size.height).round().max(0.0) as u32,
+            }
+        })
+        .collect()
+}
+
 fn main() {
     let cli = match desktop::parse_cli_args(std::env::args_os()) {
         desktop::CliOutcome::Run(cli) => cli,
@@ -10403,29 +10556,151 @@ fn main() {
             None
         }
     };
-    let (desktop_lifecycle, desktop_warning) =
+    let (mut desktop_lifecycle, desktop_warning) =
         desktop::DesktopLifecycle::load_or_default(data_dir, &cli);
     if let Some(warning) = desktop_warning {
         eprintln!("Warning: failed to load desktop settings: {warning}");
     }
+    match autostart::SystemAutoLaunch::for_current_exe() {
+        Ok(auto_launch) => {
+            if let Err(warning) = desktop_lifecycle.sync_autostart_from_os(&auto_launch) {
+                eprintln!("Warning: failed to query autostart status: {warning}");
+            }
+        }
+        Err(warning) => {
+            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
+        }
+    }
+
+    let mut instance_rx = None;
+    let instance_guard = if let Some(dir) = desktop_lifecycle.data_dir() {
+        let message = single_instance::message_for_deep_link(desktop_lifecycle.pending_deep_link());
+        match single_instance::acquire(dir, message) {
+            Ok(single_instance::AcquireOutcome::Primary { guard, rx }) => {
+                instance_rx = Some(rx);
+                Some(guard)
+            }
+            Ok(single_instance::AcquireOutcome::SecondaryNotified) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to initialize single-instance lock: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
+    let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
 
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
 
-        let bounds = Bounds::centered(
-            None,
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            cx,
+        let guard_for_quit = std::sync::Arc::clone(&guard_for_quit);
+        cx.on_app_quit(move |_| {
+            let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+            drop(guard);
+            async {}
+        })
+        .detach();
+
+        let displays = display_rects(cx);
+        let saved_bounds = desktop_lifecycle.bounds_info_path().and_then(|path| {
+            match window_bounds::load_window_bounds(&path) {
+                Ok(bounds) => bounds,
+                Err(err) => {
+                    eprintln!("Warning: failed to load window bounds: {err}");
+                    None
+                }
+            }
+        });
+        let resolved = window_bounds::resolve_startup_window(
+            saved_bounds,
+            &displays,
+            desktop_lifecycle.cli_fullscreen(),
+            desktop_lifecycle.settings().start_in_fullscreen,
+        );
+        let initial_rect = if resolved.used_fallback && displays.is_empty() {
+            Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            )
+        } else {
+            Bounds::new(
+                point(px(resolved.bounds.x as f32), px(resolved.bounds.y as f32)),
+                size(
+                    px(resolved.bounds.width as f32),
+                    px(resolved.bounds.height as f32),
+                ),
+            )
+        };
+        let initial_window_bounds = if cfg!(target_os = "windows") {
+            match resolved.mode {
+                window_bounds::StartupWindowMode::Windowed => WindowBounds::Windowed(initial_rect),
+                window_bounds::StartupWindowMode::Maximized => {
+                    WindowBounds::Maximized(initial_rect)
+                }
+                window_bounds::StartupWindowMode::Fullscreen => {
+                    WindowBounds::Fullscreen(initial_rect)
+                }
+            }
+        } else {
+            // Wayland/X11 and macOS apply maximize/fullscreen cleanly post-open without
+            // double-toggling X11 hints or hitting pre-orderFront zoom issues on macOS.
+            WindowBounds::Windowed(initial_rect)
+        };
+        let initial_mode = resolved.mode;
+        let initial_windowed = window_bounds::SavedWindowBounds {
+            x: f32::from(initial_rect.origin.x).round() as i32,
+            y: f32::from(initial_rect.origin.y).round() as i32,
+            width: f32::from(initial_rect.size.width).round().max(0.0) as u32,
+            height: f32::from(initial_rect.size.height).round().max(0.0) as u32,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_windowed,
+            initial_mode,
+            saved_bounds,
         );
         let desktop_lifecycle = desktop_lifecycle.clone();
         open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_window_bounds),
+                window_min_size: Some(size(
+                    px(window_bounds::MIN_WINDOW_WIDTH as f32),
+                    px(window_bounds::MIN_WINDOW_HEIGHT as f32),
+                )),
+                app_id: Some(single_instance::APP_ID.to_string()),
                 window_decorations: desktop_lifecycle.window_decorations(),
                 ..TitleBar::window_options()
             },
             cx,
-            |window, cx| cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle)),
+            move |window, cx| {
+                let handle = window.window_handle();
+                if cfg!(not(target_os = "windows")) {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| {
+                            match window_bounds::should_apply_post_open_mode(
+                                initial_mode,
+                                window.is_maximized(),
+                                window.is_fullscreen(),
+                            ) {
+                                Some(window_bounds::PostOpenWindowAction::Maximize) => {
+                                    window.zoom_window();
+                                }
+                                Some(window_bounds::PostOpenWindowAction::Fullscreen) => {
+                                    window.toggle_fullscreen();
+                                }
+                                None => {}
+                            }
+                        });
+                    });
+                }
+                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx))
+            },
         )
         .detach_and_log_err(cx);
     });
