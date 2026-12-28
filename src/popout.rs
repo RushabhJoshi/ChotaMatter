@@ -1746,7 +1746,12 @@ impl PopoutWindowApp {
                                             .xsmall()
                                             .ghost()
                                             .tooltip("Reply in thread")
-                                            .icon(AssetIconName::MessageSquare)
+                                            .child(icon(
+                                                AssetIconName::MessageSquare,
+                                                14.,
+                                                cx.theme().muted_foreground,
+                                                cx,
+                                            ))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_inline_thread(
                                                     &post_for_reply,
@@ -1809,7 +1814,12 @@ impl PopoutWindowApp {
                                     .xsmall()
                                     .ghost()
                                     .tooltip("Search")
-                                    .icon(AssetIconName::Search)
+                                    .child(icon(
+                                        AssetIconName::Search,
+                                        14.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_inline_rhs(RhsMode::SearchResults, cx);
                                     })),
@@ -1819,7 +1829,12 @@ impl PopoutWindowApp {
                                     .xsmall()
                                     .ghost()
                                     .tooltip("Recent Mentions")
-                                    .icon(AssetIconName::AtSign)
+                                    .child(icon(
+                                        AssetIconName::AtSign,
+                                        14.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_inline_rhs(RhsMode::RecentMentions, cx);
                                     })),
@@ -1829,7 +1844,12 @@ impl PopoutWindowApp {
                                     .xsmall()
                                     .ghost()
                                     .tooltip("Saved Messages")
-                                    .icon(AssetIconName::Bookmark)
+                                    .child(icon(
+                                        AssetIconName::Bookmark,
+                                        14.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_inline_rhs(RhsMode::SavedMessages, cx);
                                     })),
@@ -1839,7 +1859,12 @@ impl PopoutWindowApp {
                                     .xsmall()
                                     .ghost()
                                     .tooltip("Refresh")
-                                    .icon(AssetIconName::RefreshCw)
+                                    .child(icon(
+                                        AssetIconName::RefreshCw,
+                                        14.,
+                                        cx.theme().muted_foreground,
+                                        cx,
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_content(cx);
                                     })),
@@ -1923,7 +1948,12 @@ impl PopoutWindowApp {
                                         .small()
                                         .primary()
                                         .disabled(self.channel_sending)
-                                        .icon(AssetIconName::SendHorizontal)
+                                        .child(icon(
+                                            AssetIconName::SendHorizontal,
+                                            14.,
+                                            cx.theme().primary_foreground,
+                                            cx,
+                                        ))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send_channel_message(window, cx);
                                         })),
@@ -1980,7 +2010,7 @@ impl PopoutWindowApp {
                             .xsmall()
                             .ghost()
                             .tooltip("Close")
-                            .icon(AssetIconName::X)
+                            .child(icon(AssetIconName::X, 14., cx.theme().muted_foreground, cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inline_rhs_mode = RhsMode::Closed;
                                 cx.notify();
@@ -2077,7 +2107,12 @@ impl PopoutWindowApp {
                                                 .xsmall()
                                                 .ghost()
                                                 .tooltip("Focus in main window")
-                                                .icon(AssetIconName::CornerDownRight)
+                                                .child(icon(
+                                                    AssetIconName::CornerDownRight,
+                                                    14.,
+                                                    cx.theme().muted_foreground,
+                                                    cx,
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.focus_post_in_main(&post_clone, cx);
                                                 })),
@@ -2229,7 +2264,12 @@ impl PopoutWindowApp {
                                         .small()
                                         .primary()
                                         .disabled(self.thread_sending)
-                                        .icon(AssetIconName::SendHorizontal)
+                                        .child(icon(
+                                            AssetIconName::SendHorizontal,
+                                            14.,
+                                            cx.theme().primary_foreground,
+                                            cx,
+                                        ))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.send_thread_reply(window, cx);
                                         })),
@@ -2383,7 +2423,12 @@ impl PopoutWindowApp {
                             .xsmall()
                             .ghost()
                             .tooltip("Refresh")
-                            .icon(AssetIconName::RefreshCw)
+                            .child(icon(
+                                AssetIconName::RefreshCw,
+                                14.,
+                                cx.theme().muted_foreground,
+                                cx,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_rhs_or_thread(cx);
                             })),

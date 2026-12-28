@@ -1445,23 +1445,29 @@ fn render_channel_header(
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
-                .child(
+                .child({
+                    let at_limit = app.server_runtime.is_view_limit_reached();
+                    let icon_color = if at_limit {
+                        cx.theme().muted_foreground.opacity(0.45)
+                    } else {
+                        cx.theme().muted_foreground
+                    };
                     Button::new("popout-channel-btn")
                         .xsmall()
                         .ghost()
-                        .tooltip(if app.server_runtime.is_view_limit_reached() {
+                        .tooltip(if at_limit {
                             SharedString::from(crate::servers::format_view_limit_message(
                                 app.server_runtime.view_limit(),
                             ))
                         } else {
                             SharedString::from("Pop Out")
                         })
-                        .disabled(app.server_runtime.is_view_limit_reached())
-                        .icon(AssetIconName::ExternalLink)
+                        .disabled(at_limit)
+                        .child(icon(AssetIconName::ExternalLink, 14., icon_color, cx))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.pop_out_active_channel(window, cx);
-                        })),
-                )
+                        }))
+                })
                 .child(
                     div()
                         .id("chat-header-refresh-btn")
@@ -3739,23 +3745,29 @@ fn render_thread_panel(
                         .h_flex()
                         .items_center()
                         .gap_1()
-                        .child(
+                        .child({
+                            let at_limit = app.server_runtime.is_view_limit_reached();
+                            let icon_color = if at_limit {
+                                cx.theme().muted_foreground.opacity(0.45)
+                            } else {
+                                cx.theme().muted_foreground
+                            };
                             Button::new("popout-thread-btn")
                                 .xsmall()
                                 .ghost()
-                                .tooltip(if app.server_runtime.is_view_limit_reached() {
+                                .tooltip(if at_limit {
                                     SharedString::from(crate::servers::format_view_limit_message(
                                         app.server_runtime.view_limit(),
                                     ))
                                 } else {
                                     SharedString::from("Pop Out")
                                 })
-                                .disabled(app.server_runtime.is_view_limit_reached())
-                                .icon(AssetIconName::ExternalLink)
+                                .disabled(at_limit)
+                                .child(icon(AssetIconName::ExternalLink, 14., icon_color, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.pop_out_active_thread(window, cx);
-                                })),
-                        )
+                                }))
+                        })
                         .child(
                             div()
                                 .id("close-thread-btn")

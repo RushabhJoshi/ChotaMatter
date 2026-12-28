@@ -141,4 +141,31 @@ mod tests {
         // At least some stroke pixels must be non-transparent.
         assert!(bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
     }
+
+    #[test]
+    fn rasterized_popout_and_action_icons_have_transparent_corners_and_opaque_strokes() {
+        let renderer = SvgRenderer::new(Arc::new(AllAssets));
+        let icons = [
+            AssetIconName::ExternalLink,
+            AssetIconName::MessageSquare,
+            AssetIconName::Search,
+            AssetIconName::AtSign,
+            AssetIconName::Bookmark,
+            AssetIconName::RefreshCw,
+            AssetIconName::SendHorizontal,
+            AssetIconName::X,
+            AssetIconName::CornerDownRight,
+        ];
+        for name in icons {
+            let image = render_icon_image(name, rgb(0xffffff).into(), false, &renderer)
+                .unwrap_or_else(|| panic!("{name:?} should rasterize"));
+            let bytes = image.as_bytes(0).expect("frame 0 bytes");
+            assert!(bytes.len() >= 4, "{name:?} frame 0 should be non-empty");
+            assert_eq!(bytes[3], 0, "{name:?} corner pixel must be transparent");
+            assert!(
+                bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "{name:?} must contain opaque stroke pixels"
+            );
+        }
+    }
 }
