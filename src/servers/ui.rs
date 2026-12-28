@@ -15,14 +15,17 @@ use gpui_kit::{
 
 use crate::LoginApp;
 use crate::icons::icon;
+use crate::mattermost::TlsFailureKind;
 
 use super::config::ServerConfigEntry;
 use super::runtime::{
-    ActiveSessionContext, IncompatibleErrorViewState, RuntimeEffects, RuntimeError,
+    ActiveSessionContext, ConnectionErrorViewState, ConnectionRetryBannerState,
+    IncompatibleErrorViewState, LoadingScreenViewState, RuntimeEffects, RuntimeError,
     ServerConfirmAction, ServerId, ServerRowBadge, ServerRuntime,
 };
 use super::validation::{
-    ServerRemoteInfo, UrlValidationResult, derive_server_name_from_url, normalize_server_url,
+    ServerRemoteInfo, UrlValidationResult, derive_server_name_from_url, is_safe_browser_url,
+    normalize_server_url,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1035,6 +1038,303 @@ pub(crate) fn render_add_server_modal(
             }),
         )
         .child(render_add_server_card(app, true, cx))
+}
+
+pub(crate) fn render_loading_screen(
+    _app: &LoginApp,
+    state: &LoadingScreenViewState,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let muted = cx.theme().muted_foreground;
+    let primary = cx.theme().primary;
+    let status_text = match state.retry_attempt {
+        Some((attempt, max)) => format!("Reconnecting (attempt {attempt} of {max})..."),
+        None => format!("Connecting to {}...", state.server_name),
+    };
+
+    div()
+        .id("loading-screen")
+        .v_flex()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .v_flex()
+                .w(px(420.))
+                .p_6()
+                .gap_4()
+                .items_center()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_md()
+                .child(icon(AssetIconName::LoaderCircle, 28., primary, cx))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(Label::new(status_text).text_lg().font_semibold())
+                        .child(
+                            Label::new(state.server_url.clone())
+                                .text_xs()
+                                .text_color(muted),
+                        ),
+                )
+                .child(
+                    Button::new("loading-switch-server")
+                        .ghost()
+                        .small()
+                        .label("Switch Server")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.server_switcher.toggle_with_active(
+                                this.server_runtime.active_server_index(),
+                                this.server_runtime.len(),
+                            );
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
+pub(crate) fn render_connection_retry_banner(
+    _app: &LoginApp,
+    state: &ConnectionRetryBannerState,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let muted = cx.theme().muted_foreground;
+    let warning = gpui_kit::hsla(38. / 360., 0.92, 0.50, 1.0);
+
+    div()
+        .id("connection-retry-banner")
+        .h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py_2()
+        .border_b_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .flex_1()
+                .child(icon(AssetIconName::TriangleAlert, 15., warning, cx))
+                .child(
+                    Label::new(format!(
+                        "Trouble connecting to {} — retrying ({}/{}): {}",
+                        state.server_url, state.attempt, state.max_attempts, state.error_detail
+                    ))
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate(),
+                ),
+        )
+        .child(
+            Button::new("retry-banner-retry-now")
+                .xsmall()
+                .label("Retry Now")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.retry_active_connection(window, cx);
+                })),
+        )
+}
+
+pub(crate) fn render_connection_error_view(
+    _app: &LoginApp,
+    state: &ConnectionErrorViewState,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let border = cx.theme().border;
+    let bg = cx.theme().background;
+    let secondary = cx.theme().secondary;
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let server_id_edit = state.server_id.clone();
+    let browser_url = state.server_url.clone();
+    let can_open_in_browser = is_safe_browser_url(&browser_url);
+
+    let subheader = if state.is_tls_error {
+        match state.tls_kind {
+            Some(TlsFailureKind::UntrustedCertificate) => {
+                "Automatic retries stopped because the server's TLS certificate could not be verified. Check the server certificate or edit the server settings."
+            }
+            Some(TlsFailureKind::ClientCertificateRequired) => {
+                "Automatic retries stopped because the server requires a client TLS certificate."
+            }
+            _ => {
+                "Automatic retries stopped because of a TLS error while connecting to this server."
+            }
+        }
+    } else {
+        "We're having trouble connecting to this server. We'll keep checking every 5 seconds and reconnect automatically when it's reachable."
+    };
+
+    div()
+        .id("connection-error-view")
+        .v_flex()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .v_flex()
+                .w(px(540.))
+                .p_6()
+                .gap_4()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_lg()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(icon(AssetIconName::CircleAlert, 24., danger, cx))
+                        .child(
+                            Label::new("Couldn't connect to this server")
+                                .text_xl()
+                                .font_semibold(),
+                        ),
+                )
+                .child(Label::new(subheader).text_sm().text_color(muted))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(secondary)
+                        .child(
+                            Label::new(state.server_name.clone())
+                                .text_sm()
+                                .font_semibold(),
+                        )
+                        .child(
+                            Label::new(state.server_url.clone())
+                                .text_xs()
+                                .text_color(muted),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("connection-error-detail")
+                        .v_flex()
+                        .gap_1()
+                        .p_3()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(secondary)
+                        .child(
+                            Label::new("Technical details")
+                                .text_xs()
+                                .font_medium()
+                                .text_color(muted),
+                        )
+                        .child(
+                            Label::new(state.error_detail.clone())
+                                .text_xs()
+                                .text_color(danger),
+                        ),
+                )
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            Label::new("• Ensure your computer is connected to your network.")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "• Verify that the URL {} is correct.",
+                                state.server_url
+                            ))
+                            .text_xs()
+                            .text_color(muted),
+                        )
+                        .child(
+                            Label::new(
+                                "• Try Clear Cache & Reload, or open the server in a browser window.",
+                            )
+                            .text_xs()
+                            .text_color(muted),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("connection-error-switch-server")
+                                .ghost()
+                                .label("Switch Server")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.server_switcher.toggle_with_active(
+                                        this.server_runtime.active_server_index(),
+                                        this.server_runtime.len(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .when(can_open_in_browser, |this| {
+                            let url = browser_url.clone();
+                            this.child(
+                                Button::new("connection-error-open-browser")
+                                    .ghost()
+                                    .label("Open in Browser")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if is_safe_browser_url(&url) {
+                                            cx.open_url(&url);
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("connection-error-edit-server")
+                                .label("Edit Server")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_edit_server_modal(&server_id_edit, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("connection-error-clear-cache")
+                                .label("Clear Cache & Reload")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_cache_and_reload_active(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("connection-error-retry-now")
+                                .primary()
+                                .label("Retry Now")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.retry_active_connection(window, cx);
+                                })),
+                        ),
+                ),
+        )
 }
 
 pub(crate) fn render_incompatible_error_view(

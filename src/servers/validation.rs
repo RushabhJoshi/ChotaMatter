@@ -200,6 +200,18 @@ impl ParsedServerUrl {
     }
 }
 
+pub fn is_safe_browser_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    parse_server_url(trimmed).is_some()
+}
+
 pub(crate) fn parse_server_url(raw: &str) -> Option<ParsedServerUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
