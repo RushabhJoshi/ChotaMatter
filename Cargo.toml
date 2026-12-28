@@ -17,3 +17,6 @@ ureq = "3.6.0"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-mp3"] }
+
+[dev-dependencies]
+gpui-kit = { version = "1.0.0", features = ["gpui-fast", "test-support"] }

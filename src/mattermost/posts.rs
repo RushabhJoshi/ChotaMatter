@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::client::{ServerSession, percent_encode_path_segment};
+use super::client::{ServerSession, percent_encode_path_segment, validate_path_segment};
 use super::error::MattermostError;
 use super::models::{
     ChannelPostsPayload, ChannelUnreadAt, CreatePostRequest, MattermostUser, Post, PostList,
@@ -61,6 +61,11 @@ pub(crate) fn hydrate_post_list_users(
 pub struct PostsScope<'a>(pub(crate) &'a ServerSession);
 
 impl<'a> PostsScope<'a> {
+    pub fn get(self, post_id: &str) -> Result<Post, MattermostError> {
+        validate_path_segment("post_id", post_id)?;
+        self.0.get_json(&format!("/api/v4/posts/{post_id}"))
+    }
+
     pub fn create(self, request: &CreatePostRequest) -> Result<Post, MattermostError> {
         self.0.post_json("/api/v4/posts", request)
     }
@@ -78,6 +83,20 @@ impl<'a> PostsScope<'a> {
             users,
             stats: None,
         })
+    }
+
+    pub fn mark_thread_read(
+        self,
+        team_id: &str,
+        thread_id: &str,
+        timestamp_ms: i64,
+    ) -> Result<(), MattermostError> {
+        validate_path_segment("team_id", team_id)?;
+        validate_path_segment("thread_id", thread_id)?;
+        let path =
+            format!("/api/v4/users/me/teams/{team_id}/threads/{thread_id}/read/{timestamp_ms}");
+        let _: serde_json::Value = self.0.put_json(&path, &serde_json::json!({}))?;
+        Ok(())
     }
 
     pub fn search(

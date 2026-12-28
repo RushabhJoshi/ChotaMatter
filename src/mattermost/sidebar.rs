@@ -173,7 +173,7 @@ pub fn resolve_group_unread_channels(
         .eq_ignore_ascii_case("default_on")
 }
 
-pub(crate) fn calculate_unread(
+pub fn calculate_unread(
     channel: &Channel,
     member: Option<&ChannelMember>,
     crt_enabled: bool,

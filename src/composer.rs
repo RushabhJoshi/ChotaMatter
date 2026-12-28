@@ -132,7 +132,7 @@ pub enum ComposerPopover {
     EmojiGif(PickerTab),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ComposerDraft {
     pub text: String,
     pub priority: MessagePriorityState,

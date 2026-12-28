@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use super::client::ServerSession;
+use super::client::{ServerSession, validate_path_segment};
 use super::error::MattermostError;
 use super::models::{Channel, ChannelPostsPayload, ChannelStats, PostList};
 use super::posts::hydrate_post_list_users;
@@ -62,6 +62,23 @@ pub struct ChannelsScope<'a>(pub(crate) &'a ServerSession);
 impl<'a> ChannelsScope<'a> {
     pub fn get(self, channel_id: &str) -> Result<Channel, MattermostError> {
         self.0.get_json(&format!("/api/v4/channels/{channel_id}"))
+    }
+
+    pub fn by_name_for_team(
+        self,
+        team_id: &str,
+        channel_name: &str,
+    ) -> Result<Channel, MattermostError> {
+        validate_path_segment("team_id", team_id)?;
+        validate_path_segment("channel_name", channel_name)?;
+        self.0.get_json(&format!(
+            "/api/v4/teams/{team_id}/channels/name/{channel_name}"
+        ))
+    }
+
+    pub fn direct(self, other_user_id: &str) -> Result<Channel, MattermostError> {
+        let pair = [self.0.user_id(), other_user_id];
+        self.0.post_json("/api/v4/channels/direct", &pair)
     }
 
     pub fn stats(self, channel_id: &str) -> Result<ChannelStats, MattermostError> {

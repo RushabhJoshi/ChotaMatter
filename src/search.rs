@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
     label::Label,
@@ -1008,7 +1008,12 @@ pub(crate) fn channel_label_for_post(
     channel_id: &str,
 ) -> ChannelCardLabel {
     let ch = app.resolve_channel(channel_id);
-    resolve_channel_card_label(ch, &app.teams, &session.user.id, &app.users_by_id)
+    let empty_users = std::collections::HashMap::new();
+    let users = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    resolve_channel_card_label(ch, &app.teams, &session.user.id, users)
 }
 
 fn channel_autocomplete_candidates(
@@ -1032,7 +1037,10 @@ fn channel_autocomplete_candidates(
                 else {
                     continue;
                 };
-                let Some(user) = app.users_by_id.get(&teammate_id) else {
+                let Some(user) = app
+                    .active_cache()
+                    .and_then(|c| c.users_by_id.get(&teammate_id))
+                else {
                     continue;
                 };
                 (
@@ -1071,8 +1079,12 @@ fn channel_autocomplete_candidates(
 
 fn user_autocomplete_candidates(app: &LoginApp, prefix: &str) -> Vec<(String, String)> {
     let needle = prefix.to_lowercase();
-    let mut users: Vec<&MattermostUser> = app
-        .users_by_id
+    let empty_users = std::collections::HashMap::new();
+    let users_by_id = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    let mut users: Vec<&MattermostUser> = users_by_id
         .values()
         .filter(|u| !u.username.is_empty())
         .filter(|u| {
@@ -1417,12 +1429,13 @@ fn render_search_result_card(
 ) -> AnyElement {
     let post = &item.post;
     let author_avatar = app.avatar_image(&post.user_id);
-    let (author_name, author_initials, _) =
-        resolve_post_author(post, &app.users_by_id, name_format);
-    let author_username = app
-        .users_by_id
-        .get(&post.user_id)
-        .map(|u| format!("@{}", u.username));
+    let empty_users = std::collections::HashMap::new();
+    let users = app
+        .active_cache()
+        .map(|c| &c.users_by_id)
+        .unwrap_or(&empty_users);
+    let (author_name, author_initials, _) = resolve_post_author(post, users, name_format);
+    let author_username = users.get(&post.user_id).map(|u| format!("@{}", u.username));
     let ChannelCardLabel {
         channel_name,
         team_name,
@@ -2205,6 +2218,29 @@ pub fn render_search_panel(
                                         this.open_search(Some(window), cx);
                                     })),
                             )
+                        })
+                        .child({
+                            let at_limit = app.server_runtime.is_view_limit_reached();
+                            let icon_color = if at_limit {
+                                cx.theme().muted_foreground.opacity(0.45)
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            Button::new("popout-rhs-btn")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(if at_limit {
+                                    SharedString::from(crate::servers::format_view_limit_message(
+                                        app.server_runtime.view_limit(),
+                                    ))
+                                } else {
+                                    SharedString::from("Pop Out")
+                                })
+                                .disabled(at_limit)
+                                .child(icon(AssetIconName::ExternalLink, 14., icon_color, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pop_out_active_rhs(window, cx);
+                                }))
                         })
                         .child(
                             div()

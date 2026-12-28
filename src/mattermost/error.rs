@@ -53,6 +53,13 @@ impl MattermostError {
         matches!(self, Self::Unauthorized { .. })
     }
 
+    pub fn tls_failure_kind(&self) -> Option<TlsFailureKind> {
+        match self {
+            Self::Transport(TransportError::Tls { kind, .. }) => Some(*kind),
+            _ => None,
+        }
+    }
+
     pub(crate) fn missing_token() -> Self {
         Self::Unauthorized {
             status: None,

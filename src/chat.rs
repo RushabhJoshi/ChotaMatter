@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
     label::Label,
@@ -1242,8 +1242,8 @@ fn render_channel_header(
             ..
         } => {
             let username = app
-                .users_by_id
-                .get(teammate_id)
+                .active_cache()
+                .and_then(|c| c.users_by_id.get(teammate_id))
                 .map(|u| format!("@{}", u.username));
             Some((username, status.clone(), *is_self))
         }
@@ -1445,6 +1445,29 @@ fn render_channel_header(
                                 .text_color(cx.theme().muted_foreground),
                         ),
                 )
+                .child({
+                    let at_limit = app.server_runtime.is_view_limit_reached();
+                    let icon_color = if at_limit {
+                        cx.theme().muted_foreground.opacity(0.45)
+                    } else {
+                        cx.theme().muted_foreground
+                    };
+                    Button::new("popout-channel-btn")
+                        .xsmall()
+                        .ghost()
+                        .tooltip(if at_limit {
+                            SharedString::from(crate::servers::format_view_limit_message(
+                                app.server_runtime.view_limit(),
+                            ))
+                        } else {
+                            SharedString::from("Pop Out")
+                        })
+                        .disabled(at_limit)
+                        .child(icon(AssetIconName::ExternalLink, 14., icon_color, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pop_out_active_channel(window, cx);
+                        }))
+                })
                 .child(
                     div()
                         .id("chat-header-refresh-btn")
@@ -1552,6 +1575,7 @@ fn render_non_image_file_chip(file: &FileInfo, cx: &App) -> AnyElement {
 
 fn render_image_attachment(
     file: &FileInfo,
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
@@ -1567,16 +1591,23 @@ fn render_image_attachment(
         file.name.clone()
     };
 
-    let (is_expanded, preview_state) = app_weak
-        .and_then(|w| w.upgrade())
-        .map(|entity| {
-            let app = entity.read(cx);
-            (
-                app.is_image_preview_expanded(&file.id),
-                app.file_preview_state(&file.id).cloned(),
-            )
-        })
-        .unwrap_or((true, None));
+    let (is_expanded, preview_state) = if let Some(app) = app_ref {
+        (
+            app.is_image_preview_expanded(&file.id),
+            app.file_preview_state(&file.id).cloned(),
+        )
+    } else {
+        app_weak
+            .and_then(|w| w.upgrade())
+            .map(|entity| {
+                let app = entity.read(cx);
+                (
+                    app.is_image_preview_expanded(&file.id),
+                    app.file_preview_state(&file.id).cloned(),
+                )
+            })
+            .unwrap_or((true, None))
+    };
 
     let toggle_icon = if is_expanded {
         AssetIconName::ChevronDown
@@ -1709,6 +1740,7 @@ fn render_image_attachment(
 
 fn render_file_chips(
     files: &[FileInfo],
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> impl IntoElement {
@@ -1724,7 +1756,7 @@ fn render_file_chips(
                 div().v_flex().gap_2().children(
                     images
                         .into_iter()
-                        .map(|file| render_image_attachment(file, app_weak, cx)),
+                        .map(|file| render_image_attachment(file, app_ref, app_weak, cx)),
                 ),
             )
         })
@@ -1749,7 +1781,59 @@ fn parse_hex_color(raw: &str) -> Option<Rgba> {
     }
 }
 
-fn render_message_attachments(attachments: &[MessageAttachment], cx: &App) -> impl IntoElement {
+fn attach_message_link_handlers(
+    text_view: TextView,
+    app_ref: Option<&LoginApp>,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> TextView {
+    let Some(app_weak) = app_weak else {
+        return text_view;
+    };
+    let bridge = app_ref.map(|app| app.url_hover_bridge.clone()).or_else(|| {
+        app_weak
+            .upgrade()
+            .map(|entity| entity.read(cx).url_hover_bridge.clone())
+    });
+    let click_app = app_weak.clone();
+    let text_view = text_view.on_link_click(move |url, event, window, cx| {
+        let is_middle = matches!(
+            event,
+            ClickEvent::Mouse(mouse) if mouse.down.button == MouseButton::Middle
+        );
+        let mods = event.modifiers();
+        let open_mode = crate::links::link_open_mode(
+            is_middle,
+            mods.control,
+            mods.platform,
+            cfg!(target_os = "macos"),
+        );
+        let _ = click_app.update(cx, |this, cx| {
+            this.handle_message_link_click(url.as_ref(), open_mode, window, cx);
+        });
+    });
+    if let Some(bridge) = bridge {
+        let hover_app = app_weak.clone();
+        text_view.link_tooltip(move |url, window, cx| {
+            crate::links::create_link_hover_tooltip(
+                url.clone(),
+                hover_app.clone(),
+                bridge.clone(),
+                window,
+                cx,
+            )
+        })
+    } else {
+        text_view
+    }
+}
+
+fn render_message_attachments(
+    attachments: &[MessageAttachment],
+    app_ref: Option<&LoginApp>,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
     div()
         .v_flex()
         .w_full()
@@ -1814,13 +1898,16 @@ fn render_message_attachments(attachments: &[MessageAttachment], cx: &App) -> im
                                             .min_w_0()
                                             .text_xs()
                                             .text_color(cx.theme().foreground)
-                                            .child(
+                                            .child(attach_message_link_handlers(
                                                 TextView::markdown(
                                                     SharedString::from(format!("att-md-{idx}")),
                                                     body,
                                                 )
                                                 .selectable(true),
-                                            ),
+                                                app_ref,
+                                                app_weak,
+                                                cx,
+                                            )),
                                     )
                                 })
                                 .when(!att.fields.is_empty(), |this| {
@@ -2249,6 +2336,7 @@ fn render_post_message_body(
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
     highlight_keys: &[crate::keywords::KeywordPattern],
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
@@ -2264,11 +2352,16 @@ fn render_post_message_body(
     let text_hash = hasher.finish();
 
     let body_element: AnyElement = match projection.mode {
-        PostBodyRenderMode::Markdown => TextView::markdown(
-            SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
-            projection.text,
+        PostBodyRenderMode::Markdown => attach_message_link_handlers(
+            TextView::markdown(
+                SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
+                projection.text,
+            )
+            .selectable(true),
+            app_ref,
+            app_weak,
+            cx,
         )
-        .selectable(true)
         .into_any_element(),
         PostBodyRenderMode::PlainText => {
             let mut plain = SelectableText::new(
@@ -2702,6 +2795,7 @@ fn attach_author_and_badges(
 
 struct PostRowUiState {
     hovered: bool,
+    focused: bool,
     overlay_kind: Option<PostOverlayKind>,
     saved: bool,
     quick_emojis: Vec<String>,
@@ -2713,6 +2807,10 @@ struct PostRowUiState {
 
 fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiState {
     let hovered = app.hovered_post_key.as_deref() == Some(row_key);
+    let focused = app
+        .highlighted_post_id
+        .as_ref()
+        .is_some_and(|(id, _)| id == post_id);
     let overlay_kind = app
         .post_overlay
         .as_ref()
@@ -2724,6 +2822,7 @@ fn post_row_ui_state(app: &LoginApp, row_key: &str, post_id: &str) -> PostRowUiS
     let advanced = app.advanced_settings();
     PostRowUiState {
         hovered,
+        focused,
         overlay_kind,
         saved,
         quick_emojis,
@@ -2795,6 +2894,7 @@ fn render_post_row_element(
             .map(|entity| post_row_ui_state(entity.read(cx), row_key, post_id))
             .unwrap_or_else(|| PostRowUiState {
                 hovered: false,
+                focused: false,
                 overlay_kind: None,
                 saved: false,
                 quick_emojis: vec!["+1".into(), "birthday".into(), "tada".into()],
@@ -2847,7 +2947,10 @@ fn render_post_row_element(
                 .pb(if is_last { px(20.) } else { px(4.) })
                 .gap_3()
         })
-        .when(show_hover_bar, |this| {
+        .when(ui_state.focused, |this| {
+            this.bg(cx.theme().primary.opacity(0.12))
+        })
+        .when(show_hover_bar && !ui_state.focused, |this| {
             this.bg(cx.theme().secondary.opacity(0.45))
         })
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
@@ -3049,6 +3152,7 @@ fn render_post_row_element(
                                 enable_formatting,
                                 render_emoticons_as_emoji,
                                 &highlight_keys,
+                                app_ref,
                                 app_weak.as_ref(),
                                 cx,
                             ))
@@ -3061,10 +3165,15 @@ fn render_post_row_element(
                             )
                         })
                         .when(!files.is_empty(), |this| {
-                            this.child(render_file_chips(files, app_weak.as_ref(), cx))
+                            this.child(render_file_chips(files, app_ref, app_weak.as_ref(), cx))
                         })
                         .when(!attachments.is_empty(), |this| {
-                            this.child(render_message_attachments(attachments, cx))
+                            this.child(render_message_attachments(
+                                attachments,
+                                app_ref,
+                                app_weak.as_ref(),
+                                cx,
+                            ))
                         })
                         .when(!reactions.is_empty(), |this| {
                             this.child(render_reactions(
@@ -3495,8 +3604,10 @@ fn render_thread_panel(
         if post.delete_at > 0 && idx > 0 {
             continue;
         }
-        let (author_name, author_initials, author_is_bot) =
-            resolve_post_author(post, &app.users_by_id, name_format);
+        let (author_name, author_initials, author_is_bot) = match app.active_cache() {
+            Some(cache) => resolve_post_author(post, &cache.users_by_id, name_format),
+            None => ("Unknown User".to_string(), "?".to_string(), false),
+        };
         let timestamp = format_post_time(post.create_at, tz, military_time);
         let short_timestamp = timestamp
             .split_whitespace()
@@ -3515,7 +3626,9 @@ fn render_thread_panel(
         let is_deleted = post.delete_at > 0;
 
         let thread_post_id = format!("thread-{}", post.id);
-        let is_expanded = app.expanded_post_ids.contains(&thread_post_id);
+        let is_expanded = app
+            .active_cache()
+            .is_some_and(|c| c.expanded_post_ids.contains(&thread_post_id));
         let author_avatar = app.avatar_image(&post.user_id);
         let author_status = resolve_post_author_status(
             &post.user_id,
@@ -3629,18 +3742,47 @@ fn render_thread_panel(
                 )
                 .child(
                     div()
-                        .id("close-thread-btn")
-                        .flex()
+                        .h_flex()
                         .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().secondary_hover))
-                        .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_thread(cx);
-                        })),
+                        .gap_1()
+                        .child({
+                            let at_limit = app.server_runtime.is_view_limit_reached();
+                            let icon_color = if at_limit {
+                                cx.theme().muted_foreground.opacity(0.45)
+                            } else {
+                                cx.theme().muted_foreground
+                            };
+                            Button::new("popout-thread-btn")
+                                .xsmall()
+                                .ghost()
+                                .tooltip(if at_limit {
+                                    SharedString::from(crate::servers::format_view_limit_message(
+                                        app.server_runtime.view_limit(),
+                                    ))
+                                } else {
+                                    SharedString::from("Pop Out")
+                                })
+                                .disabled(at_limit)
+                                .child(icon(AssetIconName::ExternalLink, 14., icon_color, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pop_out_active_thread(window, cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .id("close-thread-btn")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_thread(cx);
+                                })),
+                        ),
                 ),
         )
         .child(
@@ -3777,7 +3919,8 @@ pub fn render_chat_session(
     };
 
     let channel_id = item.channel.id.clone();
-    let cache = app.chat_caches.get(&channel_id);
+    let active_cache = app.active_cache();
+    let cache = active_cache.and_then(|c| c.chat_caches.get(&channel_id));
     let is_initial_loading = cache.is_none_or(|c| c.is_loading && !c.has_loaded_once);
     let empty_error = cache
         .filter(|c| c.chronological_ids.is_empty())
@@ -3786,7 +3929,9 @@ pub fn render_chat_session(
         .filter(|c| !c.chronological_ids.is_empty())
         .and_then(|c| c.error.clone());
 
-    let timeline = app.active_timeline.clone();
+    let timeline = active_cache
+        .map(|c| c.active_timeline.clone())
+        .unwrap_or_else(|| Arc::new(Vec::new()));
     let row_count = timeline.len();
     let display = app.display_settings();
     let crt_enabled = display.collapsed_reply_threads;
@@ -3794,7 +3939,9 @@ pub fn render_chat_session(
     let is_scrolled_up = app.message_scroller.read(cx).is_scrolled_up();
     let app_weak = cx.entity().downgrade();
     let scroller_ch_id = channel_id.clone();
-    let expanded_post_ids = app.expanded_post_ids.clone();
+    let expanded_post_ids = active_cache
+        .map(|c| c.expanded_post_ids.clone())
+        .unwrap_or_default();
     let highlight_keys: Arc<[crate::keywords::KeywordPattern]> = app
         .session
         .as_ref()
@@ -3986,7 +4133,7 @@ pub fn render_chat_session(
                 this.child(crate::search::render_search_panel(app, session, cx))
             }
             crate::search::RhsMode::Thread => {
-                if let Some(thread) = app.active_thread.as_ref() {
+                if let Some(thread) = app.active_cache().and_then(|c| c.active_thread.as_ref()) {
                     let thread_channel_title = if thread.channel_id == channel_id {
                         item.display_name.clone()
                     } else {

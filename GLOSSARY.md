@@ -26,6 +26,28 @@ _Avoid_: Server config, server details, remote metadata
 The multi-server coordinator that owns configured **Servers**, active and background connections, unread synchronization, and switching state behind a single interface.
 _Avoid_: Server manager, background runtime, workspace manager
 
+### Tabs & Popout Windows
+
+**View**:
+A logical display surface belonging to a **Server** — either a **Tab** inside the main window or a **Popout Window** — counted toward the global view limit.
+_Avoid_: WebView, WebContentsView, pane, panel
+
+**Tab**:
+An independent navigation **View** inside a **Server** that maintains its own active **Team**, selected channel, and **Right-Hand Sidebar** state while sharing the **Server**'s session.
+_Avoid_: Channel tab, view tab, browser tab
+
+**Primary Tab**:
+The default **Tab** that every **Server** keeps open; a **Server** always has exactly one.
+_Avoid_: Main tab, root tab, default view
+
+**Tab Bar**:
+The strip inside the top title bar showing the active **Server**'s **Tabs** and the control to open a new **Tab**.
+_Avoid_: Tab strip, workspace tabs
+
+**Popout Window**:
+A separate native window hosting a focused **View** from a **Server**, kept live-synced with the main window.
+_Avoid_: Detached window, secondary window, floating window
+
 ### Settings
 
 **User Settings**:

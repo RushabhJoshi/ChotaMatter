@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, button::Button, input::Input, label::Label,
+    ActiveTheme as _, Sizable as _, StyledExt as _,
+    button::Button,
+    input::Input,
+    label::Label,
+    menu::{ContextMenuExt as _, PopupMenuItem},
     scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -335,9 +339,13 @@ fn render_channel_row(
     app: &LoginApp,
     item: &SidebarChannelItem,
     is_selected: bool,
+    is_view_limit_reached: bool,
     cx: &mut Context<LoginApp>,
 ) -> impl IntoElement {
     let channel_id = item.channel.id.clone();
+    let channel_id_mid = item.channel.id.clone();
+    let channel_id_menu = item.channel.id.clone();
+    let app_entity = cx.entity().downgrade();
     let text_color: Hsla = if is_selected || item.is_unread {
         rgb(SIDEBAR_TEXT_BRIGHT).into()
     } else if item.is_muted {
@@ -441,6 +449,36 @@ fn render_channel_row(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.select_channel(channel_id.clone(), cx);
         }))
+        .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            if event.is_middle_click() {
+                cx.stop_propagation();
+                this.open_channel_in_new_tab(channel_id_mid.clone(), window, cx);
+            }
+        }))
+        .context_menu(move |menu, _window, _cx| {
+            let app_tab = app_entity.clone();
+            let app_win = app_entity.clone();
+            let ch_tab = channel_id_menu.clone();
+            let ch_win = channel_id_menu.clone();
+            menu.item(
+                PopupMenuItem::new("Open in New Tab")
+                    .disabled(is_view_limit_reached)
+                    .on_click(move |_, window, cx| {
+                        let _ = app_tab.update(cx, |this, cx| {
+                            this.open_channel_in_new_tab(ch_tab.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Open in New Window")
+                    .disabled(is_view_limit_reached)
+                    .on_click(move |_, window, cx| {
+                        let _ = app_win.update(cx, |this, cx| {
+                            this.open_channel_in_new_window(ch_win.clone(), window, cx);
+                        });
+                    }),
+            )
+        })
 }
 
 pub(crate) struct CollapsedSectionProjection<'a> {
@@ -528,10 +566,14 @@ fn render_section(
         collapse_category_with_unreads,
     );
 
+    let is_view_limit_reached = app.server_runtime.is_view_limit_reached();
     let mut channel_rows: Vec<AnyElement> = Vec::with_capacity(projection.visible_items.len());
     for item in &projection.visible_items {
         let is_selected = selected_channel_id == Some(item.channel.id.as_str());
-        channel_rows.push(render_channel_row(app, item, is_selected, cx).into_any_element());
+        channel_rows.push(
+            render_channel_row(app, item, is_selected, is_view_limit_reached, cx)
+                .into_any_element(),
+        );
     }
 
     div()

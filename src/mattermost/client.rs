@@ -184,6 +184,34 @@ impl MattermostClient {
         })
     }
 
+    /// Probes `GET /api/v4/system/ping`, preserving structured `TransportError` / `TlsFailureKind`.
+    pub fn ping(&self, base_url: &str) -> Result<(), MattermostError> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err(MattermostError::InvalidInput(
+                "Server URL is required.".to_string(),
+            ));
+        }
+
+        let response = self.transport.send(HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("{base}/api/v4/system/ping"),
+            headers: vec![("Accept".to_string(), "application/json".to_string())],
+            body: None,
+            timeout: Some(PROBE_TIMEOUT),
+            max_response_bytes: Some(DEFAULT_JSON_MAX_BYTES),
+        })?;
+
+        let value: serde_json::Value =
+            parse_json_response(response, "Server ping failed with HTTP")?;
+        if !value.is_object() {
+            return Err(MattermostError::Decode(
+                "Unexpected server ping response.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn probe_get(&self, url: &str) -> Result<String, crate::servers::ProbeError> {
         let response = self
             .transport
@@ -561,6 +589,21 @@ fn parse_json_response<T: DeserializeOwned>(
             Err(MattermostError::HttpStatus { status, message })
         }
     }
+}
+
+pub(crate) fn validate_path_segment(label: &str, segment: &str) -> Result<(), MattermostError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return Err(MattermostError::InvalidInput(format!(
+            "Invalid {label} path segment."
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
