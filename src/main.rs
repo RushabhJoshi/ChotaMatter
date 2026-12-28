@@ -157,6 +157,7 @@ pub(crate) struct LoginApp {
     pub(crate) server_runtime: servers::ServerRuntime,
     ws_handles: HashMap<servers::ServerId, websocket::WebSocketClientHandle>,
     pub(crate) server_switcher: servers::ServerSwitcherState,
+    pub(crate) tab_drag: Option<servers::TabDragState>,
     pub(crate) add_server_form: servers::AddServerFormState,
     pub(crate) add_server_url_input: Entity<InputState>,
     pub(crate) add_server_name_input: Entity<InputState>,
@@ -521,6 +522,7 @@ impl LoginApp {
             ),
             ws_handles: HashMap::new(),
             server_switcher: servers::ServerSwitcherState::default(),
+            tab_drag: None,
             add_server_form: servers::AddServerFormState::default(),
             add_server_url_input,
             add_server_name_input,
@@ -5147,47 +5149,55 @@ impl LoginApp {
         self.switch_to_server(server_id, window, cx);
     }
 
-    fn current_tab_context(&self) -> servers::TabContext {
-        let team_name = self.active_team_id.as_deref().and_then(|tid| {
-            self.teams.iter().find(|t| t.id == tid).map(|t| {
-                if !t.display_name.trim().is_empty() {
-                    t.display_name.clone()
-                } else {
-                    t.name.clone()
-                }
-            })
-        });
-        let channel_name = self.selected_channel_id.as_deref().and_then(|ch_id| {
-            let ch = self
-                .sidebar_data
-                .as_ref()
-                .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
-                .or_else(|| self.channels_by_id.get(ch_id))?;
-            if ch.channel_type == "D"
-                && let Some(session) = self.session.as_ref()
-                && let Some(sidebar) = self.sidebar_data.as_ref()
-                && let Some(other_id) =
-                    mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)
-                && let Some(user) = sidebar.users_by_id.get(&other_id)
-            {
-                let name_format = self.display_settings().teammate_name_display;
-                let formatted = user.formatted_name(name_format.as_str());
-                if !formatted.is_empty() {
-                    return Some(if other_id == session.user.id {
-                        format!("{formatted} (you)")
-                    } else {
-                        formatted
-                    });
-                }
-            }
-            if !ch.display_name.trim().is_empty() {
-                Some(ch.display_name.clone())
-            } else if !ch.name.trim().is_empty() {
-                Some(ch.name.clone())
+    fn team_display_name_for_tab(&self, team_id: Option<&str>) -> Option<String> {
+        let tid = team_id?;
+        self.teams.iter().find(|t| t.id == tid).map(|t| {
+            if !t.display_name.trim().is_empty() {
+                t.display_name.clone()
             } else {
-                None
+                t.name.clone()
             }
-        });
+        })
+    }
+
+    fn channel_display_name_for_tab(&self, ch_id: &str) -> Option<String> {
+        let ch = self
+            .sidebar_data
+            .as_ref()
+            .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
+            .or_else(|| self.channels_by_id.get(ch_id))?;
+        if ch.channel_type == "D"
+            && let Some(session) = self.session.as_ref()
+            && let Some(sidebar) = self.sidebar_data.as_ref()
+            && let Some(other_id) =
+                mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)
+            && let Some(user) = sidebar.users_by_id.get(&other_id)
+        {
+            let name_format = self.display_settings().teammate_name_display;
+            let formatted = user.formatted_name(name_format.as_str());
+            if !formatted.is_empty() {
+                return Some(if other_id == session.user.id {
+                    format!("{formatted} (you)")
+                } else {
+                    formatted
+                });
+            }
+        }
+        if !ch.display_name.trim().is_empty() {
+            Some(ch.display_name.clone())
+        } else if !ch.name.trim().is_empty() {
+            Some(ch.name.clone())
+        } else {
+            None
+        }
+    }
+
+    fn current_tab_context(&self) -> servers::TabContext {
+        let team_name = self.team_display_name_for_tab(self.active_team_id.as_deref());
+        let channel_name = self
+            .selected_channel_id
+            .as_deref()
+            .and_then(|ch_id| self.channel_display_name_for_tab(ch_id));
         servers::TabContext {
             team_id: self.active_team_id.clone(),
             team_name,
@@ -5242,6 +5252,113 @@ impl LoginApp {
                 self.show_toast(err.to_string(), true, cx);
             }
         }
+    }
+
+    pub(crate) fn open_channel_in_new_tab(
+        &mut self,
+        channel_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        let target = servers::TabContext {
+            team_id: self.active_team_id.clone(),
+            team_name: self.team_display_name_for_tab(self.active_team_id.as_deref()),
+            channel_name: self.channel_display_name_for_tab(&channel_id),
+            channel_id: Some(channel_id),
+            active_thread_root_id: None,
+            rhs_mode: search::RhsMode::Closed,
+        };
+        match self
+            .server_runtime
+            .open_channel_in_new_tab(&server_id, target, Some(leaving))
+        {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn reorder_tab_by_id(
+        &mut self,
+        dragged_id: &servers::ViewId,
+        target_id: &servers::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .move_tab(&server_id, dragged_id, target_id, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn copy_tab_link(&mut self, view_id: servers::ViewId, cx: &mut Context<Self>) {
+        let (Some(server_id), Some(session)) = (
+            self.server_runtime.active_server_id(),
+            self.session.as_ref(),
+        ) else {
+            return;
+        };
+        let Some(tab) = self
+            .server_runtime
+            .tab_bar_snapshot(&server_id)
+            .and_then(|snap| snap.tabs.into_iter().find(|t| t.id == view_id))
+        else {
+            return;
+        };
+        let team_slug = tab
+            .team_id
+            .as_deref()
+            .and_then(|tid| self.teams.iter().find(|t| t.id == tid))
+            .map(|t| t.name.as_str());
+        let channel = tab.channel_id.as_deref().and_then(|ch_id| {
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
+                .or_else(|| self.channels_by_id.get(ch_id))
+        });
+        let dm_username = channel.and_then(|ch| {
+            if ch.channel_type != "D" {
+                return None;
+            }
+            let other_id = mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)?;
+            self.sidebar_data
+                .as_ref()
+                .and_then(|s| s.users_by_id.get(&other_id))
+                .or_else(|| self.users_by_id.get(&other_id))
+                .map(|u| u.username.as_str())
+        });
+        let link = servers::format_tab_link(
+            &session.server_url,
+            team_slug,
+            channel.map(|c| c.name.as_str()),
+            channel.map(|c| c.channel_type.as_str()),
+            dm_username,
+            tab.active_thread_root_id.as_deref(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.show_toast("Link copied to clipboard", false, cx);
     }
 
     pub(crate) fn switch_to_tab(
