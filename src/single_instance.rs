@@ -79,6 +79,7 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
+    #[cfg(test)]
     pub fn socket_path(&self) -> Option<&Path> {
         self.endpoint.socket_path()
     }

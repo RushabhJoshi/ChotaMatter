@@ -17,10 +17,10 @@ use crate::LoginApp;
 use crate::autostart::{
     self, AutoLaunchPort, AutostartUpdate, SystemAutoLaunch, is_dev_mode_blocked_now,
 };
-use crate::desktop::{DesktopLifecycle, DesktopSettings};
+use crate::desktop::{DesktopLifecycle, DesktopSettings, matches_primary_modifier};
 use crate::icons::icon;
-use crate::servers::ServerRuntime;
-use crate::zoom::{self, ZoomShortcut, rem};
+use crate::servers::{RuntimeEffects, ServerRuntime};
+use crate::zoom::{ZoomShortcut, rem};
 
 pub const TRAY_REQUIRED_NOTE: &str = "Requires System Tray";
 pub const TITLE_BAR_RESTART_NOTICE: &str = "Restart required for title bar change to take effect.";
@@ -39,12 +39,7 @@ pub fn is_desktop_settings_shortcut(
     if shift || alt {
         return false;
     }
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    primary && key == ","
+    matches_primary_modifier(control, platform, is_macos) && key == ","
 }
 
 /// Sans-I/O view-model state for the single-page **Desktop Settings** modal.
@@ -276,16 +271,15 @@ impl DesktopSettingsModalState {
         &mut self,
         requested: usize,
         runtime: &mut ServerRuntime,
-    ) -> Result<usize, String> {
+    ) -> Result<RuntimeEffects, String> {
         let floor = runtime.len().max(1);
         self.view_limit_floor = floor;
         let clamped = requested.max(floor);
         match runtime.set_view_limit(clamped) {
-            Ok(_) => {
-                let actual = runtime.view_limit();
-                self.view_limit_value = actual;
+            Ok(effects) => {
+                self.view_limit_value = runtime.view_limit();
                 self.view_limit_error = None;
-                Ok(actual)
+                Ok(effects)
             }
             Err(err) => {
                 let message = err.to_string();
@@ -423,9 +417,12 @@ impl LoginApp {
         } else {
             self.desktop_settings_modal.increment_view_limit_target()
         };
-        let _ = self
+        if let Ok(effects) = self
             .desktop_settings_modal
-            .apply_view_limit(target, &mut self.server_runtime);
+            .apply_view_limit(target, &mut self.server_runtime)
+        {
+            self.apply_runtime_effects(effects, None, cx);
+        }
         cx.notify();
     }
 
@@ -531,9 +528,8 @@ pub(crate) fn render_desktop_settings_modal(
     let view_limit_error = modal.view_limit_error.clone();
 
     let zoom_percent = app.desktop.zoom_percent();
-    let zoom_factor = app.desktop.zoom_factor() as f32;
-    let can_zoom_out = zoom_factor > zoom::ZOOM_MIN + f32::EPSILON;
-    let can_zoom_in = zoom_factor < zoom::ZOOM_MAX - f32::EPSILON;
+    let can_zoom_out = app.desktop.can_zoom_out();
+    let can_zoom_in = app.desktop.can_zoom_in();
     let can_zoom_reset = zoom_percent != 100;
 
     let settings_error = modal.settings_error.clone();
@@ -1220,7 +1216,7 @@ mod tests {
         assert!(modal.can_decrement_view_limit());
 
         // Attempting to set below server count clamps at 3.
-        assert_eq!(modal.apply_view_limit(1, &mut rt).expect("clamped"), 3);
+        modal.apply_view_limit(1, &mut rt).expect("clamped");
         assert_eq!(rt.view_limit(), 3);
         assert_eq!(modal.view_limit_value, 3);
         assert!(!modal.can_decrement_view_limit());
@@ -1228,7 +1224,7 @@ mod tests {
 
         // Stepping up persists to config.json alongside desktop settings.
         let inc = modal.increment_view_limit_target();
-        assert_eq!(modal.apply_view_limit(inc, &mut rt).expect("inc"), 4);
+        modal.apply_view_limit(inc, &mut rt).expect("inc");
         assert_eq!(rt.view_limit(), 4);
 
         let (reloaded, _) = ServerRuntime::open(

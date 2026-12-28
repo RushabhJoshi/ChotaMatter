@@ -8,11 +8,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Styled as _,
-    div, hsla, rems,
+    div, hsla,
 };
 
 use crate::LoginApp;
-use crate::desktop::DesktopSettings;
+use crate::desktop::{DesktopSettings, matches_primary_modifier};
+use crate::zoom::rem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosePlatform {
@@ -78,7 +79,7 @@ impl CloseDialogState {
 
 /// Returns `true` only when `hide_on_start` is enabled **and** a system tray icon is active,
 /// preventing startup from stranding the user with no visible window and no tray icon.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const fn should_hide_on_start(hide_on_start: bool, tray_active: bool) -> bool {
     hide_on_start && tray_active
 }
@@ -95,12 +96,7 @@ pub fn is_quit_shortcut(
     if shift || alt {
         return false;
     }
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    primary && key.eq_ignore_ascii_case("q")
+    matches_primary_modifier(control, platform, is_macos) && key.eq_ignore_ascii_case("q")
 }
 
 /// Matches the close-main-window shortcut (`Cmd+Shift+W` on macOS, `Ctrl+Shift+W` elsewhere).
@@ -115,12 +111,7 @@ pub fn is_close_main_window_shortcut(
     if alt || !shift {
         return false;
     }
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    primary && key.eq_ignore_ascii_case("w")
+    matches_primary_modifier(control, platform, is_macos) && key.eq_ignore_ascii_case("w")
 }
 
 /// Sans-I/O state machine governing **Main Window** close requests, explicit quit,
@@ -145,7 +136,7 @@ impl CloseLifecycleState {
         self.dialog.as_ref()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn will_app_quit(&self) -> bool {
         self.will_app_quit
     }
@@ -155,14 +146,8 @@ impl CloseLifecycleState {
         self.dialog = None;
     }
 
-    #[allow(dead_code)]
     pub const fn tray_active(&self) -> bool {
         self.tray_active
-    }
-
-    #[allow(dead_code)]
-    pub fn set_tray_active(&mut self, tray_active: bool) {
-        self.tray_active = tray_active;
     }
 
     pub fn set_dialog_checkbox(&mut self, checked: bool) {
@@ -297,9 +282,9 @@ pub(crate) fn render_close_dialog_modal(
             div()
                 .id("close-lifecycle-modal-card")
                 .v_flex()
-                .w(rems(25.))
-                .p(rems(1.5))
-                .gap(rems(1.))
+                .w(rem(400.))
+                .p(rem(24.))
+                .gap(rem(16.))
                 .rounded(cx.theme().radius_lg)
                 .border_1()
                 .border_color(border)
@@ -320,7 +305,7 @@ pub(crate) fn render_close_dialog_modal(
                             });
                         }),
                 )
-                .child(h_flex().justify_end().gap(rems(0.5)).map(|footer| {
+                .child(h_flex().justify_end().gap(rem(8.)).map(|footer| {
                     if is_confirm_close {
                         footer
                             .child(

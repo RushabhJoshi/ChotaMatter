@@ -17,7 +17,9 @@ use crate::chat::{
     ActiveThreadState, append_realtime_post_to_thread, apply_post_deleted_to_thread,
     apply_post_edited_to_thread, format_post_time, resolve_post_author,
 };
+use crate::close_lifecycle;
 use crate::composer::ComposerDraft;
+use crate::desktop_settings;
 use crate::icons::{icon, render_avatar_image};
 use crate::links;
 use crate::mattermost::{
@@ -29,6 +31,7 @@ use crate::search::{
 };
 use crate::servers::{PopoutTarget, ServerId, ViewId, parse_popout_shortcut};
 use crate::websocket::WebSocketEvent;
+use crate::window_bounds;
 use crate::zoom::{self, rem};
 
 const POPOUT_RHS_WIDTH: f32 = 360.0;
@@ -2569,6 +2572,19 @@ impl Render for PopoutWindowApp {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                if close_lifecycle::is_quit_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    let _ = this.main_app.update(cx, |app, cx| {
+                        app.quit_immediately(None, cx);
+                    });
+                    return;
+                }
                 if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
                     &ks.key,
                     ks.modifiers.control,
@@ -2583,9 +2599,41 @@ impl Render for PopoutWindowApp {
                     });
                     return;
                 }
+                if desktop_settings::is_desktop_settings_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    let main_app = this.main_app.clone();
+                    let main_handle = main_app.read(cx).main_window_handle;
+                    cx.defer(move |cx| {
+                        cx.activate(true);
+                        let _ = main_handle.update(cx, |_, main_window, _| {
+                            main_window.activate_window();
+                        });
+                        let _ = main_app.update(cx, |app, cx| {
+                            app.open_desktop_settings(cx);
+                        });
+                    });
+                    return;
+                }
                 if ks.key == "escape" && this.menu_open {
                     this.menu_open = false;
                     cx.notify();
+                    return;
+                }
+                if window_bounds::is_toggle_fullscreen_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    window.toggle_fullscreen();
                     return;
                 }
                 if parse_popout_shortcut(

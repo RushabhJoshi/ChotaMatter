@@ -10,7 +10,6 @@ use crate::desktop::DesktopLifecycle;
 
 pub const APP_NAME: &str = "ChotaMatter";
 
-#[allow(dead_code)]
 pub const DEV_MODE_SKIP_NOTICE: &str =
     "Autostart registration is skipped in debug builds unless --disableDevMode is passed.";
 
@@ -24,7 +23,6 @@ pub trait AutoLaunchPort: Send + Sync {
 
 /// Outcome of attempting to toggle login-item autostart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum AutostartUpdate {
     /// OS registration and `config.json` were updated to the returned state.
     Applied(bool),
@@ -33,7 +31,7 @@ pub enum AutostartUpdate {
 }
 
 impl AutostartUpdate {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn notice(self) -> Option<&'static str> {
         match self {
             Self::Applied(_) => None,
@@ -44,13 +42,11 @@ impl AutostartUpdate {
 
 /// Returns `true` when OS autostart registration must be skipped (debug builds unless
 /// `--disableDevMode` is explicitly passed).
-#[allow(dead_code)]
 pub const fn is_dev_mode_blocked(disable_dev_mode: bool, is_debug_build: bool) -> bool {
     is_debug_build && !disable_dev_mode
 }
 
 /// Returns `true` when OS autostart registration is blocked for the current build configuration.
-#[allow(dead_code)]
 pub const fn is_dev_mode_blocked_now(disable_dev_mode: bool) -> bool {
     is_dev_mode_blocked(disable_dev_mode, cfg!(debug_assertions))
 }
@@ -144,23 +140,6 @@ impl DesktopLifecycle {
         next.autostart = enabled;
         self.update_settings(next);
         Ok(enabled)
-    }
-
-    /// Startup alias for [`Self::refresh_autostart_status`]: syncs live OS state into memory
-    /// without mutating host OS login items.
-    pub fn sync_autostart_from_os(&mut self, port: &dyn AutoLaunchPort) -> Result<bool, String> {
-        self.refresh_autostart_status(port)
-    }
-
-    /// Updates OS autostart registration and persists `autostart` in `config.json` using the
-    /// current build's debug-build guard.
-    #[allow(dead_code)]
-    pub fn set_autostart(
-        &mut self,
-        enabled: bool,
-        port: &dyn AutoLaunchPort,
-    ) -> Result<AutostartUpdate, String> {
-        self.set_autostart_with_mode(enabled, port, cfg!(debug_assertions))
     }
 
     /// Updates OS autostart registration and persists `autostart` in `config.json`.
@@ -410,7 +389,7 @@ mod tests {
         let fake = InMemoryAutoLaunch::new(true);
 
         let initial = lifecycle
-            .sync_autostart_from_os(&fake)
+            .refresh_autostart_status(&fake)
             .expect("initial sync");
         assert!(initial);
         assert!(lifecycle.settings().autostart);

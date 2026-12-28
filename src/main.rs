@@ -209,7 +209,7 @@ pub(crate) struct LoginApp {
     highlight_seq: u64,
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
-    main_window_handle: AnyWindowHandle,
+    pub(crate) main_window_handle: AnyWindowHandle,
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
     pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
     pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
@@ -1418,7 +1418,7 @@ impl LoginApp {
             .is_none_or(|snap| snap.tabs.len() <= 1)
     }
 
-    fn quit_immediately(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+    pub(crate) fn quit_immediately(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
         self.close_lifecycle.mark_will_quit();
         self.record_and_flush_window_bounds(window);
         self.close_all_popouts_and_quit(cx);
@@ -1862,7 +1862,7 @@ impl LoginApp {
             .and_then(|c| c.active_thread.as_ref().map(|t| t.root_post_id.clone()))
     }
 
-    fn apply_runtime_effects(
+    pub(crate) fn apply_runtime_effects(
         &mut self,
         effects: servers::RuntimeEffects,
         mut window: Option<&mut Window>,
@@ -10746,16 +10746,6 @@ fn main() {
     if let Some(warning) = desktop_warning {
         eprintln!("Warning: failed to load desktop settings: {warning}");
     }
-    match autostart::SystemAutoLaunch::for_current_exe() {
-        Ok(auto_launch) => {
-            if let Err(warning) = desktop_lifecycle.sync_autostart_from_os(&auto_launch) {
-                eprintln!("Warning: failed to query autostart status: {warning}");
-            }
-        }
-        Err(warning) => {
-            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
-        }
-    }
 
     let mut instance_rx = None;
     let instance_guard = if let Some(dir) = desktop_lifecycle.data_dir() {
@@ -10777,6 +10767,17 @@ fn main() {
         None
     };
 
+    match autostart::SystemAutoLaunch::for_current_exe() {
+        Ok(auto_launch) => {
+            if let Err(warning) = desktop_lifecycle.refresh_autostart_status(&auto_launch) {
+                eprintln!("Warning: failed to query autostart status: {warning}");
+            }
+        }
+        Err(warning) => {
+            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
+        }
+    }
+
     let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
     let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
 
@@ -10797,14 +10798,6 @@ fn main() {
     let main_window_slot_for_run = std::rc::Rc::clone(&main_window_slot);
     app.run(move |cx| {
         init(cx);
-
-        let guard_for_quit = std::sync::Arc::clone(&guard_for_quit);
-        cx.on_app_quit(move |_| {
-            let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
-            drop(guard);
-            async {}
-        })
-        .detach();
 
         let displays = display_rects(cx);
         let saved_bounds = desktop_lifecycle.bounds_info_path().and_then(|path| {
@@ -10901,11 +10894,22 @@ fn main() {
                         });
                     });
                 }
-                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx))
+                let app =
+                    cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx));
+                // Register after LoginApp::new so LoginApp's FIFO on_app_quit bounds flush runs
+                // before the single-instance lock and socket are released.
+                cx.on_app_quit(move |_| {
+                    let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+                    drop(guard);
+                    async {}
+                })
+                .detach();
+                app
             },
         )
         .detach_and_log_err(cx);
     });
+    drop(instance_guard_slot);
 }
 
 fn apply_status_change(

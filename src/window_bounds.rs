@@ -287,6 +287,7 @@ impl MainWindowBoundsTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn last_windowed_bounds(&self) -> SavedWindowBounds {
         self.last_windowed_bounds
     }
