@@ -167,6 +167,57 @@ pub fn format_view_limit_message(limit: usize) -> String {
     format!("View limit reached ({limit} across all servers). Close a tab to open another.")
 }
 
+pub fn format_tab_link(
+    server_url: &str,
+    team_slug: Option<&str>,
+    channel_name: Option<&str>,
+    channel_type: Option<&str>,
+    dm_username: Option<&str>,
+    thread_root_id: Option<&str>,
+) -> String {
+    let base = server_url.trim().trim_end_matches('/');
+    let team = team_slug.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(root_id) = thread_root_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::mattermost::post_permalink(base, team.unwrap_or(""), root_id);
+    }
+
+    let Some(team) = team else {
+        return base.to_string();
+    };
+
+    if let Some(ch_name) = channel_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return match channel_type {
+            Some("D") => {
+                if let Some(username) = dm_username
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_start_matches('@'))
+                {
+                    format!("{base}/{team}/messages/@{username}")
+                } else {
+                    format!("{base}/{team}/messages/{ch_name}")
+                }
+            }
+            Some("G") => format!("{base}/{team}/messages/{ch_name}"),
+            _ => format!("{base}/{team}/channels/{ch_name}"),
+        };
+    }
+
+    format!("{base}/{team}")
+}
+
+pub fn clamp_tab_drag_x(
+    cursor_x: f32,
+    bar_origin_x: f32,
+    bar_width: f32,
+    grab_offset_x: f32,
+    pill_width: f32,
+) -> f32 {
+    let max_x = (bar_width - pill_width).max(0.0);
+    (cursor_x - bar_origin_x - grab_offset_x).clamp(0.0, max_x)
+}
+
 pub fn disambiguate_tab_title(
     tab: &TabState,
     server_tabs: &[&TabState],
