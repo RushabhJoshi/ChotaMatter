@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::LoginApp;
-use crate::desktop::{DesktopSettings, matches_primary_modifier};
+use crate::desktop::DesktopSettings;
 use crate::zoom::rem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,36 +82,6 @@ impl CloseDialogState {
 #[cfg(test)]
 pub const fn should_hide_on_start(hide_on_start: bool, tray_active: bool) -> bool {
     hide_on_start && tray_active
-}
-
-/// Matches the unconditional app-quit shortcut (`Cmd+Q` on macOS, `Ctrl+Q` elsewhere).
-pub fn is_quit_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> bool {
-    if shift || alt {
-        return false;
-    }
-    matches_primary_modifier(control, platform, is_macos) && key.eq_ignore_ascii_case("q")
-}
-
-/// Matches the close-main-window shortcut (`Cmd+Shift+W` on macOS, `Ctrl+Shift+W` elsewhere).
-pub fn is_close_main_window_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> bool {
-    if alt || !shift {
-        return false;
-    }
-    matches_primary_modifier(control, platform, is_macos) && key.eq_ignore_ascii_case("w")
 }
 
 /// Sans-I/O state machine governing **Main Window** close requests, explicit quit,
@@ -555,34 +525,6 @@ mod tests {
         assert!(!should_hide_on_start(false, true));
         assert!(!should_hide_on_start(true, false));
         assert!(should_hide_on_start(true, true));
-    }
-
-    #[test]
-    fn quit_and_close_main_window_shortcuts_match_platform_conventions() {
-        // CmdOrCtrl+Q
-        assert!(is_quit_shortcut("q", true, false, false, false, false));
-        assert!(is_quit_shortcut("Q", true, false, false, false, false));
-        assert!(!is_quit_shortcut("q", false, false, false, true, false));
-        assert!(!is_quit_shortcut("q", true, true, false, false, false));
-        assert!(!is_quit_shortcut("q", true, false, true, false, false));
-
-        assert!(is_quit_shortcut("q", false, false, false, true, true));
-        assert!(!is_quit_shortcut("q", true, false, false, false, true));
-        assert!(!is_quit_shortcut("w", true, false, false, false, false));
-
-        // CmdOrCtrl+Shift+W
-        assert!(is_close_main_window_shortcut(
-            "w", true, true, false, false, false
-        ));
-        assert!(is_close_main_window_shortcut(
-            "W", false, true, false, true, true
-        ));
-        assert!(!is_close_main_window_shortcut(
-            "w", true, false, false, false, false
-        ));
-        assert!(!is_close_main_window_shortcut(
-            "w", true, true, true, false, false
-        ));
     }
 
     #[test]

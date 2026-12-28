@@ -3,9 +3,7 @@ use gpui_kit::{
     LayoutId, Pixels, Rems, Window, px, rems,
 };
 
-use crate::desktop::{
-    DEFAULT_ZOOM_FACTOR, DesktopLifecycle, clamp_zoom_factor, matches_primary_modifier,
-};
+use crate::desktop::{DEFAULT_ZOOM_FACTOR, DesktopLifecycle, clamp_zoom_factor};
 
 pub const BASE_REM_PX: f32 = 16.0;
 #[cfg(test)]
@@ -51,32 +49,6 @@ pub enum ZoomShortcut {
     ZoomIn,
     ZoomOut,
     Reset,
-}
-
-/// Parses app-wide content zoom shortcuts (`CmdOrCtrl+0`, `CmdOrCtrl+=/Shift+=/Plus`,
-/// `CmdOrCtrl+-/Shift+-/_`).
-///
-/// Requires the platform primary modifier (`Cmd` on macOS, `Ctrl` elsewhere) and rejects `Alt`
-/// so ordinary typing and non-zoom chords are never swallowed.
-pub fn parse_zoom_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> Option<ZoomShortcut> {
-    if alt || !matches_primary_modifier(control, platform, is_macos) {
-        return None;
-    }
-
-    match key {
-        "0" if !shift => Some(ZoomShortcut::Reset),
-        "=" | "+" => Some(ZoomShortcut::ZoomIn),
-        k if k.eq_ignore_ascii_case("plus") => Some(ZoomShortcut::ZoomIn),
-        "-" | "_" => Some(ZoomShortcut::ZoomOut),
-        _ => None,
-    }
 }
 
 impl DesktopLifecycle {
@@ -328,108 +300,5 @@ mod tests {
         assert_eq!(after_reset.zoom_factor(), 1.0);
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn parse_zoom_shortcut_handles_macos_windows_linux_and_ignores_plain_typing() {
-        // Non-macOS (Ctrl)
-        assert_eq!(
-            parse_zoom_shortcut("0", true, false, false, false, false),
-            Some(ZoomShortcut::Reset)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("=", true, false, false, false, false),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("=", true, true, false, false, false),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("+", true, false, false, false, false),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("+", true, true, false, false, false),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("Plus", true, false, false, false, false),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("-", true, false, false, false, false),
-            Some(ZoomShortcut::ZoomOut)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("-", true, true, false, false, false),
-            Some(ZoomShortcut::ZoomOut)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("_", true, true, false, false, false),
-            Some(ZoomShortcut::ZoomOut)
-        );
-
-        // macOS (Cmd / platform)
-        assert_eq!(
-            parse_zoom_shortcut("0", false, false, false, true, true),
-            Some(ZoomShortcut::Reset)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("=", false, true, false, true, true),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("plus", false, false, false, true, true),
-            Some(ZoomShortcut::ZoomIn)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("-", false, false, false, true, true),
-            Some(ZoomShortcut::ZoomOut)
-        );
-        assert_eq!(
-            parse_zoom_shortcut("-", false, true, false, true, true),
-            Some(ZoomShortcut::ZoomOut)
-        );
-
-        // Wrong primary modifier for platform
-        assert_eq!(
-            parse_zoom_shortcut("=", true, false, false, false, true),
-            None
-        );
-        assert_eq!(
-            parse_zoom_shortcut("=", false, false, false, true, false),
-            None
-        );
-
-        // Plain typing (no primary modifier) must never be swallowed
-        for key in ["0", "=", "+", "plus", "-", "_"] {
-            assert_eq!(
-                parse_zoom_shortcut(key, false, false, false, false, false),
-                None
-            );
-            assert_eq!(
-                parse_zoom_shortcut(key, false, true, false, false, true),
-                None
-            );
-        }
-
-        // Alt, Ctrl+Shift+0, both Ctrl+Cmd, and unrelated keys rejected
-        assert_eq!(
-            parse_zoom_shortcut("=", true, false, true, false, false),
-            None
-        );
-        assert_eq!(
-            parse_zoom_shortcut("0", true, true, false, false, false),
-            None
-        );
-        assert_eq!(
-            parse_zoom_shortcut("=", true, false, false, true, false),
-            None
-        );
-        assert_eq!(
-            parse_zoom_shortcut("k", true, false, false, false, false),
-            None
-        );
     }
 }

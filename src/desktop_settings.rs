@@ -17,7 +17,7 @@ use crate::LoginApp;
 use crate::autostart::{
     self, AutoLaunchPort, AutostartUpdate, SystemAutoLaunch, is_dev_mode_blocked_now,
 };
-use crate::desktop::{DesktopLifecycle, DesktopSettings, matches_primary_modifier};
+use crate::desktop::{DesktopLifecycle, DesktopSettings};
 use crate::icons::icon;
 use crate::servers::{RuntimeEffects, ServerRuntime};
 use crate::zoom::{ZoomShortcut, rem};
@@ -26,21 +26,6 @@ pub const TRAY_REQUIRED_NOTE: &str = "Requires System Tray";
 pub const TITLE_BAR_RESTART_NOTICE: &str = "Restart required for title bar change to take effect.";
 pub const VIEW_LIMIT_DESCRIPTION: &str =
     "Maximum number of open tabs and popout windows across all servers.";
-
-/// Matches the **Desktop Settings** shortcut (`Cmd+,` on macOS, `Ctrl+,` elsewhere).
-pub fn is_desktop_settings_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> bool {
-    if shift || alt {
-        return false;
-    }
-    matches_primary_modifier(control, platform, is_macos) && key == ","
-}
 
 /// Sans-I/O view-model state for the single-page **Desktop Settings** modal.
 ///
@@ -975,49 +960,6 @@ mod tests {
             .expect("add server");
         }
         rt
-    }
-
-    #[test]
-    fn desktop_settings_shortcut_matches_cmd_or_ctrl_comma_only() {
-        // Non-macOS (Ctrl+,)
-        assert!(is_desktop_settings_shortcut(
-            ",", true, false, false, false, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", false, false, false, true, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", true, true, false, false, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", true, false, true, false, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", true, false, false, true, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", false, false, false, false, false
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ".", true, false, false, false, false
-        ));
-
-        // macOS (Cmd+,)
-        assert!(is_desktop_settings_shortcut(
-            ",", false, false, false, true, true
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", true, false, false, false, true
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", false, true, false, true, true
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", false, false, true, true, true
-        ));
-        assert!(!is_desktop_settings_shortcut(
-            ",", true, false, false, true, true
-        ));
     }
 
     #[test]

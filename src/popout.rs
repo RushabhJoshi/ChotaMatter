@@ -17,9 +17,7 @@ use crate::chat::{
     ActiveThreadState, append_realtime_post_to_thread, apply_post_deleted_to_thread,
     apply_post_edited_to_thread, format_post_time, resolve_post_author,
 };
-use crate::close_lifecycle;
 use crate::composer::ComposerDraft;
-use crate::desktop_settings;
 use crate::icons::{WindowControlSide, icon, icon_px, render_avatar_image, render_window_controls};
 use crate::links;
 use crate::mattermost::{
@@ -29,9 +27,11 @@ use crate::search::{
     RhsMode, SearchResultItem, apply_posted_to_rhs_list, build_recent_mentions_query,
     time_zone_offset_seconds,
 };
-use crate::servers::{PopoutTarget, ServerId, ViewId, parse_popout_shortcut};
+use crate::servers::{PopoutTarget, ServerId, ViewId};
+use crate::shortcuts::{
+    KeyAction, KeyDispatchContext, KeyInput, PopoutWindowKeyContext, resolve_key,
+};
 use crate::websocket::WebSocketEvent;
-use crate::window_bounds;
 use crate::zoom::{self, rem};
 
 const POPOUT_RHS_WIDTH: f32 = 360.0;
@@ -2596,82 +2596,56 @@ impl Render for PopoutWindowApp {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let ks = &event.keystroke;
-                if close_lifecycle::is_quit_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    let _ = this.main_app.update(cx, |app, cx| {
-                        app.quit_immediately(None, cx);
-                    });
+                let ctx = KeyDispatchContext::Popout(PopoutWindowKeyContext {
+                    menu_open: this.menu_open,
+                    inline_rhs_open: this.inline_rhs_mode != RhsMode::Closed,
+                });
+                let Some(action) = resolve_key(&KeyInput::from_gpui(&event.keystroke), ctx) else {
                     return;
-                }
-                if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    let active_handle = window.window_handle();
-                    let _ = this.main_app.update(cx, |app, cx| {
-                        app.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
-                    });
-                    return;
-                }
-                if desktop_settings::is_desktop_settings_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    let main_app = this.main_app.clone();
-                    let main_handle = main_app.read(cx).main_window_handle;
-                    cx.defer(move |cx| {
-                        cx.activate(true);
-                        let _ = main_handle.update(cx, |_, main_window, _| {
-                            main_window.activate_window();
+                };
+                match action {
+                    KeyAction::Quit => {
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.quit_immediately(None, cx);
                         });
-                        let _ = main_app.update(cx, |app, cx| {
-                            app.open_desktop_settings(cx);
+                    }
+                    KeyAction::Zoom(zoom_shortcut) => {
+                        let active_handle = window.window_handle();
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
                         });
-                    });
-                    return;
-                }
-                if ks.key == "escape" && this.menu_open {
-                    this.menu_open = false;
-                    cx.notify();
-                    return;
-                }
-                if window_bounds::is_toggle_fullscreen_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    window.toggle_fullscreen();
-                    return;
-                }
-                if parse_popout_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                )
-                .is_some()
-                {
-                    this.close_this_window(window, cx);
+                    }
+                    KeyAction::ToggleFullscreen => {
+                        window.toggle_fullscreen();
+                    }
+                    KeyAction::OpenDesktopSettings => {
+                        let main_app = this.main_app.clone();
+                        let main_handle = main_app.read(cx).main_window_handle;
+                        cx.defer(move |cx| {
+                            cx.activate(true);
+                            let _ = main_handle.update(cx, |_, main_window, _| {
+                                main_window.activate_window();
+                            });
+                            let _ = main_app.update(cx, |app, cx| {
+                                app.open_desktop_settings(cx);
+                            });
+                        });
+                    }
+                    KeyAction::ClosePopoutWindow => {
+                        this.close_this_window(window, cx);
+                    }
+                    KeyAction::ReloadPopout { .. } => {
+                        this.refresh_content(cx);
+                    }
+                    KeyAction::DismissPopoutMenu => {
+                        this.menu_open = false;
+                        cx.notify();
+                    }
+                    KeyAction::DismissPopoutInlineRhs => {
+                        this.inline_rhs_mode = RhsMode::Closed;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }))
             .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))

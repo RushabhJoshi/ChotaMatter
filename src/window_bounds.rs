@@ -97,23 +97,6 @@ pub const fn should_apply_post_open_mode(
     }
 }
 
-/// Checks whether a keystroke matches the runtime fullscreen toggle shortcut:
-/// `F11` on Windows/Linux, `Ctrl+Cmd+F` on macOS.
-pub fn is_toggle_fullscreen_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> bool {
-    if is_macos {
-        control && platform && !alt && !shift && key.eq_ignore_ascii_case("f")
-    } else {
-        !control && !shift && !alt && !platform && key.eq_ignore_ascii_case("f11")
-    }
-}
-
 fn rect_inside_display(bounds: SavedWindowBounds, display: DisplayRect) -> bool {
     if display.width == 0 || display.height == 0 {
         return false;
@@ -817,36 +800,5 @@ mod tests {
             should_apply_post_open_mode(StartupWindowMode::Fullscreen, false, true),
             None
         );
-
-        // F11 toggles fullscreen on Windows/Linux (no modifiers).
-        assert!(is_toggle_fullscreen_shortcut(
-            "f11", false, false, false, false, false
-        ));
-        assert!(is_toggle_fullscreen_shortcut(
-            "F11", false, false, false, false, false
-        ));
-        assert!(!is_toggle_fullscreen_shortcut(
-            "f11", true, false, false, false, false
-        ));
-        assert!(!is_toggle_fullscreen_shortcut(
-            "f11", false, false, false, false, true
-        ));
-
-        // Ctrl+Cmd+F toggles fullscreen on macOS.
-        assert!(is_toggle_fullscreen_shortcut(
-            "f", true, false, false, true, true
-        ));
-        assert!(is_toggle_fullscreen_shortcut(
-            "F", true, false, false, true, true
-        ));
-        assert!(!is_toggle_fullscreen_shortcut(
-            "f", false, false, false, true, true
-        ));
-        assert!(!is_toggle_fullscreen_shortcut(
-            "f", true, true, false, true, true
-        ));
-        assert!(!is_toggle_fullscreen_shortcut(
-            "f", true, false, false, true, false
-        ));
     }
 }

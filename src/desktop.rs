@@ -353,16 +353,6 @@ impl DataDir {
     }
 }
 
-/// Returns `true` when the platform primary modifier (`Cmd` on macOS, `Ctrl` elsewhere)
-/// is held without the opposite modifier.
-pub const fn matches_primary_modifier(control: bool, platform: bool, is_macos: bool) -> bool {
-    if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    }
-}
-
 pub const fn default_minimize_to_tray() -> bool {
     cfg!(not(target_os = "linux"))
 }

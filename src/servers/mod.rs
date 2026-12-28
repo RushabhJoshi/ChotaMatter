@@ -15,7 +15,7 @@ pub use credentials::{CredentialScope, KeyringCredentialStore};
 pub use credentials::{CredentialStore, InMemoryCredentialStore};
 pub use popouts::{
     MIN_POPOUT_HEIGHT, MIN_POPOUT_WIDTH, PopoutEffect, PopoutTarget, WindowRect,
-    channel_popout_bounds, format_popout_link, parse_popout_shortcut, rhs_popout_bounds,
+    channel_popout_bounds, format_popout_link, rhs_popout_bounds,
 };
 pub use runtime::{
     ActiveSessionContext, ConnectionTimerEffect, NavigationTarget, NetworkTask, RuntimeConfig,
@@ -28,14 +28,13 @@ pub use runtime::{
     format_mention_badge,
 };
 pub use tabs::{
-    TabContext, TabScrollOffset, TabShortcut, TabSnapshot, ViewId, format_tab_link,
-    format_view_limit_message, parse_tab_shortcut,
+    TabContext, TabScrollOffset, TabSnapshot, ViewId, format_tab_link, format_view_limit_message,
 };
 #[cfg(test)]
 pub use tabs::{ViewKind, clamp_tab_drag_x};
 pub use ui::{
-    AddServerFormState, EditServerFormState, GlobalServerShortcut, ServerSwitcherKeyAction,
-    ServerSwitcherState, TabDragState, parse_global_server_shortcut,
+    AddServerFormState, EditServerFormState, ServerSwitcherKeyAction, ServerSwitcherState,
+    TabDragState,
 };
 pub(crate) use ui::{
     render_add_server_modal, render_add_server_onboarding, render_connection_error_view,
@@ -624,14 +623,6 @@ mod tests {
         rt.move_server(&b, &a).unwrap();
         assert_eq!(rt.server_id_at_shortcut_number(1), Some(b.clone()));
         assert_eq!(rt.server_id_at_shortcut_number(2), Some(a.clone()));
-        assert_eq!(
-            parse_global_server_shortcut("s", true, true, false, false, false),
-            Some(GlobalServerShortcut::ToggleSwitcher)
-        );
-        assert_eq!(
-            parse_global_server_shortcut("2", true, false, false, true, true),
-            Some(GlobalServerShortcut::SwitchToNumber(2))
-        );
 
         let mut sw = ServerSwitcherState::default();
         sw.toggle();
@@ -1292,111 +1283,6 @@ mod tests {
         .unwrap();
         assert!(rt.tab_bar_snapshot(&id_b).is_none());
         assert_eq!(rt.total_view_count(), 1);
-    }
-
-    #[test]
-    fn tab_shortcuts_parse_cleanly_on_macos_and_non_macos_without_server_shortcut_conflicts() {
-        // Non-macOS (Ctrl = primary)
-        assert_eq!(
-            parse_tab_shortcut("t", true, false, false, false, false),
-            Some(TabShortcut::NewTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("n", true, false, false, false, false),
-            Some(TabShortcut::NewWindow)
-        );
-        assert_eq!(
-            parse_tab_shortcut("n", true, true, false, false, false),
-            None
-        );
-        assert_eq!(
-            parse_tab_shortcut("w", true, false, false, false, false),
-            Some(TabShortcut::CloseTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("w", true, true, false, false, false),
-            Some(TabShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_tab_shortcut("tab", true, false, false, false, false),
-            Some(TabShortcut::NextTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("tab", true, true, false, false, false),
-            Some(TabShortcut::PreviousTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("1", true, false, false, false, false),
-            Some(TabShortcut::SwitchToNumber(1))
-        );
-        assert_eq!(
-            parse_tab_shortcut("9", true, false, false, false, false),
-            Some(TabShortcut::SwitchToNumber(9))
-        );
-        assert_eq!(
-            parse_tab_shortcut("r", true, false, false, false, false),
-            Some(TabShortcut::Reload)
-        );
-        assert_eq!(
-            parse_tab_shortcut("r", true, true, false, false, false),
-            Some(TabShortcut::HardReload)
-        );
-        // Ctrl+Shift+1..9 belongs to Server Switcher on Win/Linux, NOT Tab switching.
-        assert_eq!(
-            parse_tab_shortcut("2", true, true, false, false, false),
-            None
-        );
-        assert_eq!(
-            parse_global_server_shortcut("2", true, true, false, false, false),
-            Some(GlobalServerShortcut::SwitchToNumber(2))
-        );
-
-        // macOS (Cmd = platform = primary; Ctrl+Tab stays Ctrl)
-        assert_eq!(
-            parse_tab_shortcut("t", false, false, false, true, true),
-            Some(TabShortcut::NewTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("n", false, false, false, true, true),
-            Some(TabShortcut::NewWindow)
-        );
-        assert_eq!(
-            parse_tab_shortcut("w", false, false, false, true, true),
-            Some(TabShortcut::CloseTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("w", false, true, false, true, true),
-            Some(TabShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_tab_shortcut("tab", true, false, false, false, true),
-            Some(TabShortcut::NextTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("tab", true, true, false, false, true),
-            Some(TabShortcut::PreviousTab)
-        );
-        assert_eq!(
-            parse_tab_shortcut("3", false, false, false, true, true),
-            Some(TabShortcut::SwitchToNumber(3))
-        );
-        assert_eq!(
-            parse_tab_shortcut("r", false, false, false, true, true),
-            Some(TabShortcut::Reload)
-        );
-        assert_eq!(
-            parse_tab_shortcut("r", false, true, false, true, true),
-            Some(TabShortcut::HardReload)
-        );
-        // Cmd+Ctrl+2 belongs to Server Switcher on macOS, NOT Tab switching.
-        assert_eq!(
-            parse_tab_shortcut("2", true, false, false, true, true),
-            None
-        );
-        assert_eq!(
-            parse_global_server_shortcut("2", true, false, false, true, true),
-            Some(GlobalServerShortcut::SwitchToNumber(2))
-        );
     }
 
     #[test]

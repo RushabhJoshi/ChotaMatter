@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::search::RhsMode;
 
 use super::runtime::{ServerId, ServerRowBadge, badge_from_parts};
-use super::ui::parse_shortcut_digit;
 
 static VIEW_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -285,79 +284,4 @@ pub fn disambiguate_tab_title(
     }
 
     fallback_server_name.to_string()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TabShortcut {
-    NewTab,
-    NewWindow,
-    CloseTab,
-    CloseWindow,
-    NextTab,
-    PreviousTab,
-    SwitchToNumber(usize),
-    Reload,
-    HardReload,
-}
-
-pub fn parse_tab_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> Option<TabShortcut> {
-    if alt {
-        return None;
-    }
-
-    // Ctrl+Tab and Ctrl+Shift+Tab use Control across platforms.
-    if key.eq_ignore_ascii_case("tab") {
-        if control && !platform {
-            return Some(if shift {
-                TabShortcut::PreviousTab
-            } else {
-                TabShortcut::NextTab
-            });
-        }
-        return None;
-    }
-
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    if !primary {
-        return None;
-    }
-
-    if key.eq_ignore_ascii_case("r") {
-        return Some(if shift {
-            TabShortcut::HardReload
-        } else {
-            TabShortcut::Reload
-        });
-    }
-
-    if key.eq_ignore_ascii_case("w") {
-        return Some(if shift {
-            TabShortcut::CloseWindow
-        } else {
-            TabShortcut::CloseTab
-        });
-    }
-
-    if shift {
-        return None;
-    }
-
-    if key.eq_ignore_ascii_case("t") {
-        return Some(TabShortcut::NewTab);
-    }
-    if key.eq_ignore_ascii_case("n") {
-        return Some(TabShortcut::NewWindow);
-    }
-    parse_shortcut_digit(key).map(TabShortcut::SwitchToNumber)
 }

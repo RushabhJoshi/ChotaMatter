@@ -17,6 +17,7 @@ mod profile;
 mod search;
 mod servers;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod single_instance;
 mod sound;
@@ -10043,7 +10044,7 @@ impl LoginApp {
         .detach();
     }
 
-    fn is_any_input_focused(&self, window: &Window, cx: &App) -> bool {
+    fn is_non_modal_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.server_input
             .read(cx)
             .focus_handle(cx)
@@ -10110,21 +10111,275 @@ impl LoginApp {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-            || self
-                .forward_channel_filter_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .forward_comment_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .timezone_search_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
+    }
+
+    fn build_key_dispatch_context(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> shortcuts::MainWindowKeyContext {
+        let active_modal = if self.close_lifecycle.dialog().is_some() {
+            Some(shortcuts::ActiveModal::CloseDialog)
+        } else if self.desktop_settings_modal.is_open {
+            Some(shortcuts::ActiveModal::DesktopSettings)
+        } else if self.server_confirm_action.is_some() {
+            Some(shortcuts::ActiveModal::ServerConfirm)
+        } else if self.edit_server_form.is_modal_open {
+            Some(shortcuts::ActiveModal::EditServer)
+        } else if self.add_server_form.is_modal_open {
+            Some(shortcuts::ActiveModal::AddServer)
+        } else if self.profile_modal.is_some() {
+            Some(shortcuts::ActiveModal::Profile)
+        } else if self.user_settings_modal.is_some() {
+            Some(shortcuts::ActiveModal::UserSettings)
+        } else if self.custom_status_modal.is_some() {
+            Some(shortcuts::ActiveModal::CustomStatus)
+        } else if self.account_menu.ooo_reset_modal.is_some() {
+            Some(shortcuts::ActiveModal::OooReset)
+        } else if self.account_menu.dnd_custom_modal.is_some() {
+            Some(shortcuts::ActiveModal::DndCustom)
+        } else if self.forward_modal.is_some() {
+            Some(shortcuts::ActiveModal::Forward)
+        } else {
+            None
+        };
+
+        let active_dismissable = if self.server_switcher.is_open {
+            Some(shortcuts::DismissableSurface::ServerSwitcher)
+        } else if self.account_menu.is_open {
+            Some(shortcuts::DismissableSurface::AccountMenu)
+        } else if self.post_overlay.is_some() {
+            Some(shortcuts::DismissableSurface::PostOverlay)
+        } else if self.channel_composer.active_popover.is_some()
+            || self.thread_composer.active_popover.is_some()
+        {
+            Some(shortcuts::DismissableSurface::ComposerPopover)
+        } else if self.search.dropdown_open {
+            Some(shortcuts::DismissableSurface::SearchDropdown)
+        } else if self.search.mode != search::RhsMode::Closed
+            || self.active_thread_root_id().is_some()
+        {
+            Some(shortcuts::DismissableSurface::RightHandSidebar)
+        } else {
+            None
+        };
+
+        let signed_in = self.session.is_some();
+        shortcuts::MainWindowKeyContext {
+            signed_in,
+            active_modal,
+            server_switcher_open: self.server_switcher.is_open,
+            active_dismissable,
+            text_input_focused: signed_in
+                && active_modal.is_none()
+                && self.is_non_modal_text_input_focused(window, cx),
+            has_active_shortcut_post: self.active_shortcut_post_id().is_some(),
+            quick_reactions_enabled: signed_in && self.display_settings().quick_reactions_active(),
+            is_on_last_tab: self.is_on_last_tab(),
+        }
+    }
+
+    fn handle_key_action(
+        &mut self,
+        action: shortcuts::KeyAction,
+        ks: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use shortcuts::{ActiveModal, DismissableSurface, KeyAction, PostKeyAction};
+        match action {
+            KeyAction::Quit => self.quit_immediately(Some(window), cx),
+            KeyAction::Zoom(zoom_shortcut) => {
+                let active_handle = window.window_handle();
+                self.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+            }
+            KeyAction::ToggleFullscreen => window.toggle_fullscreen(),
+            KeyAction::OpenDesktopSettings => self.open_desktop_settings(cx),
+            KeyAction::CloseDesktopSettings => self.close_desktop_settings(cx),
+            KeyAction::DismissModal(modal) => match modal {
+                ActiveModal::CloseDialog => self.cancel_close_dialog(cx),
+                ActiveModal::DesktopSettings => self.close_desktop_settings(cx),
+                ActiveModal::ServerConfirm => self.close_server_confirm_modal(cx),
+                ActiveModal::EditServer => self.close_edit_server_modal(cx),
+                ActiveModal::AddServer => self.close_add_server_modal(cx),
+                ActiveModal::Profile => {
+                    if let Some(m) = self.profile_modal.as_ref() {
+                        if m.expanded_section.is_some() && !m.is_busy() {
+                            self.cancel_profile_edit(cx);
+                        } else if m.expanded_security_section.is_some() && !m.is_busy() {
+                            self.cancel_security_edit(window, cx);
+                        } else {
+                            self.close_profile_modal(window, cx);
+                        }
+                    }
+                }
+                ActiveModal::UserSettings => {
+                    if let Some(m) = self.user_settings_modal.as_ref() {
+                        if m.confirm_deactivate_account {
+                            self.dismiss_deactivate_confirmation(cx);
+                        } else {
+                            self.close_user_settings(Some(window), cx);
+                        }
+                    }
+                }
+                ActiveModal::CustomStatus => {
+                    if let Some(m) = self.custom_status_modal.as_mut() {
+                        if m.emoji_picker_open {
+                            m.emoji_picker_open = false;
+                            cx.notify();
+                        } else if m.expiry_menu_open {
+                            m.expiry_menu_open = false;
+                            cx.notify();
+                        } else {
+                            self.close_custom_status_modal(cx);
+                        }
+                    }
+                }
+                ActiveModal::OooReset => {
+                    self.account_menu.cancel_ooo_reset();
+                    cx.notify();
+                }
+                ActiveModal::DndCustom => {
+                    self.account_menu.close_dnd_custom_modal();
+                    cx.notify();
+                }
+                ActiveModal::Forward => self.close_forward_modal(cx),
+            },
+            KeyAction::ToggleServerSwitcher => {
+                self.server_switcher.toggle_with_active(
+                    self.server_runtime.active_server_index(),
+                    self.server_runtime.len(),
+                );
+                cx.notify();
+            }
+            KeyAction::SwitchServer(number) => self.switch_to_server_by_number(number, window, cx),
+            KeyAction::ServerSwitcherKey => {
+                match self.server_switcher.handle_key_down(
+                    &ks.key,
+                    ks.modifiers.modified(),
+                    &self.server_runtime,
+                ) {
+                    servers::ServerSwitcherKeyAction::Handled => cx.notify(),
+                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
+                        self.switch_to_server(server_id, window, cx);
+                        cx.notify();
+                    }
+                    servers::ServerSwitcherKeyAction::Ignored => {}
+                }
+            }
+            KeyAction::CloseMainWindow => {
+                self.request_main_window_close(Some(window), cx);
+            }
+            KeyAction::NewTab => self.open_new_tab(window, cx),
+            KeyAction::NewWindow => self.pop_out_active_channel(window, cx),
+            KeyAction::CloseActiveTab => self.close_active_tab(window, cx),
+            KeyAction::NextTab => self.cycle_tab(1, window, cx),
+            KeyAction::PreviousTab => self.cycle_tab(-1, window, cx),
+            KeyAction::SwitchTab(number) => self.switch_to_tab_by_number(number, window, cx),
+            KeyAction::ReloadView => self.reload_active_view(cx),
+            KeyAction::HardReloadView => self.hard_reload_active_view(cx),
+            KeyAction::FocusChannelFilter => {
+                self.filter_input
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            KeyAction::OpenSearch => self.open_search(Some(window), cx),
+            KeyAction::ToggleRecentMentions => self.toggle_recent_mentions(Some(window), cx),
+            KeyAction::ToggleFormattingBar => {
+                let thread_focused = self.active_thread_root_id().is_some()
+                    && self
+                        .thread_composer
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                if thread_focused {
+                    self.thread_composer.show_formatting = !self.thread_composer.show_formatting;
+                } else {
+                    self.channel_composer.show_formatting = !self.channel_composer.show_formatting;
+                }
+                cx.notify();
+            }
+            KeyAction::DismissSurface(surface) => match surface {
+                DismissableSurface::ServerSwitcher => {
+                    self.server_switcher.close();
+                    cx.notify();
+                }
+                DismissableSurface::AccountMenu => self.close_account_menu(cx),
+                DismissableSurface::PostOverlay => self.close_post_overlay(cx),
+                DismissableSurface::ComposerPopover => {
+                    self.channel_composer.active_popover = None;
+                    self.thread_composer.active_popover = None;
+                    cx.notify();
+                }
+                DismissableSurface::SearchDropdown => self.close_search_dropdown(cx),
+                DismissableSurface::RightHandSidebar => self.close_rhs(cx),
+            },
+            KeyAction::PostAction(post_action) => {
+                let Some(post_id) = self.active_shortcut_post_id() else {
+                    return;
+                };
+                match post_action {
+                    PostKeyAction::Reply => self.reply_to_post(post_id, Some(window), cx),
+                    PostKeyAction::Forward => self.open_forward_modal(post_id, Some(window), cx),
+                    PostKeyAction::MarkUnread => {
+                        self.close_post_overlay(cx);
+                        self.mark_post_as_unread(post_id, cx);
+                    }
+                    PostKeyAction::ToggleSave => {
+                        self.close_post_overlay(cx);
+                        self.toggle_save_post(post_id, cx);
+                    }
+                    PostKeyAction::TogglePin => {
+                        self.close_post_overlay(cx);
+                        self.toggle_pin_post(post_id, cx);
+                    }
+                    PostKeyAction::CopyLink => {
+                        self.close_post_overlay(cx);
+                        self.copy_post_link(post_id, cx);
+                    }
+                    PostKeyAction::CopyText => {
+                        self.close_post_overlay(cx);
+                        self.copy_post_text(post_id, cx);
+                    }
+                    PostKeyAction::OpenEmojiPicker | PostKeyAction::OpenActionMenu => {
+                        let kind = if matches!(post_action, PostKeyAction::OpenEmojiPicker) {
+                            chat::PostOverlayKind::EmojiPicker
+                        } else {
+                            chat::PostOverlayKind::ActionMenu
+                        };
+                        let row_key = self
+                            .hovered_post_key
+                            .clone()
+                            .unwrap_or_else(|| format!("chat:{post_id}"));
+                        let channel_id = self
+                            .find_post(&post_id)
+                            .map(|p| p.channel_id.clone())
+                            .or_else(|| self.selected_channel_id.clone())
+                            .unwrap_or_default();
+                        let anchor = point(window.bounds().size.width - px(48.), px(140.));
+                        self.open_post_overlay(
+                            post_id,
+                            row_key,
+                            channel_id,
+                            kind,
+                            anchor,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    PostKeyAction::QuickReaction(idx) => {
+                        if let Some(emoji) = self.quick_reaction_emojis.get(idx).cloned() {
+                            self.close_post_overlay(cx);
+                            self.toggle_post_reaction(post_id, emoji, cx);
+                        }
+                    }
+                }
+            }
+            KeyAction::ClosePopoutWindow
+            | KeyAction::ReloadPopout { .. }
+            | KeyAction::DismissPopoutMenu
+            | KeyAction::DismissPopoutInlineRhs => {}
+        }
     }
 
     fn active_shortcut_post_id(&self) -> Option<String> {
@@ -10376,368 +10631,12 @@ impl Render for LoginApp {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let ks = &event.keystroke;
-                if close_lifecycle::is_quit_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    this.quit_immediately(Some(window), cx);
-                    return;
-                }
-                if this.close_lifecycle.dialog().is_some() {
-                    if ks.key == "escape" {
-                        this.cancel_close_dialog(cx);
-                    }
-                    return;
-                }
-                if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    let active_handle = window.window_handle();
-                    this.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
-                    return;
-                }
-                if this.desktop_settings_modal.is_open {
-                    if ks.key == "escape"
-                        || desktop_settings::is_desktop_settings_shortcut(
-                            &ks.key,
-                            ks.modifiers.control,
-                            ks.modifiers.shift,
-                            ks.modifiers.alt,
-                            ks.modifiers.platform,
-                            cfg!(target_os = "macos"),
-                        )
-                    {
-                        this.close_desktop_settings(cx);
-                    }
-                    return;
-                }
-                if desktop_settings::is_desktop_settings_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    this.open_desktop_settings(cx);
-                    return;
-                }
-                if this.server_confirm_action.is_some() {
-                    if ks.key == "escape" {
-                        this.close_server_confirm_modal(cx);
-                    }
-                    return;
-                }
-                if this.edit_server_form.is_modal_open {
-                    if ks.key == "escape" {
-                        this.close_edit_server_modal(cx);
-                    }
-                    return;
-                }
-                if this.add_server_form.is_modal_open {
-                    if ks.key == "escape" {
-                        this.close_add_server_modal(cx);
-                    }
-                    return;
-                }
-                if let Some(shortcut) = servers::parse_global_server_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    match shortcut {
-                        servers::GlobalServerShortcut::ToggleSwitcher => {
-                            this.server_switcher.toggle_with_active(
-                                this.server_runtime.active_server_index(),
-                                this.server_runtime.len(),
-                            );
-                            cx.notify();
-                        }
-                        servers::GlobalServerShortcut::SwitchToNumber(number) => {
-                            this.switch_to_server_by_number(number, window, cx);
-                        }
-                    }
-                    return;
-                }
-                match this.server_switcher.handle_key_down(
-                    &ks.key,
-                    ks.modifiers.modified(),
-                    &this.server_runtime,
-                ) {
-                    servers::ServerSwitcherKeyAction::Handled => {
-                        cx.notify();
-                        return;
-                    }
-                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
-                        this.switch_to_server(server_id, window, cx);
-                        cx.notify();
-                        return;
-                    }
-                    servers::ServerSwitcherKeyAction::Ignored => {}
-                }
-                if window_bounds::is_toggle_fullscreen_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    window.toggle_fullscreen();
-                    return;
-                }
-                if close_lifecycle::is_close_main_window_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    this.request_main_window_close(Some(window), cx);
-                    return;
-                }
-                if this.session.is_none() {
-                    if matches!(
-                        servers::parse_tab_shortcut(
-                            &ks.key,
-                            ks.modifiers.control,
-                            ks.modifiers.shift,
-                            ks.modifiers.alt,
-                            ks.modifiers.platform,
-                            cfg!(target_os = "macos"),
-                        ),
-                        Some(servers::TabShortcut::CloseTab | servers::TabShortcut::CloseWindow)
-                    ) {
-                        this.request_main_window_close(Some(window), cx);
-                    }
-                    return;
-                }
-                if let Some(modal) = this.profile_modal.as_ref() {
-                    if ks.key == "escape" {
-                        if modal.expanded_section.is_some() && !modal.is_busy() {
-                            this.cancel_profile_edit(cx);
-                        } else if modal.expanded_security_section.is_some() && !modal.is_busy() {
-                            this.cancel_security_edit(window, cx);
-                        } else {
-                            this.close_profile_modal(window, cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some(modal) = this.user_settings_modal.as_ref() {
-                    if ks.key == "escape" {
-                        if modal.confirm_deactivate_account {
-                            this.dismiss_deactivate_confirmation(cx);
-                        } else {
-                            this.close_user_settings(Some(window), cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some(tab_shortcut) = servers::parse_tab_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    match tab_shortcut {
-                        servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
-                        servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
-                        servers::TabShortcut::CloseTab => {
-                            if this.is_on_last_tab() {
-                                this.request_main_window_close(Some(window), cx);
-                            } else {
-                                this.close_active_tab(window, cx);
-                            }
-                        }
-                        servers::TabShortcut::CloseWindow => {
-                            this.request_main_window_close(Some(window), cx);
-                        }
-                        servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
-                        servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
-                        servers::TabShortcut::SwitchToNumber(number) => {
-                            this.switch_to_tab_by_number(number, window, cx);
-                        }
-                        servers::TabShortcut::Reload => this.reload_active_view(cx),
-                        servers::TabShortcut::HardReload => this.hard_reload_active_view(cx),
-                    }
-                    return;
-                }
-                if ks.modifiers.secondary(cx) && ks.key == "k" {
-                    this.filter_input
-                        .update(cx, |state, cx| state.focus(window, cx));
-                    return;
-                }
-                if ks.modifiers.secondary(cx) && ks.key == "f" {
-                    this.open_search(Some(window), cx);
-                    return;
-                }
-                if ks.modifiers.secondary(cx)
-                    && ks.modifiers.shift
-                    && !ks.modifiers.alt
-                    && ks.key.eq_ignore_ascii_case("m")
+                let ctx = this.build_key_dispatch_context(window, cx);
+                let input = shortcuts::KeyInput::from_gpui(&event.keystroke);
+                if let Some(action) =
+                    shortcuts::resolve_key(&input, shortcuts::KeyDispatchContext::Main(ctx))
                 {
-                    this.toggle_recent_mentions(Some(window), cx);
-                    return;
-                }
-                if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
-                    let thread_focused = this.active_thread_root_id().is_some()
-                        && this
-                            .thread_composer
-                            .input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                    if thread_focused {
-                        this.thread_composer.show_formatting =
-                            !this.thread_composer.show_formatting;
-                    } else {
-                        this.channel_composer.show_formatting =
-                            !this.channel_composer.show_formatting;
-                    }
-                    cx.notify();
-                } else if ks.key == "escape" {
-                    if let Some(modal) = this.custom_status_modal.as_mut() {
-                        if modal.emoji_picker_open {
-                            modal.emoji_picker_open = false;
-                            cx.notify();
-                        } else if modal.expiry_menu_open {
-                            modal.expiry_menu_open = false;
-                            cx.notify();
-                        } else {
-                            this.close_custom_status_modal(cx);
-                        }
-                    } else if this.account_menu.ooo_reset_modal.is_some() {
-                        this.account_menu.cancel_ooo_reset();
-                        cx.notify();
-                    } else if this.account_menu.dnd_custom_modal.is_some() {
-                        this.account_menu.close_dnd_custom_modal();
-                        cx.notify();
-                    } else if this.account_menu.is_open {
-                        this.close_account_menu(cx);
-                    } else if this.forward_modal.is_some() {
-                        this.close_forward_modal(cx);
-                    } else if this.post_overlay.is_some() {
-                        this.close_post_overlay(cx);
-                    } else if this.channel_composer.active_popover.is_some()
-                        || this.thread_composer.active_popover.is_some()
-                    {
-                        this.channel_composer.active_popover = None;
-                        this.thread_composer.active_popover = None;
-                        cx.notify();
-                    } else if this.search.dropdown_open {
-                        this.close_search_dropdown(cx);
-                    } else if this.search.mode != search::RhsMode::Closed
-                        || this.active_thread_root_id().is_some()
-                    {
-                        this.close_rhs(cx);
-                    }
-                } else if !this.is_any_input_focused(window, cx)
-                    && this.forward_modal.is_none()
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                {
-                    if let Some(post_id) = this.active_shortcut_post_id() {
-                        match ks.key.as_str() {
-                            "r" => this.reply_to_post(post_id, Some(window), cx),
-                            "f" => this.open_forward_modal(post_id, Some(window), cx),
-                            "u" => {
-                                this.close_post_overlay(cx);
-                                this.mark_post_as_unread(post_id, cx);
-                            }
-                            "s" => {
-                                this.close_post_overlay(cx);
-                                this.toggle_save_post(post_id, cx);
-                            }
-                            "p" => {
-                                this.close_post_overlay(cx);
-                                this.toggle_pin_post(post_id, cx);
-                            }
-                            "k" => {
-                                this.close_post_overlay(cx);
-                                this.copy_post_link(post_id, cx);
-                            }
-                            "c" => {
-                                this.close_post_overlay(cx);
-                                this.copy_post_text(post_id, cx);
-                            }
-                            "e" => {
-                                let row_key = this
-                                    .hovered_post_key
-                                    .clone()
-                                    .unwrap_or_else(|| format!("chat:{post_id}"));
-                                let channel_id = this
-                                    .find_post(&post_id)
-                                    .map(|p| p.channel_id.clone())
-                                    .or_else(|| this.selected_channel_id.clone())
-                                    .unwrap_or_default();
-                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
-                                this.open_post_overlay(
-                                    post_id,
-                                    row_key,
-                                    channel_id,
-                                    chat::PostOverlayKind::EmojiPicker,
-                                    anchor,
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                            "m" => {
-                                let row_key = this
-                                    .hovered_post_key
-                                    .clone()
-                                    .unwrap_or_else(|| format!("chat:{post_id}"));
-                                let channel_id = this
-                                    .find_post(&post_id)
-                                    .map(|p| p.channel_id.clone())
-                                    .or_else(|| this.selected_channel_id.clone())
-                                    .unwrap_or_default();
-                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
-                                this.open_post_overlay(
-                                    post_id,
-                                    row_key,
-                                    channel_id,
-                                    chat::PostOverlayKind::ActionMenu,
-                                    anchor,
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                            "1" | "2" | "3" => {
-                                if this.display_settings().quick_reactions_active() {
-                                    let idx = match ks.key.as_str() {
-                                        "1" => 0,
-                                        "2" => 1,
-                                        _ => 2,
-                                    };
-                                    if let Some(emoji) =
-                                        this.quick_reaction_emojis.get(idx).cloned()
-                                    {
-                                        this.close_post_overlay(cx);
-                                        this.toggle_post_reaction(post_id, emoji, cx);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    this.handle_key_action(action, &event.keystroke, window, cx);
                 }
             }))
             .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))

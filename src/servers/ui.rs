@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::TlsFailureKind;
+use crate::shortcuts::parse_shortcut_digit;
 use crate::zoom::rem;
 
 use super::config::ServerConfigEntry;
@@ -30,49 +31,6 @@ use super::validation::{
     ServerRemoteInfo, UrlValidationResult, derive_server_name_from_url, is_safe_browser_url,
     normalize_server_url,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlobalServerShortcut {
-    ToggleSwitcher,
-    SwitchToNumber(usize),
-}
-
-pub fn parse_shortcut_digit(key: &str) -> Option<usize> {
-    match key {
-        "1" | "!" => Some(1),
-        "2" | "@" => Some(2),
-        "3" | "#" => Some(3),
-        "4" | "$" => Some(4),
-        "5" | "%" => Some(5),
-        "6" | "^" => Some(6),
-        "7" | "&" => Some(7),
-        "8" | "*" => Some(8),
-        "9" | "(" => Some(9),
-        _ => None,
-    }
-}
-
-pub fn parse_global_server_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> Option<GlobalServerShortcut> {
-    let modifiers_match = if is_macos {
-        platform && control && !alt && !shift
-    } else {
-        control && shift && !alt && !platform
-    };
-    if !modifiers_match {
-        return None;
-    }
-    if key.eq_ignore_ascii_case("s") {
-        return Some(GlobalServerShortcut::ToggleSwitcher);
-    }
-    parse_shortcut_digit(key).map(GlobalServerShortcut::SwitchToNumber)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerSwitcherKeyAction {
