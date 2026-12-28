@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::composer::ComposerDraft;
-use crate::mattermost::{LoginSuccess, MattermostError, TeamUnread, aggregate_team_unreads};
+use crate::mattermost::{
+    LoginSuccess, MattermostError, TeamUnread, TlsFailureKind, aggregate_team_unreads,
+};
 use crate::notifications::NotificationClickTarget;
 use crate::websocket::{PostedEvent, WebSocketEvent};
 
@@ -17,6 +19,10 @@ use super::validation::{
 use super::validation::{ServerProbe, UrlValidationResult, validate_server_url_against_entries};
 
 pub const DEFAULT_UNREAD_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
+pub const LOADING_SCREEN_CEILING: Duration = Duration::from_secs(4);
+pub const MAX_CONNECTION_RETRIES: u8 = 3;
+pub const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+pub const CONNECTION_PING_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ServerId(pub String);
@@ -58,6 +64,24 @@ impl WsGeneration {
 pub struct SyncGeneration(pub u64);
 
 impl SyncGeneration {
+    fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LoadingGeneration(pub u64);
+
+impl LoadingGeneration {
+    fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ConnectionGeneration(pub u64);
+
+impl ConnectionGeneration {
     fn next(self) -> Self {
         Self(self.0.wrapping_add(1))
     }
@@ -214,6 +238,34 @@ impl From<NotificationClickTarget> for NavigationTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadingScreenViewState {
+    pub server_id: ServerId,
+    pub server_name: String,
+    pub server_url: String,
+    pub retry_attempt: Option<(u8, u8)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionErrorViewState {
+    pub server_id: ServerId,
+    pub server_name: String,
+    pub server_url: String,
+    pub error_detail: String,
+    pub is_tls_error: bool,
+    pub tls_kind: Option<TlsFailureKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRetryBannerState {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub server_id: ServerId,
+    pub server_url: String,
+    pub attempt: u8,
+    pub max_attempts: u8,
+    pub error_detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncompatibleErrorViewState {
     pub server_id: ServerId,
     pub server_name: String,
@@ -267,6 +319,11 @@ pub enum NetworkTask {
         server_url: String,
         is_canonical_check: bool,
     },
+    PingServer {
+        server_id: ServerId,
+        generation: ConnectionGeneration,
+        server_url: String,
+    },
     LogoutRemote {
         session: LoginSuccess,
     },
@@ -277,6 +334,25 @@ pub struct TimerEffect {
     pub server_id: ServerId,
     pub generation: SyncGeneration,
     pub delay: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionTimerEffect {
+    LoadingCeiling {
+        server_id: ServerId,
+        generation: LoadingGeneration,
+        delay: Duration,
+    },
+    Retry {
+        server_id: ServerId,
+        generation: ConnectionGeneration,
+        delay: Duration,
+    },
+    PingProbe {
+        server_id: ServerId,
+        generation: ConnectionGeneration,
+        delay: Duration,
+    },
 }
 
 #[derive(Debug)]
@@ -299,6 +375,11 @@ pub enum WorkspaceTransition {
         error: Option<String>,
     },
     ShowOnboarding,
+    ReloadActive {
+        #[cfg_attr(not(test), allow(dead_code))]
+        server_id: ServerId,
+        clear_caches: bool,
+    },
     NavigateActive {
         team_id: Option<String>,
         channel_id: Option<String>,
@@ -327,6 +408,7 @@ pub enum ShellSignal {
         server_url: String,
     },
     ActiveServerCompatibilityChanged,
+    ActiveServerConnectionChanged,
 }
 
 #[derive(Debug, Default)]
@@ -334,6 +416,7 @@ pub struct RuntimeEffects {
     pub ws: Vec<WebSocketEffect>,
     pub tasks: Vec<NetworkTask>,
     pub timers: Vec<TimerEffect>,
+    pub connection_timers: Vec<ConnectionTimerEffect>,
     pub workspace: Option<WorkspaceTransition>,
     pub notifications: Vec<BackgroundNotification>,
     pub active_ws_events: Vec<WebSocketEvent>,
@@ -346,6 +429,7 @@ impl RuntimeEffects {
         self.ws.is_empty()
             && self.tasks.is_empty()
             && self.timers.is_empty()
+            && self.connection_timers.is_empty()
             && self.workspace.is_none()
             && self.notifications.is_empty()
             && self.active_ws_events.is_empty()
@@ -361,6 +445,22 @@ pub struct UnreadSyncRequest {
     pub session: LoginSuccess,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum ConnectionPhase {
+    #[default]
+    Idle,
+    Retrying {
+        attempt: u8,
+        max_attempts: u8,
+        error_detail: String,
+    },
+    Error {
+        error_detail: String,
+        is_tls_error: bool,
+        tls_kind: Option<TlsFailureKind>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct ConnectionSlot {
     session: Option<LoginSuccess>,
@@ -370,6 +470,11 @@ struct ConnectionSlot {
     auth_generation: u64,
     ws_generation: WsGeneration,
     sync_generation: SyncGeneration,
+    loading_generation: LoadingGeneration,
+    loading_visible: bool,
+    connection_generation: ConnectionGeneration,
+    retries_attempted: u8,
+    connection_phase: ConnectionPhase,
     status: ServerConnectionStatus,
     has_unreads: bool,
     mentions: i64,
@@ -392,6 +497,11 @@ impl ConnectionSlot {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.ws_generation = self.ws_generation.next();
         self.sync_generation = self.sync_generation.next();
+        self.loading_generation = self.loading_generation.next();
+        self.loading_visible = false;
+        self.connection_generation = self.connection_generation.next();
+        self.retries_attempted = 0;
+        self.connection_phase = ConnectionPhase::Idle;
         self.pending_canonical_origin_info = None;
         self.status = ServerConnectionStatus::Disconnected;
         if clear_badges {
@@ -407,6 +517,11 @@ impl ConnectionSlot {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.ws_generation = self.ws_generation.next();
         self.sync_generation = self.sync_generation.next();
+        self.loading_generation = self.loading_generation.next();
+        self.loading_visible = false;
+        self.connection_generation = self.connection_generation.next();
+        self.retries_attempted = 0;
+        self.connection_phase = ConnectionPhase::Idle;
         self.pending_canonical_origin_info = None;
         self.status = ServerConnectionStatus::SessionExpired;
         self.has_unreads = false;
@@ -520,6 +635,7 @@ impl ServerRuntime {
                 slot.restoring = true;
                 slot.auth_generation = slot.auth_generation.wrapping_add(1);
                 let auth_generation = slot.auth_generation;
+                Self::start_loading_on_slot(slot, &active_id, &mut effects);
                 effects.tasks.push(NetworkTask::ValidateStoredSession {
                     server_id: active_id.clone(),
                     auth_generation,
@@ -703,6 +819,82 @@ impl ServerRuntime {
                 || snap.background.has_session_expired,
         };
         snap
+    }
+
+    pub fn loading_active_view(&self) -> Option<LoadingScreenViewState> {
+        let active = self.active_server()?;
+        let id = ServerId(active.id.clone());
+        let slot = self.slots.get(&id)?;
+        if !slot.loading_visible || matches!(slot.connection_phase, ConnectionPhase::Error { .. }) {
+            return None;
+        }
+        let server_name = if active.name.is_empty() {
+            active.url.clone()
+        } else {
+            active.name.clone()
+        };
+        let retry_attempt = match slot.connection_phase {
+            ConnectionPhase::Retrying {
+                attempt,
+                max_attempts,
+                ..
+            } => Some((attempt, max_attempts)),
+            _ => None,
+        };
+        Some(LoadingScreenViewState {
+            server_id: id,
+            server_name,
+            server_url: active.url.clone(),
+            retry_attempt,
+        })
+    }
+
+    pub fn connection_error_active_view(&self) -> Option<ConnectionErrorViewState> {
+        let active = self.active_server()?;
+        let id = ServerId(active.id.clone());
+        let slot = self.slots.get(&id)?;
+        let ConnectionPhase::Error {
+            error_detail,
+            is_tls_error,
+            tls_kind,
+        } = &slot.connection_phase
+        else {
+            return None;
+        };
+        let server_name = if active.name.is_empty() {
+            active.url.clone()
+        } else {
+            active.name.clone()
+        };
+        Some(ConnectionErrorViewState {
+            server_id: id,
+            server_name,
+            server_url: active.url.clone(),
+            error_detail: error_detail.clone(),
+            is_tls_error: *is_tls_error,
+            tls_kind: *tls_kind,
+        })
+    }
+
+    pub fn connection_retry_banner(&self) -> Option<ConnectionRetryBannerState> {
+        let active = self.active_server()?;
+        let id = ServerId(active.id.clone());
+        let slot = self.slots.get(&id)?;
+        let ConnectionPhase::Retrying {
+            attempt,
+            max_attempts,
+            error_detail,
+        } = &slot.connection_phase
+        else {
+            return None;
+        };
+        Some(ConnectionRetryBannerState {
+            server_id: id,
+            server_url: active.url.clone(),
+            attempt: *attempt,
+            max_attempts: *max_attempts,
+            error_detail: error_detail.clone(),
+        })
     }
 
     pub fn incompatible_active_view(&self) -> Option<IncompatibleErrorViewState> {
@@ -1278,6 +1470,13 @@ impl ServerRuntime {
                 slot.status = ServerConnectionStatus::Connected;
                 slot.ws_generation = slot.ws_generation.next();
                 slot.sync_generation = slot.sync_generation.next();
+                slot.connection_generation = slot.connection_generation.next();
+                slot.retries_attempted = 0;
+                slot.connection_phase = ConnectionPhase::Idle;
+                if !is_active {
+                    slot.loading_visible = false;
+                    slot.loading_generation = slot.loading_generation.next();
+                }
                 let ws_gen = slot.ws_generation;
                 let sync_gen = slot.sync_generation;
                 let own_status = slot.own_status.clone();
@@ -1319,15 +1518,8 @@ impl ServerRuntime {
                 }
             }
             Err(err) => {
-                // Transient error: preserve stored keyring token.
-                slot.status = ServerConnectionStatus::Disconnected;
-                if is_active {
-                    effects.workspace = Some(WorkspaceTransition::ShowSignIn {
-                        server_url: entry.url,
-                        notice: None,
-                        error: Some(err.to_string()),
-                    });
-                }
+                // Transient or TLS error: preserve stored keyring token and run retry state machine.
+                self.handle_connection_failure(server_id, &err, is_active, &mut effects);
             }
         }
         self.push_badge_signal_if_changed(&mut effects);
@@ -1543,7 +1735,452 @@ impl ServerRuntime {
         effects
     }
 
+    pub fn on_loading_ceiling_elapsed(
+        &mut self,
+        server_id: &ServerId,
+        generation: LoadingGeneration,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return effects;
+        };
+        if slot.loading_generation != generation || !slot.loading_visible {
+            return effects;
+        }
+        slot.loading_visible = false;
+        if is_active {
+            effects
+                .shell
+                .push(ShellSignal::ActiveServerConnectionChanged);
+        }
+        effects
+    }
+
+    pub fn on_retry_timer_elapsed(
+        &mut self,
+        server_id: &ServerId,
+        generation: ConnectionGeneration,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return effects;
+        };
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return effects;
+        };
+        if slot.connection_generation != generation
+            || !matches!(slot.connection_phase, ConnectionPhase::Retrying { .. })
+        {
+            return effects;
+        }
+        if slot.session.is_some() {
+            if is_active {
+                effects.workspace = Some(WorkspaceTransition::ReloadActive {
+                    server_id: server_id.clone(),
+                    clear_caches: false,
+                });
+            } else {
+                effects.tasks.push(NetworkTask::PingServer {
+                    server_id: server_id.clone(),
+                    generation,
+                    server_url: entry.url,
+                });
+            }
+            return effects;
+        }
+        match self.cred_store.load_server_session(server_id.as_str()) {
+            Ok(Some(stored)) => {
+                self.enqueue_session_restore(server_id, stored, &mut effects);
+            }
+            Ok(None) => {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                slot.reset_live_state(false);
+                if is_active {
+                    effects.workspace = Some(WorkspaceTransition::ShowSignIn {
+                        server_url: entry.url,
+                        notice: None,
+                        error: None,
+                    });
+                }
+            }
+            Err(err) => {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                slot.reset_live_state(false);
+                if is_active {
+                    effects.workspace = Some(WorkspaceTransition::ShowSignIn {
+                        server_url: entry.url,
+                        notice: None,
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+        effects
+    }
+
+    pub fn on_ping_timer_elapsed(
+        &mut self,
+        server_id: &ServerId,
+        generation: ConnectionGeneration,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return effects;
+        };
+        let Some(slot) = self.slots.get(server_id) else {
+            return effects;
+        };
+        if slot.connection_generation != generation
+            || !matches!(
+                slot.connection_phase,
+                ConnectionPhase::Error {
+                    is_tls_error: false,
+                    ..
+                }
+            )
+        {
+            return effects;
+        }
+        effects.tasks.push(NetworkTask::PingServer {
+            server_id: server_id.clone(),
+            generation,
+            server_url: entry.url,
+        });
+        effects
+    }
+
+    pub fn on_ping_result(
+        &mut self,
+        server_id: &ServerId,
+        generation: ConnectionGeneration,
+        result: Result<(), MattermostError>,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return effects;
+        };
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return effects;
+        };
+        if slot.connection_generation != generation {
+            return effects;
+        }
+        let in_recoverable_error = matches!(
+            slot.connection_phase,
+            ConnectionPhase::Error {
+                is_tls_error: false,
+                ..
+            }
+        );
+        let in_retrying_with_session = slot.session.is_some()
+            && matches!(slot.connection_phase, ConnectionPhase::Retrying { .. });
+        if !in_recoverable_error && !in_retrying_with_session {
+            return effects;
+        }
+
+        match result {
+            Ok(()) => {
+                self.restart_connection_attempt(
+                    server_id,
+                    &entry.url,
+                    false,
+                    is_active,
+                    &mut effects,
+                );
+            }
+            Err(err) if in_retrying_with_session => {
+                self.handle_connection_failure(server_id, &err, is_active, &mut effects);
+            }
+            Err(err) => {
+                if let Some(kind) = err.tls_failure_kind() {
+                    slot.connection_generation = slot.connection_generation.next();
+                    slot.connection_phase = ConnectionPhase::Error {
+                        error_detail: err.to_string(),
+                        is_tls_error: true,
+                        tls_kind: Some(kind),
+                    };
+                } else {
+                    slot.connection_phase = ConnectionPhase::Error {
+                        error_detail: err.to_string(),
+                        is_tls_error: false,
+                        tls_kind: None,
+                    };
+                    effects
+                        .connection_timers
+                        .push(ConnectionTimerEffect::PingProbe {
+                            server_id: server_id.clone(),
+                            generation,
+                            delay: CONNECTION_PING_INTERVAL,
+                        });
+                }
+                if is_active {
+                    effects
+                        .shell
+                        .push(ShellSignal::ActiveServerConnectionChanged);
+                }
+            }
+        }
+        effects
+    }
+
+    pub fn retry_connection(
+        &mut self,
+        server_id: &ServerId,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let mut effects = RuntimeEffects::default();
+        self.restart_connection_attempt(server_id, &entry.url, false, is_active, &mut effects);
+        Ok(effects)
+    }
+
+    pub fn clear_cache_and_reload(
+        &mut self,
+        server_id: &ServerId,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let mut effects = RuntimeEffects::default();
+        self.restart_connection_attempt(server_id, &entry.url, true, is_active, &mut effects);
+        Ok(effects)
+    }
+
+    pub fn on_workspace_loaded(&mut self, server_id: &ServerId) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return effects;
+        };
+        let mut changed = false;
+        if slot.loading_visible {
+            slot.loading_visible = false;
+            slot.loading_generation = slot.loading_generation.next();
+            changed = true;
+        }
+        if slot.connection_phase != ConnectionPhase::Idle || slot.retries_attempted > 0 {
+            slot.connection_phase = ConnectionPhase::Idle;
+            slot.retries_attempted = 0;
+            slot.connection_generation = slot.connection_generation.next();
+            changed = true;
+        }
+        if changed && is_active {
+            effects
+                .shell
+                .push(ShellSignal::ActiveServerConnectionChanged);
+        }
+        effects
+    }
+
+    pub fn on_workspace_load_failed(
+        &mut self,
+        server_id: &ServerId,
+        err: MattermostError,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return effects;
+        };
+        let is_active = self.active_server_id().as_ref() == Some(server_id);
+        if err.is_unauthorized() {
+            self.evict_expired_server(server_id, &mut effects);
+            if is_active {
+                effects.workspace = Some(WorkspaceTransition::ShowSignIn {
+                    server_url: entry.url,
+                    notice: None,
+                    error: Some(
+                        "Your saved session has expired. Please sign in again.".to_string(),
+                    ),
+                });
+            }
+            self.push_badge_signal_if_changed(&mut effects);
+            return effects;
+        }
+        self.handle_connection_failure(server_id, &err, is_active, &mut effects);
+        effects
+    }
+
     // --- Internal helpers ---
+
+    fn start_loading_on_slot(
+        slot: &mut ConnectionSlot,
+        server_id: &ServerId,
+        effects: &mut RuntimeEffects,
+    ) {
+        slot.loading_visible = true;
+        slot.loading_generation = slot.loading_generation.next();
+        effects
+            .connection_timers
+            .push(ConnectionTimerEffect::LoadingCeiling {
+                server_id: server_id.clone(),
+                generation: slot.loading_generation,
+                delay: LOADING_SCREEN_CEILING,
+            });
+    }
+
+    fn restart_connection_attempt(
+        &mut self,
+        server_id: &ServerId,
+        server_url: &str,
+        clear_caches: bool,
+        is_active: bool,
+        effects: &mut RuntimeEffects,
+    ) {
+        let live_session = {
+            let slot = self.slots.entry(server_id.clone()).or_default();
+            slot.connection_generation = slot.connection_generation.next();
+            slot.retries_attempted = 0;
+            slot.connection_phase = ConnectionPhase::Idle;
+            slot.session.clone()
+        };
+
+        if let Some(session) = live_session {
+            if is_active {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                Self::start_loading_on_slot(slot, server_id, effects);
+                effects.workspace = Some(WorkspaceTransition::ReloadActive {
+                    server_id: server_id.clone(),
+                    clear_caches,
+                });
+            }
+            let sync_gen = {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                slot.sync_generation = slot.sync_generation.next();
+                slot.sync_generation
+            };
+            effects.tasks.push(NetworkTask::FetchRemoteInfo {
+                server_id: server_id.clone(),
+                server_url: server_url.to_string(),
+                is_canonical_check: false,
+            });
+            effects.tasks.push(NetworkTask::FetchTeamsUnread {
+                server_id: server_id.clone(),
+                generation: sync_gen,
+                session,
+            });
+            if is_active {
+                effects
+                    .shell
+                    .push(ShellSignal::ActiveServerConnectionChanged);
+            }
+            return;
+        }
+
+        match self.cred_store.load_server_session(server_id.as_str()) {
+            Ok(Some(stored)) => {
+                if is_active {
+                    let slot = self.slots.entry(server_id.clone()).or_default();
+                    Self::start_loading_on_slot(slot, server_id, effects);
+                    let restore_nav = self.navigation_states.get(server_id).cloned();
+                    effects.workspace = Some(WorkspaceTransition::AwaitRestore {
+                        server_url: server_url.to_string(),
+                        restore_nav,
+                    });
+                }
+                self.enqueue_session_restore(server_id, stored, effects);
+                effects.tasks.push(NetworkTask::FetchRemoteInfo {
+                    server_id: server_id.clone(),
+                    server_url: server_url.to_string(),
+                    is_canonical_check: false,
+                });
+            }
+            Ok(None) => {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                slot.loading_visible = false;
+                slot.loading_generation = slot.loading_generation.next();
+                if is_active {
+                    effects.workspace = Some(WorkspaceTransition::ShowSignIn {
+                        server_url: server_url.to_string(),
+                        notice: None,
+                        error: None,
+                    });
+                }
+            }
+            Err(err) => {
+                let slot = self.slots.entry(server_id.clone()).or_default();
+                slot.loading_visible = false;
+                slot.loading_generation = slot.loading_generation.next();
+                if is_active {
+                    effects.workspace = Some(WorkspaceTransition::ShowSignIn {
+                        server_url: server_url.to_string(),
+                        notice: None,
+                        error: Some(err),
+                    });
+                }
+            }
+        }
+        if is_active {
+            effects
+                .shell
+                .push(ShellSignal::ActiveServerConnectionChanged);
+        }
+    }
+
+    fn handle_connection_failure(
+        &mut self,
+        server_id: &ServerId,
+        err: &MattermostError,
+        is_active: bool,
+        effects: &mut RuntimeEffects,
+    ) {
+        let Some(slot) = self.slots.get_mut(server_id) else {
+            return;
+        };
+        slot.status = ServerConnectionStatus::Disconnected;
+        slot.connection_generation = slot.connection_generation.next();
+        let conn_gen = slot.connection_generation;
+
+        if let Some(kind) = err.tls_failure_kind() {
+            slot.loading_visible = false;
+            slot.loading_generation = slot.loading_generation.next();
+            slot.connection_phase = ConnectionPhase::Error {
+                error_detail: err.to_string(),
+                is_tls_error: true,
+                tls_kind: Some(kind),
+            };
+        } else if slot.retries_attempted < MAX_CONNECTION_RETRIES {
+            slot.retries_attempted += 1;
+            slot.connection_phase = ConnectionPhase::Retrying {
+                attempt: slot.retries_attempted,
+                max_attempts: MAX_CONNECTION_RETRIES,
+                error_detail: err.to_string(),
+            };
+            effects
+                .connection_timers
+                .push(ConnectionTimerEffect::Retry {
+                    server_id: server_id.clone(),
+                    generation: conn_gen,
+                    delay: CONNECTION_RETRY_INTERVAL,
+                });
+        } else {
+            slot.loading_visible = false;
+            slot.loading_generation = slot.loading_generation.next();
+            slot.connection_phase = ConnectionPhase::Error {
+                error_detail: err.to_string(),
+                is_tls_error: false,
+                tls_kind: None,
+            };
+            effects
+                .connection_timers
+                .push(ConnectionTimerEffect::PingProbe {
+                    server_id: server_id.clone(),
+                    generation: conn_gen,
+                    delay: CONNECTION_PING_INTERVAL,
+                });
+        }
+
+        if is_active {
+            effects
+                .shell
+                .push(ShellSignal::ActiveServerConnectionChanged);
+        }
+    }
 
     fn enqueue_session_restore(
         &mut self,
@@ -1622,25 +2259,50 @@ impl ServerRuntime {
         let restore_nav = override_nav.or_else(|| self.navigation_states.remove(&target_id));
 
         // Zero-reconnect instant promotion if target already has a live background session.
-        if let Some(slot) = self.slots.get(&target_id)
+        if let Some(slot) = self.slots.get_mut(&target_id)
             && let Some(session) = slot.session.clone()
         {
+            let own_status = slot.own_status.clone();
+            Self::start_loading_on_slot(slot, &target_id, &mut effects);
             effects.workspace = Some(WorkspaceTransition::Activate {
                 server_id: target_id,
                 server_url: entry.url,
                 session,
-                own_status: slot.own_status.clone(),
+                own_status,
                 restore_nav,
             });
             return effects;
         }
 
         // If a restore is already in flight for this Server, wait for it instead of duplicating.
-        if self.slots.get(&target_id).is_some_and(|s| s.restoring) {
+        if let Some(slot) = self.slots.get_mut(&target_id)
+            && slot.restoring
+        {
+            if !matches!(slot.connection_phase, ConnectionPhase::Error { .. }) {
+                Self::start_loading_on_slot(slot, &target_id, &mut effects);
+            }
             effects.workspace = Some(WorkspaceTransition::AwaitRestore {
                 server_url: entry.url,
                 restore_nav,
             });
+            return effects;
+        }
+
+        // If this Server is already showing ConnectionErrorView or retrying, preserve that state
+        // while clearing the previous Server's active session from the viewport.
+        if let Some(slot) = self.slots.get(&target_id)
+            && matches!(
+                slot.connection_phase,
+                ConnectionPhase::Error { .. } | ConnectionPhase::Retrying { .. }
+            )
+        {
+            effects.workspace = Some(WorkspaceTransition::AwaitRestore {
+                server_url: entry.url,
+                restore_nav,
+            });
+            effects
+                .shell
+                .push(ShellSignal::ActiveServerConnectionChanged);
             return effects;
         }
 
@@ -1650,6 +2312,7 @@ impl ServerRuntime {
                 slot.restoring = true;
                 slot.auth_generation = slot.auth_generation.wrapping_add(1);
                 let auth_generation = slot.auth_generation;
+                Self::start_loading_on_slot(slot, &target_id, &mut effects);
                 effects.tasks.push(NetworkTask::ValidateStoredSession {
                     server_id: target_id.clone(),
                     auth_generation,
@@ -1709,6 +2372,7 @@ fn merge_effects(dst: &mut RuntimeEffects, src: RuntimeEffects) {
     dst.ws.extend(src.ws);
     dst.tasks.extend(src.tasks);
     dst.timers.extend(src.timers);
+    dst.connection_timers.extend(src.connection_timers);
     if src.workspace.is_some() {
         dst.workspace = src.workspace;
     }
