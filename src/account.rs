@@ -22,6 +22,7 @@ use crate::custom_status::{
 use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::LoginSuccess;
 use crate::sidebar::status_color;
+use crate::zoom::rem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceStatus {
@@ -383,7 +384,7 @@ fn render_avatar_with_status_badge(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size_px))
+        .size(rem(size_px))
         .rounded_full()
         .bg(cx.theme().muted)
         .flex_shrink_0()
@@ -400,7 +401,7 @@ fn render_avatar_with_status_badge(
                 .absolute()
                 .right(px(-1.))
                 .bottom(px(-1.))
-                .size(px(badge_px))
+                .size(rem(badge_px))
                 .rounded_full()
                 .border_1()
                 .border_color(cx.theme().background)
@@ -454,8 +455,8 @@ pub fn render_account_menu_trigger(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(26.))
-                    .rounded(px(6.))
+                    .size(rem(26.))
+                    .rounded(rem(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().secondary_hover))
                     .child(render_emoji_glyph(glyph, 16., is_custom, cx))
@@ -470,7 +471,7 @@ pub fn render_account_menu_trigger(
                 .flex()
                 .items_center()
                 .justify_center()
-                .p(px(2.))
+                .p(rem(2.))
                 .rounded_full()
                 .cursor_pointer()
                 .when(is_open, |s| s.bg(cx.theme().accent))
@@ -525,144 +526,277 @@ pub fn render_account_menu_popover(
         )
         .child(
             div()
-                .h_flex()
+                .v_flex()
                 .w_full()
-                .justify_end()
-                .items_start()
-                .gap_1p5()
-                .pt(TITLE_BAR_HEIGHT + px(42.))
-                .pr_3()
-                .when(app.account_menu.dnd_submenu_open, |this| {
-                    this.child(render_dnd_clear_after_submenu(cx))
-                })
+                .pt(TITLE_BAR_HEIGHT)
+                .child(div().h(rem(42.)).flex_shrink_0())
                 .child(
                     div()
-                        .id("account-menu-popover")
-                        .v_flex()
-                        .w(px(264.))
-                        .py_1p5()
-                        .rounded(cx.theme().radius_lg)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().popover)
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
+                        .h_flex()
+                        .w_full()
+                        .justify_end()
+                        .items_start()
+                        .gap_1p5()
+                        .pr_3()
+                        .when(app.account_menu.dnd_submenu_open, |this| {
+                            this.child(render_dnd_clear_after_submenu(cx))
                         })
                         .child(
                             div()
-                                .id("account-menu-identity-header")
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2p5()
-                                .px_3()
-                                .py_2()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(cx.theme().secondary_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_profile_modal(cx);
-                                }))
-                                .child(render_avatar_with_status_badge(
-                                    app,
-                                    session,
-                                    36.,
-                                    10.,
-                                    current_status,
-                                    cx,
-                                ))
+                                .id("account-menu-popover")
+                                .v_flex()
+                                .w(rem(264.))
+                                .py_1p5()
+                                .rounded(cx.theme().radius_lg)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().popover)
+                                .shadow_lg()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     div()
-                                        .v_flex()
-                                        .min_w_0()
-                                        .flex_1()
+                                        .id("account-menu-identity-header")
+                                        .h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .px_3()
+                                        .py_2()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_profile_modal(cx);
+                                        }))
+                                        .child(render_avatar_with_status_badge(
+                                            app,
+                                            session,
+                                            36.,
+                                            10.,
+                                            current_status,
+                                            cx,
+                                        ))
                                         .child(
-                                            Label::new(display_name)
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            Label::new(username)
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            Label::new(current_status.label())
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground),
+                                            div()
+                                                .v_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    Label::new(display_name)
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate(),
+                                                )
+                                                .child(
+                                                    Label::new(username)
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate(),
+                                                )
+                                                .child(
+                                                    Label::new(current_status.label())
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground),
+                                                ),
                                         ),
-                                ),
-                        )
-                        .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        .when(current_status == PresenceStatus::OutOfOffice, |this| {
-                            this.child(
-                                div()
-                                    .id("account-status-ooo")
-                                    .h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1p5()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary_hover))
-                                    .child(
+                                )
+                                .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                                .when(current_status == PresenceStatus::OutOfOffice, |this| {
+                                    this.child(
                                         div()
+                                            .id("account-status-ooo")
                                             .h_flex()
+                                            .w_full()
                                             .items_center()
-                                            .gap_2p5()
-                                            .min_w_0()
-                                            .flex_1()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_1p5()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
                                             .child(
                                                 div()
-                                                    .size(px(9.))
-                                                    .rounded_full()
-                                                    .bg(status_color("ooo"))
-                                                    .flex_shrink_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .v_flex()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap_2p5()
                                                     .min_w_0()
+                                                    .flex_1()
                                                     .child(
-                                                        Label::new("Out of Office")
-                                                            .text_sm()
-                                                            .text_color(cx.theme().foreground),
+                                                        div()
+                                                            .size(rem(9.))
+                                                            .rounded_full()
+                                                            .bg(status_color("ooo"))
+                                                            .flex_shrink_0(),
                                                     )
                                                     .child(
-                                                        Label::new("Automatic replies are enabled")
-                                                            .text_xs()
-                                                            .text_color(
-                                                                cx.theme().muted_foreground,
+                                                        div()
+                                                            .v_flex()
+                                                            .min_w_0()
+                                                            .child(
+                                                                Label::new("Out of Office")
+                                                                    .text_sm()
+                                                                    .text_color(
+                                                                        cx.theme().foreground,
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                Label::new(
+                                                                    "Automatic replies are enabled",
+                                                                )
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                ),
                                                             ),
                                                     ),
-                                            ),
+                                            )
+                                            .child(icon(
+                                                AssetIconName::Check,
+                                                14.,
+                                                cx.theme().primary,
+                                                cx,
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_own_presence_status(
+                                                    PresenceStatus::Online,
+                                                    cx,
+                                                );
+                                            })),
                                     )
-                                    .child(icon(AssetIconName::Check, 14., cx.theme().primary, cx))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_own_presence_status(PresenceStatus::Online, cx);
-                                    })),
-                            )
-                            .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        })
-                        .when(custom_status_enabled, |this| {
-                            this.child(match active_custom_status {
-                                Some(cs) => {
-                                    let (glyph, is_custom) =
-                                        resolve_custom_status_emoji(&cs, &app.custom_emojis);
-                                    let expiry_label = format_expiry_summary(&cs, &now);
-                                    let status_text = if cs.text.trim().is_empty() {
-                                        "Custom status".to_string()
-                                    } else {
-                                        cs.text.clone()
-                                    };
+                                    .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                                })
+                                .when(custom_status_enabled, |this| {
+                                    this.child(match active_custom_status {
+                                        Some(cs) => {
+                                            let (glyph, is_custom) = resolve_custom_status_emoji(
+                                                &cs,
+                                                &app.custom_emojis,
+                                            );
+                                            let expiry_label = format_expiry_summary(&cs, &now);
+                                            let status_text = if cs.text.trim().is_empty() {
+                                                "Custom status".to_string()
+                                            } else {
+                                                cs.text.clone()
+                                            };
+
+                                            div()
+                                                .id("account-menu-custom-status-row")
+                                                .h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .px_3()
+                                                .py_1p5()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(cx.theme().secondary_hover))
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(render_emoji_glyph(
+                                                            glyph, 15., is_custom, cx,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .v_flex()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .child(
+                                                                    Label::new(status_text)
+                                                                        .text_sm()
+                                                                        .text_color(
+                                                                            cx.theme().foreground,
+                                                                        )
+                                                                        .truncate(),
+                                                                )
+                                                                .when_some(
+                                                                    expiry_label,
+                                                                    |col, exp| {
+                                                                        col.child(
+                                                                Label::new(exp)
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    ),
+                                                            )
+                                                                    },
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("account-menu-clear-custom-status-btn")
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(rem(22.))
+                                                        .rounded(rem(4.))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(cx.theme().accent))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                            },
+                                                        )
+                                                        .child(icon(
+                                                            AssetIconName::Close,
+                                                            12.,
+                                                            cx.theme().muted_foreground,
+                                                            cx,
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.clear_custom_status(cx);
+                                                        })),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_custom_status_modal(Some(window), cx);
+                                                }))
+                                                .into_any_element()
+                                        }
+                                        None => div()
+                                            .id("account-menu-set-custom-status-btn")
+                                            .h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .px_3()
+                                            .py_1p5()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary_hover))
+                                            .child(render_emoji_glyph(
+                                                emoji_display(DEFAULT_CUSTOM_STATUS_EMOJI),
+                                                15.,
+                                                false,
+                                                cx,
+                                            ))
+                                            .child(
+                                                Label::new("Set custom status")
+                                                    .text_sm()
+                                                    .text_color(cx.theme().foreground),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_custom_status_modal(Some(window), cx);
+                                            }))
+                                            .into_any_element(),
+                                    })
+                                    .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
+                                })
+                                .children(statuses.into_iter().map(|(status, subtitle)| {
+                                    let is_selected = current_status == status;
+                                    let is_dnd = status == PresenceStatus::DoNotDisturb;
+                                    let row_id = format!("account-status-{}", status.as_str());
+                                    let dot_color = status_color(status.as_str());
 
                                     div()
-                                        .id("account-menu-custom-status-row")
+                                        .id(row_id)
                                         .h_flex()
                                         .w_full()
                                         .items_center()
@@ -672,6 +806,20 @@ pub fn render_account_menu_popover(
                                         .py_1p5()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                            if is_dnd && *hovered {
+                                                if !this.account_menu.dnd_submenu_open {
+                                                    this.account_menu.dnd_submenu_open = true;
+                                                    cx.notify();
+                                                }
+                                            } else if !is_dnd
+                                                && *hovered
+                                                && this.account_menu.dnd_submenu_open
+                                            {
+                                                this.account_menu.dnd_submenu_open = false;
+                                                cx.notify();
+                                            }
+                                        }))
                                         .child(
                                             div()
                                                 .h_flex()
@@ -679,23 +827,25 @@ pub fn render_account_menu_popover(
                                                 .gap_2p5()
                                                 .min_w_0()
                                                 .flex_1()
-                                                .child(render_emoji_glyph(
-                                                    glyph, 15., is_custom, cx,
-                                                ))
+                                                .child(
+                                                    div()
+                                                        .size(rem(9.))
+                                                        .rounded_full()
+                                                        .bg(dot_color)
+                                                        .flex_shrink_0(),
+                                                )
                                                 .child(
                                                     div()
                                                         .v_flex()
                                                         .min_w_0()
-                                                        .flex_1()
                                                         .child(
-                                                            Label::new(status_text)
+                                                            Label::new(status.label())
                                                                 .text_sm()
-                                                                .text_color(cx.theme().foreground)
-                                                                .truncate(),
+                                                                .text_color(cx.theme().foreground),
                                                         )
-                                                        .when_some(expiry_label, |col, exp| {
-                                                            col.child(
-                                                                Label::new(exp)
+                                                        .when_some(subtitle, |this, sub| {
+                                                            this.child(
+                                                                Label::new(sub)
                                                                     .text_xs()
                                                                     .text_color(
                                                                         cx.theme().muted_foreground,
@@ -706,216 +856,100 @@ pub fn render_account_menu_popover(
                                         )
                                         .child(
                                             div()
-                                                .id("account-menu-clear-custom-status-btn")
-                                                .flex()
+                                                .h_flex()
                                                 .items_center()
-                                                .justify_center()
-                                                .size(px(22.))
-                                                .rounded(px(4.))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(cx.theme().accent))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
+                                                .gap_1()
+                                                .when(is_selected, |this| {
+                                                    this.child(icon(
+                                                        AssetIconName::Check,
+                                                        14.,
+                                                        cx.theme().primary,
+                                                        cx,
+                                                    ))
                                                 })
-                                                .child(icon(
-                                                    AssetIconName::Close,
-                                                    12.,
-                                                    cx.theme().muted_foreground,
-                                                    cx,
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.clear_custom_status(cx);
-                                                })),
+                                                .when(is_dnd, |this| {
+                                                    this.child(icon(
+                                                        AssetIconName::ChevronRight,
+                                                        14.,
+                                                        cx.theme().muted_foreground,
+                                                        cx,
+                                                    ))
+                                                }),
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_custom_status_modal(Some(window), cx);
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_dnd {
+                                                this.set_dnd_with_duration(
+                                                    DndDuration::DontClear,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.set_own_presence_status(status, cx);
+                                            }
                                         }))
-                                        .into_any_element()
-                                }
-                                None => div()
-                                    .id("account-menu-set-custom-status-btn")
-                                    .h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .px_3()
-                                    .py_1p5()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary_hover))
-                                    .child(render_emoji_glyph(
-                                        emoji_display(DEFAULT_CUSTOM_STATUS_EMOJI),
-                                        15.,
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(
-                                        Label::new("Set custom status")
-                                            .text_sm()
-                                            .text_color(cx.theme().foreground),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_custom_status_modal(Some(window), cx);
-                                    }))
-                                    .into_any_element(),
-                            })
-                            .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        })
-                        .children(statuses.into_iter().map(|(status, subtitle)| {
-                            let is_selected = current_status == status;
-                            let is_dnd = status == PresenceStatus::DoNotDisturb;
-                            let row_id = format!("account-status-{}", status.as_str());
-                            let dot_color = status_color(status.as_str());
-
-                            div()
-                                .id(row_id)
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_3()
-                                .py_1p5()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(cx.theme().secondary_hover))
-                                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                    if is_dnd && *hovered {
-                                        if !this.account_menu.dnd_submenu_open {
-                                            this.account_menu.dnd_submenu_open = true;
-                                            cx.notify();
-                                        }
-                                    } else if !is_dnd
-                                        && *hovered
-                                        && this.account_menu.dnd_submenu_open
-                                    {
-                                        this.account_menu.dnd_submenu_open = false;
-                                        cx.notify();
-                                    }
                                 }))
+                                .when_some(app.account_menu.error.as_ref(), |this, err| {
+                                    this.child(
+                                        div().px_3().py_1().child(
+                                            Label::new(err.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().danger),
+                                        ),
+                                    )
+                                })
+                                .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
                                 .child(
                                     div()
+                                        .id("account-menu-profile-btn")
                                         .h_flex()
+                                        .w_full()
                                         .items_center()
                                         .gap_2p5()
-                                        .min_w_0()
-                                        .flex_1()
+                                        .px_3()
+                                        .py_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .child(icon(
+                                            AssetIconName::User,
+                                            14.,
+                                            cx.theme().muted_foreground,
+                                            cx,
+                                        ))
                                         .child(
-                                            div()
-                                                .size(px(9.))
-                                                .rounded_full()
-                                                .bg(dot_color)
-                                                .flex_shrink_0(),
+                                            Label::new("Profile")
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground),
                                         )
-                                        .child(
-                                            div()
-                                                .v_flex()
-                                                .min_w_0()
-                                                .child(
-                                                    Label::new(status.label())
-                                                        .text_sm()
-                                                        .text_color(cx.theme().foreground),
-                                                )
-                                                .when_some(subtitle, |this, sub| {
-                                                    this.child(
-                                                        Label::new(sub).text_xs().text_color(
-                                                            cx.theme().muted_foreground,
-                                                        ),
-                                                    )
-                                                }),
-                                        ),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_profile_modal(cx);
+                                        })),
                                 )
+                                .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
                                 .child(
                                     div()
+                                        .id("account-menu-logout-btn")
                                         .h_flex()
+                                        .w_full()
                                         .items_center()
-                                        .gap_1()
-                                        .when(is_selected, |this| {
-                                            this.child(icon(
-                                                AssetIconName::Check,
-                                                14.,
-                                                cx.theme().primary,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(is_dnd, |this| {
-                                            this.child(icon(
-                                                AssetIconName::ChevronRight,
-                                                14.,
-                                                cx.theme().muted_foreground,
-                                                cx,
-                                            ))
-                                        }),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_dnd {
-                                        this.set_dnd_with_duration(DndDuration::DontClear, cx);
-                                    } else {
-                                        this.set_own_presence_status(status, cx);
-                                    }
-                                }))
-                        }))
-                        .when_some(app.account_menu.error.as_ref(), |this, err| {
-                            this.child(
-                                div().px_3().py_1().child(
-                                    Label::new(err.clone())
-                                        .text_xs()
-                                        .text_color(cx.theme().danger),
+                                        .gap_2p5()
+                                        .px_3()
+                                        .py_1p5()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().secondary_hover))
+                                        .child(icon(
+                                            AssetIconName::LogOut,
+                                            14.,
+                                            cx.theme().muted_foreground,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Label::new("Log out")
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sign_out(window, cx);
+                                        })),
                                 ),
-                            )
-                        })
-                        .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        .child(
-                            div()
-                                .id("account-menu-profile-btn")
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2p5()
-                                .px_3()
-                                .py_1p5()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(cx.theme().secondary_hover))
-                                .child(icon(
-                                    AssetIconName::User,
-                                    14.,
-                                    cx.theme().muted_foreground,
-                                    cx,
-                                ))
-                                .child(
-                                    Label::new("Profile")
-                                        .text_sm()
-                                        .text_color(cx.theme().foreground),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_profile_modal(cx);
-                                })),
-                        )
-                        .child(div().h(px(1.)).w_full().my_1().bg(cx.theme().border))
-                        .child(
-                            div()
-                                .id("account-menu-logout-btn")
-                                .h_flex()
-                                .w_full()
-                                .items_center()
-                                .gap_2p5()
-                                .px_3()
-                                .py_1p5()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(cx.theme().secondary_hover))
-                                .child(icon(
-                                    AssetIconName::LogOut,
-                                    14.,
-                                    cx.theme().muted_foreground,
-                                    cx,
-                                ))
-                                .child(
-                                    Label::new("Log out")
-                                        .text_sm()
-                                        .text_color(cx.theme().foreground),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.sign_out(window, cx);
-                                })),
                         ),
                 ),
         )
@@ -933,9 +967,9 @@ fn render_dnd_clear_after_submenu(cx: &mut Context<LoginApp>) -> AnyElement {
     div()
         .id("dnd-clear-after-submenu")
         .v_flex()
-        .w(px(210.))
+        .w(rem(210.))
         .py_1p5()
-        .mt(px(88.))
+        .mt(rem(88.))
         .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border)
@@ -1031,7 +1065,7 @@ pub fn render_dnd_custom_time_modal(
             div()
                 .id("dnd-custom-time-modal")
                 .v_flex()
-                .w(px(380.))
+                .w(rem(380.))
                 .p_5()
                 .gap_3()
                 .rounded(cx.theme().radius_lg)
@@ -1074,7 +1108,7 @@ pub fn render_dnd_custom_time_modal(
                         .child(
                             div()
                                 .v_flex()
-                                .w(px(120.))
+                                .w(rem(120.))
                                 .gap_1()
                                 .child(
                                     Label::new("Time (HH:MM)")
@@ -1157,7 +1191,7 @@ pub fn render_ooo_reset_confirm_modal(
             div()
                 .id("ooo-reset-confirm-modal")
                 .v_flex()
-                .w(px(400.))
+                .w(rem(400.))
                 .p_5()
                 .gap_3()
                 .rounded(cx.theme().radius_lg)
@@ -1196,8 +1230,8 @@ pub fn render_ooo_reset_confirm_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(16.))
-                                .rounded(px(4.))
+                                .size(rem(16.))
+                                .rounded(rem(4.))
                                 .border_1()
                                 .border_color(if modal.dont_ask_again {
                                     cx.theme().primary

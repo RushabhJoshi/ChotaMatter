@@ -17,6 +17,7 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::TlsFailureKind;
+use crate::zoom::rem;
 
 use super::config::ServerConfigEntry;
 use super::runtime::{
@@ -960,7 +961,7 @@ pub(crate) fn render_server_switcher_dropdown(
                 div()
                     .id("server-switcher-menu")
                     .v_flex()
-                    .w(px(320.))
+                    .w(rem(320.))
                     .p_1p5()
                     .gap_1()
                     .rounded(cx.theme().radius_lg)
@@ -1278,7 +1279,7 @@ fn render_add_server_card(
             "add-server-onboarding-card"
         })
         .v_flex()
-        .w(px(440.))
+        .w(rem(440.))
         .p_6()
         .gap_4()
         .rounded(cx.theme().radius_lg)
@@ -1427,7 +1428,7 @@ pub(crate) fn render_loading_screen(
         .child(
             div()
                 .v_flex()
-                .w(px(420.))
+                .w(rem(420.))
                 .p_6()
                 .gap_4()
                 .items_center()
@@ -1556,7 +1557,7 @@ pub(crate) fn render_connection_error_view(
         .child(
             div()
                 .v_flex()
-                .w(px(540.))
+                .w(rem(540.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1724,7 +1725,7 @@ pub(crate) fn render_incompatible_error_view(
         .child(
             div()
                 .v_flex()
-                .w(px(480.))
+                .w(rem(480.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1843,7 +1844,7 @@ pub(crate) fn render_edit_server_modal(
             div()
                 .id("edit-server-modal-card")
                 .v_flex()
-                .w(px(440.))
+                .w(rem(440.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1999,7 +2000,7 @@ pub(crate) fn render_server_confirm_modal(
             div()
                 .id("server-confirm-modal-card")
                 .v_flex()
-                .w(px(400.))
+                .w(rem(400.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
