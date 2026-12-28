@@ -553,6 +553,176 @@ pub(crate) fn render_server_switcher_button(
         .child(icon(AssetIconName::ChevronDown, 12., muted, cx))
 }
 
+pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElement {
+    let Some(server_id) = app.server_runtime.active_server_id() else {
+        return div().id("tab-bar").h_flex().flex_1().min_w_0();
+    };
+    let Some(snap) = app.server_runtime.tab_bar_snapshot(&server_id) else {
+        return div().id("tab-bar").h_flex().flex_1().min_w_0();
+    };
+
+    let fg = cx.theme().foreground;
+    let muted = cx.theme().muted_foreground;
+    let active_bg = cx.theme().background;
+    let border = cx.theme().border;
+    let hover_bg = cx.theme().secondary_hover;
+    let primary = cx.theme().primary;
+    let danger = cx.theme().danger;
+    let fg_on_accent = cx.theme().primary_foreground;
+    let radius = cx.theme().radius;
+
+    let mut bar = div()
+        .id("tab-bar")
+        .h_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .gap_1()
+        .pl_1p5()
+        .pr_2()
+        .overflow_hidden();
+
+    for (idx, tab) in snap.tabs.iter().enumerate() {
+        let is_active = tab.is_active;
+        let has_mentions = matches!(tab.badge, ServerRowBadge::Mentions(_));
+        let badge_el = match &tab.badge {
+            ServerRowBadge::SessionExpired => Some(
+                div()
+                    .px_1()
+                    .rounded_full()
+                    .bg(danger)
+                    .child(
+                        Label::new("!")
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(fg_on_accent),
+                    )
+                    .into_any_element(),
+            ),
+            other => render_badge_pill(other, primary, danger, fg_on_accent),
+        };
+        let tab_id_click = tab.id.clone();
+        let tab_id_close = tab.id.clone();
+        let can_close = tab.can_close;
+
+        let pill = div()
+            .id(("tab-item", idx))
+            .h_flex()
+            .h(px(28.))
+            .min_w(if has_mentions { px(66.) } else { px(60.) })
+            .max_w(px(224.))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .rounded(radius)
+            .cursor_pointer()
+            .when(is_active, |s| {
+                s.bg(active_bg).border_1().border_color(border)
+            })
+            .when(!is_active, |s| s.hover(move |h| h.bg(hover_bg)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.switch_to_tab(tab_id_click.clone(), window, cx);
+            }))
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    Label::new(tab.title.clone())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(if is_active { fg } else { muted })
+                        .truncate(),
+                ),
+            )
+            .children(badge_el)
+            .when(can_close, |s| {
+                s.child(
+                    div()
+                        .id(("tab-close", idx))
+                        .flex()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .hover(move |h| h.bg(hover_bg).text_color(fg))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_tab(tab_id_close.clone(), window, cx);
+                        }))
+                        .child(Label::new("×").text_xs().font_medium().text_color(muted)),
+                )
+            });
+        bar = bar.child(pill);
+    }
+
+    if snap.is_view_limit_reached {
+        bar = bar
+            .child(
+                div()
+                    .id("tab-bar-new-tab-btn")
+                    .flex()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius)
+                    .opacity(0.45)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .child(icon(AssetIconName::Plus, 13., muted, cx)),
+            )
+            .child(
+                div().flex_shrink_0().pl_1().child(
+                    Label::new(format!(
+                        "{}/{} across all servers",
+                        snap.total_views, snap.view_limit
+                    ))
+                    .text_xs()
+                    .text_color(muted),
+                ),
+            );
+    } else {
+        bar = bar.child(
+            div()
+                .id("tab-bar-new-tab-btn")
+                .flex()
+                .w(px(26.))
+                .h(px(26.))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(radius)
+                .cursor_pointer()
+                .hover(move |h| h.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_new_tab(window, cx);
+                }))
+                .child(icon(AssetIconName::Plus, 13., muted, cx)),
+        );
+    }
+
+    bar
+}
+
 #[derive(Clone)]
 struct DraggedServerRow {
     server_id: ServerId,

@@ -1,6 +1,7 @@
 mod config;
 mod credentials;
 mod runtime;
+mod tabs;
 mod ui;
 mod validation;
 
@@ -14,7 +15,10 @@ pub use runtime::{
     WorkspaceTransition, WsGeneration,
 };
 #[cfg(test)]
-pub use runtime::{ServerRowBadge, SyncGeneration, format_mention_badge};
+pub use runtime::{RuntimeError, ServerRowBadge, SyncGeneration, format_mention_badge};
+#[cfg(test)]
+pub use tabs::ViewKind;
+pub use tabs::{TabContext, TabShortcut, TabSnapshot, ViewId, parse_tab_shortcut};
 pub use ui::{
     AddServerFormState, EditServerFormState, GlobalServerShortcut, ServerSwitcherKeyAction,
     ServerSwitcherState, parse_global_server_shortcut,
@@ -22,7 +26,7 @@ pub use ui::{
 pub(crate) use ui::{
     render_add_server_modal, render_add_server_onboarding, render_edit_server_modal,
     render_incompatible_error_view, render_server_confirm_modal, render_server_switcher_button,
-    render_server_switcher_dropdown,
+    render_server_switcher_dropdown, render_tab_bar,
 };
 pub use validation::{
     ProbeError, ServerProbe, ServerRemoteInfo, validate_server_url_against_entries,
@@ -864,5 +868,496 @@ mod tests {
         assert_eq!(snap.active_index, None);
         assert_eq!(snap.active_label, "No servers configured");
         assert!(snap.rows.is_empty());
+    }
+
+    #[test]
+    fn view_limit_defaults_to_15_persists_floors_at_server_count_and_tabs_are_ephemeral() {
+        let cfg = temp_config_path("view-limit");
+        let creds = InMemoryCredentialStore::default();
+
+        // Write a legacy v4 config without view_limit to verify default 15.
+        std::fs::write(
+            &cfg,
+            r#"{
+                "version": 4,
+                "servers": [
+                    { "id": "s1", "name": "Alpha", "url": "https://a.example.com", "order": 0 },
+                    { "id": "s2", "name": "Beta", "url": "https://b.example.com", "order": 1 }
+                ],
+                "last_active_server": 0
+            }"#,
+        )
+        .unwrap();
+
+        let (mut rt, _) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        assert_eq!(rt.view_limit(), 15);
+        assert_eq!(rt.total_view_count(), 2);
+
+        // Flooring: setting below server count (2) floors at 2.
+        rt.set_view_limit(1).unwrap();
+        assert_eq!(rt.view_limit(), 2);
+
+        // Adding a 3rd server auto-bumps view_limit to 3 and persists it.
+        rt.add_server("Gamma".into(), "https://c.example.com".into(), None, None)
+            .unwrap();
+        assert_eq!(rt.view_limit(), 3);
+        assert_eq!(rt.total_view_count(), 3);
+
+        // Persisted JSON contains view_limit: 3 and no tabs field.
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["view_limit"], 3);
+        assert!(json.get("tabs").is_none());
+
+        // Set limit higher, open a secondary tab, restart -> secondary tab is NOT restored.
+        rt.set_view_limit(5).unwrap();
+        let id_s1 = ServerId("s1".into());
+        rt.open_new_tab(&id_s1, None).unwrap();
+        assert_eq!(rt.total_view_count(), 4);
+
+        let (reloaded, _) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds)).unwrap();
+        assert_eq!(reloaded.view_limit(), 5);
+        assert_eq!(reloaded.total_view_count(), 3);
+        assert_eq!(reloaded.tab_bar_snapshot(&id_s1).unwrap().tabs.len(), 1);
+    }
+
+    #[test]
+    fn tabs_primary_invariant_neighbor_promotion_cloning_and_global_view_limit() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+
+        // Set global view_limit = 4 across both servers (2 primary tabs already open).
+        rt.set_view_limit(4).unwrap();
+        assert_eq!(rt.total_view_count(), 2);
+
+        // Closing the last tab on a server is a no-op.
+        let primary_a = rt.active_tab_snapshot(&id_a).unwrap().id;
+        let noop = rt.close_tab(&id_a, &primary_a, None).unwrap();
+        assert!(noop.is_empty());
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 1);
+
+        // Opening a new tab clones the current tab's active team & channel.
+        let ctx_a = TabContext {
+            team_id: Some("t1".into()),
+            team_name: Some("Core".into()),
+            channel_id: Some("c-gen".into()),
+            channel_name: Some("General".into()),
+            active_thread_root_id: Some("r1".into()),
+            rhs_mode: crate::search::RhsMode::Thread,
+        };
+        let (tab_a2, _) = rt.open_new_tab(&id_a, Some(ctx_a)).unwrap();
+        let snap_a2 = rt.active_tab_snapshot(&id_a).unwrap();
+        assert_eq!(snap_a2.id, tab_a2);
+        assert!(!snap_a2.is_primary);
+        assert_eq!(snap_a2.team_id.as_deref(), Some("t1"));
+        assert_eq!(snap_a2.channel_id.as_deref(), Some("c-gen"));
+        assert!(snap_a2.active_thread_root_id.is_none());
+
+        // Open 1 more tab on B -> hits global limit of 4 across all servers.
+        let (tab_b2, _) = rt.open_new_tab(&id_b, None).unwrap();
+        assert_eq!(rt.total_view_count(), 4);
+        assert!(rt.is_view_limit_reached());
+        assert!(
+            rt.tab_bar_snapshot(&id_a)
+                .unwrap()
+                .view_limit_message
+                .contains("across all servers")
+        );
+
+        let err = rt.open_new_tab(&id_a, None).unwrap_err();
+        assert_eq!(err, RuntimeError::ViewLimitReached { limit: 4 });
+        assert!(err.to_string().contains("across all servers"));
+
+        // Close tab on B to free a slot, then open a 3rd tab on A.
+        rt.close_tab(&id_b, &tab_b2, None).unwrap();
+        let (tab_a3, _) = rt.open_new_tab(&id_a, None).unwrap();
+
+        // Order on A is [primary_a, tab_a2, tab_a3].
+        // Closing primary_a (index 0) promotes neighbor index + 1 (tab_a2).
+        rt.close_tab(&id_a, &primary_a, None).unwrap();
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        assert_eq!(bar.tabs.len(), 2);
+        assert_eq!(bar.tabs[0].id, tab_a2);
+        assert!(bar.tabs[0].is_primary);
+        assert_eq!(bar.tabs[1].id, tab_a3);
+        assert!(!bar.tabs[1].is_primary);
+
+        // Now close tab_a3 (index 1) while A is active: promotes neighbor index - 1 (tab_a2).
+        rt.switch_to(&id_a, None).unwrap();
+        rt.switch_tab(&id_a, &tab_a3, None).unwrap();
+        let close_fx = rt.close_tab(&id_a, &tab_a3, None).unwrap();
+        assert!(matches!(
+            close_fx.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref server_id, ref tab })
+                if server_id == &id_a && tab.id == tab_a2
+        ));
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        assert_eq!(bar.tabs.len(), 1);
+        assert_eq!(bar.tabs[0].kind, ViewKind::Tab);
+        assert!(bar.tabs[0].is_primary);
+        assert_eq!(bar.active_tab_id, Some(tab_a2.clone()));
+
+        // Re-open one tab and close index 1 while it is primary -> promotes index - 1 (index 0).
+        let (tab_a4, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.close_tab(&id_a, &tab_a2, None).unwrap(); // tab_a4 becomes primary (index 0)
+        let (tab_a5, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.switch_tab(&id_a, &tab_a4, None).unwrap();
+        rt.close_tab(&id_a, &tab_a4, None).unwrap();
+        assert!(rt.tab_bar_snapshot(&id_a).unwrap().tabs[0].is_primary);
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs[0].id, tab_a5);
+    }
+
+    #[test]
+    fn server_switch_restores_last_active_tab_and_cycling_wraps() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        rt.sign_in(
+            Some(&id_a),
+            fake_session("https://a.example.com", "u1", "tok-a"),
+        )
+        .unwrap();
+        rt.sign_in(
+            Some(&id_b),
+            fake_session("https://b.example.com", "u2", "tok-b"),
+        )
+        .unwrap();
+
+        rt.switch_to(&id_a, None).unwrap();
+        let tab_a1 = rt.active_tab_snapshot(&id_a).unwrap().id;
+        let (tab_a2, _) = rt
+            .open_new_tab(
+                &id_a,
+                Some(TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Eng".into()),
+                    channel_id: Some("c1".into()),
+                    channel_name: Some("Town Square".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let (tab_a3, _) = rt
+            .open_new_tab(
+                &id_a,
+                Some(TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Eng".into()),
+                    channel_id: Some("c2".into()),
+                    channel_name: Some("Off-Topic".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+
+        // Cycle wraps: from index 2 (tab_a3) +1 -> index 0 (tab_a1); -1 -> tab_a3.
+        rt.cycle_tab(&id_a, 1, None).unwrap();
+        assert_eq!(rt.active_tab_snapshot(&id_a).unwrap().id, tab_a1);
+        rt.cycle_tab(&id_a, -1, None).unwrap();
+        assert_eq!(rt.active_tab_snapshot(&id_a).unwrap().id, tab_a3);
+        rt.switch_tab_by_number(&id_a, 2, None).unwrap();
+        assert_eq!(rt.active_tab_snapshot(&id_a).unwrap().id, tab_a2);
+
+        // Switch to B and back to A -> restores tab_a2.
+        rt.switch_to(&id_b, None).unwrap();
+        let sw_back = rt.switch_to(&id_a, None).unwrap();
+        assert!(matches!(
+            sw_back.workspace,
+            Some(WorkspaceTransition::Activate {
+                restore_nav: Some(ref nav),
+                ..
+            }) if nav.selected_channel_id.as_deref() == Some("c2")
+        ));
+        assert_eq!(rt.active_tab_snapshot(&id_a).unwrap().id, tab_a2);
+    }
+
+    #[test]
+    fn tab_title_disambiguation_and_live_per_tab_badges_cap_at_99_plus() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (_, sign_fx) = rt
+            .sign_in(
+                Some(&id_a),
+                fake_session("https://a.example.com", "u1", "tok-a"),
+            )
+            .unwrap();
+        let ws_gen = match &sign_fx.ws[0] {
+            WebSocketEffect::Connect { generation, .. } => *generation,
+            other => panic!("expected Connect, got {other:?}"),
+        };
+
+        let tab1 = rt.active_tab_snapshot(&id_a).unwrap().id;
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t1".into()),
+                team_name: Some("Alpha Team".into()),
+                channel_id: Some("c1".into()),
+                channel_name: Some("General".into()),
+                ..Default::default()
+            },
+        );
+        // Before duplication: plain channel title.
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs[0].title, "General");
+
+        // Second tab with same channel name on a different team -> disambiguated!
+        let (tab2, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t2".into()),
+                team_name: Some("Beta Team".into()),
+                channel_id: Some("c2".into()),
+                channel_name: Some("General".into()),
+                ..Default::default()
+            },
+        );
+        // Third tab with unique channel name -> NOT disambiguated.
+        let (tab3, _) = rt.open_new_tab(&id_a, None).unwrap();
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t2".into()),
+                team_name: Some("Beta Team".into()),
+                channel_id: Some("c3".into()),
+                channel_name: Some("Deploys".into()),
+                ..Default::default()
+            },
+        );
+
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        assert_eq!(bar.tabs[0].title, "General - Alpha Team");
+        assert_eq!(bar.tabs[1].title, "General - Beta Team");
+        assert_eq!(bar.tabs[2].title, "Deploys");
+
+        // Live WS Posted on non-active tab1 channel bumps unread dot, and mention bumps count.
+        let mut posted = fake_posted("c1", "p-1");
+        posted.mentions = vec!["u1".into()];
+        let fx = rt
+            .on_ws_event(&id_a, ws_gen, WebSocketEvent::Posted(posted))
+            .unwrap();
+        assert!(fx.shell.contains(&ShellSignal::TabsChanged));
+        assert_eq!(
+            rt.tab_bar_snapshot(&id_a).unwrap().tabs[0].badge,
+            ServerRowBadge::Mentions("1".into())
+        );
+
+        // Active tab3 is unaffected by c1 post.
+        assert_eq!(
+            rt.tab_bar_snapshot(&id_a).unwrap().tabs[2].badge,
+            ServerRowBadge::None
+        );
+
+        // Sidebar unread sync caps mention badge at 99+ and supports plain unread dots.
+        rt.update_channel_unreads_for_tabs(&id_a, "c1", true, 125);
+        rt.update_channel_unreads_for_tabs(&id_a, "c2", true, 0);
+        let bar = rt.tab_bar_snapshot(&id_a).unwrap();
+        assert_eq!(bar.tabs[0].id, tab1);
+        assert_eq!(bar.tabs[0].badge, ServerRowBadge::Mentions("99+".into()));
+        assert_eq!(bar.tabs[1].id, tab2);
+        assert_eq!(bar.tabs[1].badge, ServerRowBadge::UnreadDot);
+        assert_eq!(bar.tabs[2].id, tab3);
+        assert_eq!(bar.tabs[2].badge, ServerRowBadge::None);
+    }
+
+    #[test]
+    fn shared_drafts_sync_per_server_and_channel_and_teardown_collapses_secondary_tabs() {
+        let creds = InMemoryCredentialStore::default();
+        let mut rt = ServerRuntime::empty(RuntimeConfig::with_path(None), Box::new(creds));
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        rt.sign_in(
+            Some(&id_a),
+            fake_session("https://a.example.com", "u1", "tok-a"),
+        )
+        .unwrap();
+        let (_, sign_b) = rt
+            .sign_in(
+                Some(&id_b),
+                fake_session("https://b.example.com", "u2", "tok-b"),
+            )
+            .unwrap();
+        let sync_b = sign_b
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::FetchTeamsUnread { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .unwrap();
+
+        let mk_draft = |text: &str| ComposerDraft {
+            text: text.into(),
+            priority: MessagePriorityState::default(),
+            attachments: Vec::new(),
+            show_formatting: false,
+        };
+
+        // Drafts keyed by (server_id, channel_or_thread_id).
+        rt.save_draft(&id_a, "channel:c1".into(), mk_draft("alpha c1"));
+        rt.save_draft(&id_a, "channel:c2".into(), mk_draft("alpha c2"));
+        rt.save_draft(&id_b, "channel:c1".into(), mk_draft("beta c1"));
+        assert_eq!(rt.draft(&id_a, "channel:c1").unwrap().text, "alpha c1");
+        assert_eq!(rt.draft(&id_a, "channel:c2").unwrap().text, "alpha c2");
+        assert_eq!(rt.draft(&id_b, "channel:c1").unwrap().text, "beta c1");
+
+        // Sign out collapses secondary tabs and clears drafts on A only.
+        rt.switch_to(&id_a, None).unwrap();
+        rt.open_new_tab(&id_a, None).unwrap();
+        rt.open_new_tab(&id_b, None).unwrap();
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 2);
+        assert_eq!(rt.tab_bar_snapshot(&id_b).unwrap().tabs.len(), 2);
+
+        rt.sign_out().unwrap();
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 1);
+        assert!(rt.draft(&id_a, "channel:c1").is_none());
+        assert_eq!(rt.tab_bar_snapshot(&id_b).unwrap().tabs.len(), 2);
+        assert_eq!(rt.draft(&id_b, "channel:c1").unwrap().text, "beta c1");
+
+        // ClearServerData collapses secondary tabs.
+        rt.sign_in(
+            Some(&id_a),
+            fake_session("https://a.example.com", "u1", "tok-a2"),
+        )
+        .unwrap();
+        rt.open_new_tab(&id_a, None).unwrap();
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 2);
+        rt.execute_confirm(ServerConfirmAction::ClearServerData {
+            server_id: id_a.clone(),
+            server_name: "Alpha".into(),
+        })
+        .unwrap();
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 1);
+
+        // Inactive 401 Unauthorized collapses secondary tabs and clears drafts on B.
+        rt.switch_to(&id_a, None).unwrap();
+        assert_eq!(rt.tab_bar_snapshot(&id_b).unwrap().tabs.len(), 2);
+        rt.finish_unread_sync(
+            &id_b,
+            sync_b,
+            Err(MattermostError::Unauthorized {
+                status: Some(401),
+                message: "401".into(),
+            }),
+        );
+        assert_eq!(rt.tab_bar_snapshot(&id_b).unwrap().tabs.len(), 1);
+        assert!(rt.draft(&id_b, "channel:c1").is_none());
+
+        // RemoveServer removes all tabs for that server.
+        rt.execute_confirm(ServerConfirmAction::RemoveServer {
+            server_id: id_b.clone(),
+            server_name: "Beta".into(),
+        })
+        .unwrap();
+        assert!(rt.tab_bar_snapshot(&id_b).is_none());
+        assert_eq!(rt.total_view_count(), 1);
+    }
+
+    #[test]
+    fn tab_shortcuts_parse_cleanly_on_macos_and_non_macos_without_server_shortcut_conflicts() {
+        // Non-macOS (Ctrl = primary)
+        assert_eq!(
+            parse_tab_shortcut("t", true, false, false, false, false),
+            Some(TabShortcut::NewTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("w", true, false, false, false, false),
+            Some(TabShortcut::CloseTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("tab", true, false, false, false, false),
+            Some(TabShortcut::NextTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("tab", true, true, false, false, false),
+            Some(TabShortcut::PreviousTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("1", true, false, false, false, false),
+            Some(TabShortcut::SwitchToNumber(1))
+        );
+        assert_eq!(
+            parse_tab_shortcut("9", true, false, false, false, false),
+            Some(TabShortcut::SwitchToNumber(9))
+        );
+        assert_eq!(
+            parse_tab_shortcut("r", true, false, false, false, false),
+            Some(TabShortcut::Reload)
+        );
+        assert_eq!(
+            parse_tab_shortcut("r", true, true, false, false, false),
+            Some(TabShortcut::HardReload)
+        );
+        // Ctrl+Shift+1..9 belongs to Server Switcher on Win/Linux, NOT Tab switching.
+        assert_eq!(
+            parse_tab_shortcut("2", true, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            parse_global_server_shortcut("2", true, true, false, false, false),
+            Some(GlobalServerShortcut::SwitchToNumber(2))
+        );
+
+        // macOS (Cmd = platform = primary; Ctrl+Tab stays Ctrl)
+        assert_eq!(
+            parse_tab_shortcut("t", false, false, false, true, true),
+            Some(TabShortcut::NewTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("w", false, false, false, true, true),
+            Some(TabShortcut::CloseTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("tab", true, false, false, false, true),
+            Some(TabShortcut::NextTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("tab", true, true, false, false, true),
+            Some(TabShortcut::PreviousTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("3", false, false, false, true, true),
+            Some(TabShortcut::SwitchToNumber(3))
+        );
+        assert_eq!(
+            parse_tab_shortcut("r", false, false, false, true, true),
+            Some(TabShortcut::Reload)
+        );
+        assert_eq!(
+            parse_tab_shortcut("r", false, true, false, true, true),
+            Some(TabShortcut::HardReload)
+        );
+        // Cmd+Ctrl+2 belongs to Server Switcher on macOS, NOT Tab switching.
+        assert_eq!(
+            parse_tab_shortcut("2", true, false, false, true, true),
+            None
+        );
+        assert_eq!(
+            parse_global_server_shortcut("2", true, false, false, true, true),
+            Some(GlobalServerShortcut::SwitchToNumber(2))
+        );
     }
 }

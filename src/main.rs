@@ -677,6 +677,9 @@ impl LoginApp {
                         }
                     }
                 }
+                servers::WorkspaceTransition::ActivateTab { server_id: _, tab } => {
+                    self.apply_activated_tab(tab, window.as_deref_mut(), cx);
+                }
             }
         }
 
@@ -729,7 +732,8 @@ impl LoginApp {
                 servers::ShellSignal::ServersChanged
                 | servers::ShellSignal::BadgesChanged(_)
                 | servers::ShellSignal::ServerSessionExpired { .. }
-                | servers::ShellSignal::ActiveServerCompatibilityChanged => cx.notify(),
+                | servers::ShellSignal::ActiveServerCompatibilityChanged
+                | servers::ShellSignal::TabsChanged => cx.notify(),
             }
         }
     }
@@ -953,6 +957,7 @@ impl LoginApp {
                     &mut self.search.results,
                     &posted.post,
                 );
+                self.sync_tab_unreads_from_sidebar();
                 true
             }
             websocket::WebSocketEvent::StatusChange { user_id, status } => {
@@ -1452,6 +1457,7 @@ impl LoginApp {
     ) -> Option<servers::ActiveSessionContext> {
         self.session.as_ref()?;
         self.sync_composer_drafts(window, cx);
+        self.flush_composer_drafts_to_runtime(window, cx);
         Some(servers::ActiveSessionContext {
             crt_enabled: self.display_settings().collapsed_reply_threads,
             own_status: self.own_status.clone(),
@@ -2461,6 +2467,8 @@ impl LoginApp {
                             this.selected_channel_id = None;
                             this.rebuild_active_timeline(false, cx);
                         }
+                        this.sync_active_tab_from_state();
+                        this.sync_tab_unreads_from_sidebar();
                         this.load_custom_emojis(cx);
                     }
                     Err(err) => {
@@ -2551,6 +2559,8 @@ impl LoginApp {
                                 this.selected_channel_id = None;
                                 this.rebuild_active_timeline(false, cx);
                             }
+                            this.sync_active_tab_from_state();
+                            this.sync_tab_unreads_from_sidebar();
                         }
                     }
                     Err(err) => {
@@ -3167,6 +3177,8 @@ impl LoginApp {
             mattermost::mark_channels_read_optimistically(data, std::slice::from_ref(&channel_id));
         }
 
+        self.sync_active_tab_from_state();
+        self.sync_tab_unreads_from_sidebar();
         self.rebuild_active_timeline(false, cx);
         self.load_channel_posts(channel_id.clone(), None, true, cx);
 
@@ -3197,6 +3209,7 @@ impl LoginApp {
         if let Some(data) = self.sidebar_data.as_mut() {
             mattermost::mark_channels_read_optimistically(data, &channel_ids);
         }
+        self.sync_tab_unreads_from_sidebar();
         cx.notify();
 
         let Some(mm) = self.server_session() else {
@@ -3865,6 +3878,7 @@ impl LoginApp {
     }
 
     fn sync_composer_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_server_id = self.server_runtime.active_server_id();
         let next_channel_key = self
             .selected_channel_id
             .as_ref()
@@ -3872,10 +3886,18 @@ impl LoginApp {
         if self.channel_composer_key != next_channel_key {
             if let Some(prev_key) = self.channel_composer_key.take() {
                 let draft = self.channel_composer.to_draft(cx);
+                if let Some(sid) = active_server_id.as_ref() {
+                    self.server_runtime
+                        .save_draft(sid, prev_key.clone(), draft.clone());
+                }
                 self.composer_drafts.insert(prev_key, draft);
             }
             if let Some(new_key) = next_channel_key.clone() {
-                let draft = self.composer_drafts.remove(&new_key);
+                let draft = self.composer_drafts.remove(&new_key).or_else(|| {
+                    active_server_id
+                        .as_ref()
+                        .and_then(|sid| self.server_runtime.server_drafts(sid).remove(&new_key))
+                });
                 self.channel_composer.apply_draft(draft, window, cx);
                 self.channel_composer_key = Some(new_key);
             }
@@ -3888,13 +3910,41 @@ impl LoginApp {
         if self.thread_composer_key != next_thread_key {
             if let Some(prev_key) = self.thread_composer_key.take() {
                 let draft = self.thread_composer.to_draft(cx);
+                if let Some(sid) = active_server_id.as_ref() {
+                    self.server_runtime
+                        .save_draft(sid, prev_key.clone(), draft.clone());
+                }
                 self.composer_drafts.insert(prev_key, draft);
             }
             if let Some(new_key) = next_thread_key.clone() {
-                let draft = self.composer_drafts.remove(&new_key);
+                let draft = self.composer_drafts.remove(&new_key).or_else(|| {
+                    active_server_id
+                        .as_ref()
+                        .and_then(|sid| self.server_runtime.server_drafts(sid).remove(&new_key))
+                });
                 self.thread_composer.apply_draft(draft, window, cx);
                 self.thread_composer_key = Some(new_key);
             }
+        }
+    }
+
+    fn flush_composer_drafts_to_runtime(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        if let Some(key) = self.channel_composer_key.clone() {
+            let draft = self.channel_composer.to_draft(cx);
+            self.composer_drafts.insert(key.clone(), draft.clone());
+            self.server_runtime.save_draft(&server_id, key, draft);
+        }
+        if let Some(key) = self.thread_composer_key.clone() {
+            let draft = self.thread_composer.to_draft(cx);
+            self.composer_drafts.insert(key.clone(), draft.clone());
+            self.server_runtime.save_draft(&server_id, key, draft);
+        }
+        for (k, v) in &self.composer_drafts {
+            self.server_runtime
+                .save_draft(&server_id, k.clone(), v.clone());
         }
     }
 
@@ -4278,6 +4328,9 @@ impl LoginApp {
                                     }
                                 }
                                 this.composer_drafts.remove(&target_key);
+                                if let Some(sid) = this.server_runtime.active_server_id() {
+                                    this.server_runtime.remove_draft(&sid, &target_key);
+                                }
 
                                 let mut post_list = mattermost::PostList::default();
                                 post_list.order.push(post.id.clone());
@@ -4943,6 +4996,299 @@ impl LoginApp {
         };
         self.server_switcher.close();
         self.switch_to_server(server_id, window, cx);
+    }
+
+    fn current_tab_context(&self) -> servers::TabContext {
+        let team_name = self.active_team_id.as_deref().and_then(|tid| {
+            self.teams.iter().find(|t| t.id == tid).map(|t| {
+                if !t.display_name.trim().is_empty() {
+                    t.display_name.clone()
+                } else {
+                    t.name.clone()
+                }
+            })
+        });
+        let channel_name = self.selected_channel_id.as_deref().and_then(|ch_id| {
+            let ch = self
+                .sidebar_data
+                .as_ref()
+                .and_then(|s| s.channels.iter().find(|c| c.id == ch_id))
+                .or_else(|| self.channels_by_id.get(ch_id))?;
+            if ch.channel_type == "D"
+                && let Some(session) = self.session.as_ref()
+                && let Some(sidebar) = self.sidebar_data.as_ref()
+                && let Some(other_id) =
+                    mattermost::get_user_id_from_channel_name(&session.user.id, &ch.name)
+                && let Some(user) = sidebar.users_by_id.get(&other_id)
+            {
+                let name_format = self.display_settings().teammate_name_display;
+                let formatted = user.formatted_name(name_format.as_str());
+                if !formatted.is_empty() {
+                    return Some(if other_id == session.user.id {
+                        format!("{formatted} (you)")
+                    } else {
+                        formatted
+                    });
+                }
+            }
+            if !ch.display_name.trim().is_empty() {
+                Some(ch.display_name.clone())
+            } else if !ch.name.trim().is_empty() {
+                Some(ch.name.clone())
+            } else {
+                None
+            }
+        });
+        servers::TabContext {
+            team_id: self.active_team_id.clone(),
+            team_name,
+            channel_id: self.selected_channel_id.clone(),
+            channel_name,
+            active_thread_root_id: self.active_thread.as_ref().map(|t| t.root_post_id.clone()),
+            rhs_mode: self.search.mode,
+        }
+    }
+
+    fn sync_active_tab_from_state(&mut self) {
+        if let Some(server_id) = self.server_runtime.active_server_id() {
+            let ctx = self.current_tab_context();
+            self.server_runtime.sync_active_tab_context(&server_id, ctx);
+        }
+    }
+
+    fn sync_tab_unreads_from_sidebar(&mut self) {
+        let (Some(server_id), Some(sidebar)) = (
+            self.server_runtime.active_server_id(),
+            self.sidebar_data.as_ref(),
+        ) else {
+            return;
+        };
+        let crt_enabled = self.display_settings().collapsed_reply_threads;
+        for ch in &sidebar.channels {
+            let member = sidebar.members_by_channel.get(&ch.id);
+            let category_muted = sidebar
+                .categories
+                .categories
+                .iter()
+                .any(|cat| cat.muted && cat.channel_ids.contains(&ch.id));
+            let (is_unread, mentions, _, _) =
+                mattermost::calculate_unread(ch, member, crt_enabled, category_muted);
+            self.server_runtime
+                .update_channel_unreads_for_tabs(&server_id, &ch.id, is_unread, mentions);
+        }
+    }
+
+    pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self.server_runtime.open_new_tab(&server_id, Some(leaving)) {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn switch_to_tab(
+        &mut self,
+        view_id: servers::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .switch_tab(&server_id, &view_id, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn close_tab(
+        &mut self,
+        view_id: servers::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .close_tab(&server_id, &view_id, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .close_active_tab(&server_id, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn cycle_tab(&mut self, offset: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .cycle_tab(&server_id, offset, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn switch_to_tab_by_number(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        match self
+            .server_runtime
+            .switch_tab_by_number(&server_id, number, Some(leaving))
+        {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    fn apply_activated_tab(
+        &mut self,
+        tab: servers::TabSnapshot,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_none() {
+            return;
+        }
+        if let Some(server_id) = self.server_runtime.active_server_id() {
+            self.composer_drafts = self.server_runtime.server_drafts(&server_id);
+        }
+        let team_changed = tab.team_id.is_some() && tab.team_id != self.active_team_id;
+        if team_changed && let Some(tid) = tab.team_id.clone() {
+            self.active_team_id = Some(tid);
+            self.pending_jump = tab.channel_id.clone().map(|channel_id| PendingJump {
+                channel_id,
+                thread_root_id: tab.active_thread_root_id.clone(),
+            });
+            self.search.mode = search::RhsMode::Closed;
+            self.active_thread = None;
+            self.selected_channel_id = None;
+            self.active_timeline = Arc::new(Vec::new());
+            self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+            self.refresh_sidebar(cx);
+        } else {
+            if let Some(ch_id) = tab.channel_id.clone()
+                && self.selected_channel_id.as_deref() != Some(ch_id.as_str())
+            {
+                self.select_channel(ch_id, cx);
+            }
+            match (tab.rhs_mode, tab.active_thread_root_id) {
+                (search::RhsMode::Thread, Some(root_id)) => {
+                    let already_open = self
+                        .active_thread
+                        .as_ref()
+                        .is_some_and(|t| t.root_post_id == root_id);
+                    if !already_open {
+                        self.open_thread(root_id, window.as_deref_mut(), cx);
+                    }
+                }
+                (search::RhsMode::Closed, _) => {
+                    self.active_thread = None;
+                    self.search.mode = search::RhsMode::Closed;
+                }
+                (mode, _) => {
+                    self.active_thread = None;
+                    self.search.mode = mode;
+                }
+            }
+        }
+        if let Some(w) = window.as_deref_mut() {
+            self.sync_composer_drafts(w, cx);
+        }
+        self.sync_tab_unreads_from_sidebar();
+    }
+
+    pub(crate) fn reload_active_view(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        self.refresh_sidebar(cx);
+        self.refresh_active_channel(cx);
+    }
+
+    pub(crate) fn hard_reload_active_view(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        self.chat_caches.clear();
+        self.avatars.clear();
+        self.file_previews.clear();
+        self.image_preview_overrides.clear();
+        if let Some(user_id) = self.session.as_ref().map(|s| s.user.id.clone()) {
+            self.ensure_avatar_loaded(&user_id, cx);
+        }
+        self.refresh_sidebar(cx);
+        self.refresh_active_channel(cx);
+        self.show_toast("Cleared local cache and reloaded", false, cx);
     }
 
     pub(crate) fn switch_to_server(
@@ -7053,7 +7399,18 @@ impl LoginApp {
                 .h_full()
                 .items_center()
                 .justify_between()
-                .child(servers::render_server_switcher_button(self, cx))
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .child(servers::render_server_switcher_button(self, cx))
+                        .when(self.session.is_some(), |this| {
+                            this.child(servers::render_tab_bar(self, cx))
+                        }),
+                )
                 .child(
                     div()
                         .h_flex()
@@ -7392,6 +7749,27 @@ impl Render for LoginApp {
                         } else {
                             this.close_user_settings(Some(window), cx);
                         }
+                    }
+                    return;
+                }
+                if let Some(tab_shortcut) = servers::parse_tab_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    match tab_shortcut {
+                        servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
+                        servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
+                        servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
+                        servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
+                        servers::TabShortcut::SwitchToNumber(number) => {
+                            this.switch_to_tab_by_number(number, window, cx);
+                        }
+                        servers::TabShortcut::Reload => this.reload_active_view(cx),
+                        servers::TabShortcut::HardReload => this.hard_reload_active_view(cx),
                     }
                     return;
                 }
