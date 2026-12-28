@@ -2224,9 +2224,11 @@ pub fn render_search_panel(
                                 .xsmall()
                                 .ghost()
                                 .tooltip(if app.server_runtime.is_view_limit_reached() {
-                                    "View limit reached across all servers"
+                                    SharedString::from(crate::servers::format_view_limit_message(
+                                        app.server_runtime.view_limit(),
+                                    ))
                                 } else {
-                                    "Pop Out"
+                                    SharedString::from("Pop Out")
                                 })
                                 .disabled(app.server_runtime.is_view_limit_reached())
                                 .icon(AssetIconName::ExternalLink)

@@ -13,4 +13,3 @@ Supersedes `ADR-0001`'s active-only cache boundary once **Popout Windows** are a
 - Switching away from a **Server** that has no open **Popout Windows** still evicts its heavy timeline/avatar/file caches.
 - Closing the last **Popout Window** for an inactive **Server** transitions that **Server** back to lightweight background-only state and evicts its heavy caches.
 - Closing all **Popout Windows** on sign-out, clear-data, **Server** removal, or `401 Unauthorized` immediately frees their backing caches.
-- Once Section 3.2 implements visible-server cache retention, `docs/adr/0001-multi-server-background-connections.md` can be deleted and `ADR-0002`'s reference updated to `ADR-0004`.

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
-use super::client::ServerSession;
+use super::client::{ServerSession, validate_path_segment};
 use super::error::MattermostError;
 use super::models::{Channel, ChannelPostsPayload, ChannelStats, PostList};
 use super::posts::hydrate_post_list_users;
@@ -69,6 +69,8 @@ impl<'a> ChannelsScope<'a> {
         team_id: &str,
         channel_name: &str,
     ) -> Result<Channel, MattermostError> {
+        validate_path_segment("team_id", team_id)?;
+        validate_path_segment("channel_name", channel_name)?;
         self.0.get_json(&format!(
             "/api/v4/teams/{team_id}/channels/name/{channel_name}"
         ))

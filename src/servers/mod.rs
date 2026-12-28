@@ -24,7 +24,10 @@ pub use runtime::{
     ConnectionGeneration, LoadingGeneration, RuntimeError, ServerRowBadge, SyncGeneration,
     format_mention_badge,
 };
-pub use tabs::{TabContext, TabShortcut, TabSnapshot, ViewId, format_tab_link, parse_tab_shortcut};
+pub use tabs::{
+    TabContext, TabScrollOffset, TabShortcut, TabSnapshot, ViewId, format_tab_link,
+    format_view_limit_message, parse_tab_shortcut,
+};
 #[cfg(test)]
 pub use tabs::{ViewKind, clamp_tab_drag_x};
 pub use ui::{
@@ -965,6 +968,8 @@ mod tests {
             channel_name: Some("General".into()),
             active_thread_root_id: Some("r1".into()),
             rhs_mode: crate::search::RhsMode::Thread,
+            rhs_query: Some("needle".into()),
+            scroll_offset: Some(TabScrollOffset::from_px(12, -4.5)),
         };
         let (tab_a2, _) = rt.open_new_tab(&id_a, Some(ctx_a)).unwrap();
         let snap_a2 = rt.active_tab_snapshot(&id_a).unwrap();
@@ -1306,6 +1311,10 @@ mod tests {
             Some(TabShortcut::CloseTab)
         );
         assert_eq!(
+            parse_tab_shortcut("w", true, true, false, false, false),
+            Some(TabShortcut::CloseWindow)
+        );
+        assert_eq!(
             parse_tab_shortcut("tab", true, false, false, false, false),
             Some(TabShortcut::NextTab)
         );
@@ -1351,6 +1360,10 @@ mod tests {
         assert_eq!(
             parse_tab_shortcut("w", false, false, false, true, true),
             Some(TabShortcut::CloseTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("w", false, true, false, true, true),
+            Some(TabShortcut::CloseWindow)
         );
         assert_eq!(
             parse_tab_shortcut("tab", true, false, false, false, true),
@@ -2803,6 +2816,30 @@ mod tests {
             .open_popout(&id_a, search, None, Some("Core".into()), false, 2_000)
             .unwrap();
         assert!(rt.on_popout_focused(&p_search).is_empty());
+
+        // Channel popout focus emits MarkRead with thread_root_id: None.
+        let channel = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "ch-2".into(),
+        };
+        let (p_channel, _) = rt
+            .open_popout(
+                &id_a,
+                channel,
+                Some("Random".into()),
+                Some("Core".into()),
+                false,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.on_popout_focused(&p_channel).popouts,
+            vec![PopoutEffect::MarkRead {
+                server_id: id_a,
+                channel_id: "ch-2".into(),
+                thread_root_id: None,
+            }]
+        );
     }
 
     #[test]
@@ -3337,5 +3374,118 @@ mod tests {
             rt.open_popout(&id_b, ch2, None, None, false, 2_000),
             Err(RuntimeError::ViewLimitReached { .. })
         ));
+    }
+
+    #[test]
+    fn dock_channel_popout_preserves_target_channel_on_await_restore() {
+        let cfg = temp_config_path("dock-channel-await-restore");
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt1, _) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        let (id_a, _) = rt1
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt1
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        let _ = rt1
+            .sign_in(
+                Some(&id_a),
+                fake_session("https://a.example.com", "u1", "tok-a"),
+            )
+            .unwrap();
+        let _ = rt1
+            .sign_in(
+                Some(&id_b),
+                fake_session("https://b.example.com", "u2", "tok-b"),
+            )
+            .unwrap();
+        let _ = rt1.switch_to(&id_b, None).unwrap();
+        drop(rt1);
+
+        // Reopen with stored credentials so A has no live session yet -> AwaitRestore.
+        let (mut rt, _) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds)).unwrap();
+        let ch_target = PopoutTarget::Channel {
+            team_id: Some("t2".into()),
+            channel_id: "c-restored".into(),
+        };
+        let (popout_a, _) = rt
+            .open_popout(
+                &id_a,
+                ch_target,
+                Some("Restored".into()),
+                Some("Team 2".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+
+        let fx = rt.dock_popout_to_main_window(&popout_a, None).unwrap();
+        assert!(matches!(
+            fx.workspace,
+            Some(WorkspaceTransition::AwaitRestore {
+                restore_nav: Some(ref nav),
+                ..
+            }) if nav.active_team_id.as_deref() == Some("t2")
+                && nav.selected_channel_id.as_deref() == Some("c-restored")
+        ));
+        let active_tab_a = rt.active_tab_snapshot(&id_a).unwrap();
+        assert_eq!(active_tab_a.channel_id.as_deref(), Some("c-restored"));
+        assert_eq!(active_tab_a.team_id.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn switch_tab_preserves_per_tab_scroll_offset_and_rhs_query() {
+        let (mut rt, _creds, id_a, _id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("tab-scroll-rhs-preserve");
+        let tab1 = rt.active_tab_snapshot(&id_a).unwrap().id;
+        let leaving_tab1 = TabContext {
+            team_id: Some("t1".into()),
+            team_name: Some("Core".into()),
+            channel_id: Some("c1".into()),
+            channel_name: Some("General".into()),
+            active_thread_root_id: None,
+            rhs_mode: crate::search::RhsMode::SearchResults,
+            rhs_query: Some("deploy".into()),
+            scroll_offset: Some(TabScrollOffset::from_px(15, 12.25)),
+        };
+        let (tab2, _) = rt.open_new_tab(&id_a, Some(leaving_tab1)).unwrap();
+        let leaving_tab2 = TabContext {
+            team_id: Some("t1".into()),
+            team_name: Some("Core".into()),
+            channel_id: Some("c2".into()),
+            channel_name: Some("Random".into()),
+            active_thread_root_id: None,
+            rhs_mode: crate::search::RhsMode::SavedMessages,
+            rhs_query: None,
+            scroll_offset: Some(TabScrollOffset::from_px(3, 0.0)),
+        };
+
+        let fx = rt.switch_tab(&id_a, &tab1, Some(leaving_tab2)).unwrap();
+        match fx.workspace {
+            Some(WorkspaceTransition::ActivateTab { tab, .. }) => {
+                assert_eq!(tab.id, tab1);
+                assert_eq!(tab.rhs_mode, crate::search::RhsMode::SearchResults);
+                assert_eq!(tab.rhs_query.as_deref(), Some("deploy"));
+                assert_eq!(tab.scroll_offset, Some(TabScrollOffset::from_px(15, 12.25)));
+                assert!((tab.scroll_offset.unwrap().offset_in_item_px() - 12.25).abs() < 0.02);
+            }
+            other => panic!("expected ActivateTab, got {other:?}"),
+        }
+
+        let fx2 = rt.switch_tab(&id_a, &tab2, None).unwrap();
+        match fx2.workspace {
+            Some(WorkspaceTransition::ActivateTab { tab, .. }) => {
+                assert_eq!(tab.id, tab2);
+                assert_eq!(tab.rhs_mode, crate::search::RhsMode::SavedMessages);
+                assert_eq!(tab.rhs_query, None);
+                assert_eq!(tab.scroll_offset, Some(TabScrollOffset::from_px(3, 0.0)));
+            }
+            other => panic!("expected ActivateTab, got {other:?}"),
+        }
     }
 }

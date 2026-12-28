@@ -68,6 +68,7 @@ fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_
 struct PendingJump {
     channel_id: String,
     thread_root_id: Option<String>,
+    post_id: Option<String>,
 }
 
 /// Heavy workspace caches for a single visible **Server** (`ADR-0004`).
@@ -75,6 +76,7 @@ struct PendingJump {
 /// one open **Popout Window** visibility reference in **Server Runtime**.
 #[derive(Default)]
 pub(crate) struct ServerWorkspaceCache {
+    pub(crate) teams: Vec<Team>,
     pub(crate) chat_caches: HashMap<String, chat::ChannelChatCache>,
     pub(crate) channels_by_id: HashMap<String, mattermost::Channel>,
     pub(crate) in_flight_channel_fetches: HashSet<String>,
@@ -192,6 +194,11 @@ pub(crate) struct LoginApp {
     edit_server_syncing_name: bool,
     pub(crate) server_confirm_action: Option<servers::ServerConfirmAction>,
     pending_server_nav: Option<servers::ServerNavigationState>,
+    pending_dock_rhs: Option<(servers::ServerId, servers::PopoutTarget)>,
+    pending_focus_post_id: Option<String>,
+    pending_tab_scroll_offset: Option<(String, servers::TabScrollOffset)>,
+    pub(crate) highlighted_post_id: Option<(String, u64)>,
+    highlight_seq: u64,
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
     main_window_handle: AnyWindowHandle,
@@ -559,6 +566,11 @@ impl LoginApp {
             edit_server_syncing_name: false,
             server_confirm_action: None,
             pending_server_nav: None,
+            pending_dock_rhs: None,
+            pending_focus_post_id: None,
+            pending_tab_scroll_offset: None,
+            highlighted_post_id: None,
+            highlight_seq: 0,
             url_preview: links::UrlPreviewState::default(),
             url_hover_bridge: links::UrlHoverBridge::default(),
             main_window_handle: window_handle,
@@ -637,18 +649,30 @@ impl LoginApp {
             .save_draft(server_id, key.clone(), draft.clone());
         if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
             self.composer_drafts.insert(key.clone(), draft.clone());
-            if self.thread_composer_key.as_deref() == Some(key.as_str()) {
+            let sync_channel = self.channel_composer_key.as_deref() == Some(key.as_str());
+            let sync_thread = self.thread_composer_key.as_deref() == Some(key.as_str());
+            if sync_channel || sync_thread {
                 let main_win = self.main_window_handle;
                 let main_ent = cx.entity().downgrade();
                 let next_text = draft.text.clone();
                 cx.defer(move |cx| {
                     let _ = main_win.update(cx, |_, window, cx| {
                         let _ = main_ent.update(cx, |app, cx| {
-                            let cur = app.thread_composer.input.read(cx).value().to_string();
-                            if cur != next_text {
-                                app.thread_composer.input.update(cx, |state, cx| {
-                                    state.set_value(next_text, window, cx);
-                                });
+                            if sync_channel {
+                                let cur = app.channel_composer.input.read(cx).value().to_string();
+                                if cur != next_text {
+                                    app.channel_composer.input.update(cx, |state, cx| {
+                                        state.set_value(next_text.clone(), window, cx);
+                                    });
+                                }
+                            }
+                            if sync_thread {
+                                let cur = app.thread_composer.input.read(cx).value().to_string();
+                                if cur != next_text {
+                                    app.thread_composer.input.update(cx, |state, cx| {
+                                        state.set_value(next_text, window, cx);
+                                    });
+                                }
                             }
                         });
                     });
@@ -666,13 +690,20 @@ impl LoginApp {
         self.server_runtime.remove_draft(server_id, key);
         if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
             self.composer_drafts.remove(key);
-            if self.thread_composer_key.as_deref() == Some(key) {
+            let clear_channel = self.channel_composer_key.as_deref() == Some(key);
+            let clear_thread = self.thread_composer_key.as_deref() == Some(key);
+            if clear_channel || clear_thread {
                 let main_win = self.main_window_handle;
                 let main_ent = cx.entity().downgrade();
                 cx.defer(move |cx| {
                     let _ = main_win.update(cx, |_, window, cx| {
                         let _ = main_ent.update(cx, |app, cx| {
-                            app.thread_composer.clear_after_send(window, cx);
+                            if clear_channel {
+                                app.channel_composer.clear_after_send(window, cx);
+                            }
+                            if clear_thread {
+                                app.thread_composer.clear_after_send(window, cx);
+                            }
                         });
                     });
                 });
@@ -716,7 +747,7 @@ impl LoginApp {
         let dm_username = if ch.channel_type == "D" {
             self.server_runtime
                 .session_for_server(server_id)
-                .and_then(|s| mattermost::get_user_id_from_channel_name(&ch.name, &s.user.id))
+                .and_then(|s| mattermost::get_user_id_from_channel_name(&s.user.id, &ch.name))
                 .and_then(|other_id| {
                     self.workspace_caches
                         .get(server_id)
@@ -740,6 +771,38 @@ impl LoginApp {
             return (None, None);
         };
         let team = self.teams.iter().find(|t| t.id == tid);
+        match team {
+            Some(t) => {
+                let display = if !t.display_name.trim().is_empty() {
+                    Some(t.display_name.clone())
+                } else {
+                    Some(t.name.clone())
+                };
+                (display, Some(t.name.clone()))
+            }
+            None => (None, None),
+        }
+    }
+
+    fn team_display_and_slug_for_server(
+        &self,
+        server_id: &servers::ServerId,
+        team_id: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let Some(tid) = team_id else {
+            return (None, None);
+        };
+        let cached = self
+            .workspace_caches
+            .get(server_id)
+            .and_then(|c| c.teams.iter().find(|t| t.id == tid));
+        let team = cached.or_else(|| {
+            if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
+                self.teams.iter().find(|t| t.id == tid)
+            } else {
+                None
+            }
+        });
         match team {
             Some(t) => {
                 let display = if !t.display_name.trim().is_empty() {
@@ -811,7 +874,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         let tab_snap = self
             .server_runtime
             .tab_bar_snapshot(&server_id)
@@ -1072,31 +1135,35 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         self.popout_handles.remove(view_id);
-        let leaving = self
-            .session
-            .as_ref()
-            .map(|_| servers::ActiveSessionContext {
-                crt_enabled: self.display_settings().collapsed_reply_threads,
-                own_status: self.own_status.clone(),
-                navigation: servers::ServerNavigationState {
-                    active_team_id: self.active_team_id.clone(),
-                    selected_channel_id: self.selected_channel_id.clone(),
-                    active_thread_root_id: self.active_thread_root_id(),
-                    composer_drafts: self.composer_drafts.clone(),
-                },
+        let vid = view_id.clone();
+        let main_win = self.main_window_handle;
+        let main_ent = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            cx.activate(true);
+            let _ = main_win.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = main_ent.update(cx, |app, cx| {
+                    let leaving = app.session.as_ref().map(|_| servers::ActiveSessionContext {
+                        crt_enabled: app.display_settings().collapsed_reply_threads,
+                        own_status: app.own_status.clone(),
+                        navigation: servers::ServerNavigationState {
+                            active_team_id: app.active_team_id.clone(),
+                            selected_channel_id: app.selected_channel_id.clone(),
+                            active_thread_root_id: app.active_thread_root_id(),
+                            composer_drafts: app.composer_drafts.clone(),
+                        },
+                    });
+                    match app.server_runtime.dock_popout_to_main_window(&vid, leaving) {
+                        Ok(fx) => {
+                            app.apply_runtime_effects(fx, Some(window), cx);
+                        }
+                        Err(err) => {
+                            app.show_toast(err.to_string(), true, cx);
+                        }
+                    }
+                });
             });
-        match self
-            .server_runtime
-            .dock_popout_to_main_window(view_id, leaving)
-        {
-            Ok(fx) => {
-                self.apply_runtime_effects(fx, None, cx);
-                self.activate_main_window(cx);
-            }
-            Err(err) => {
-                self.show_toast(err.to_string(), true, cx);
-            }
-        }
+        });
     }
 
     pub(crate) fn copy_popout_link(&mut self, view_id: &servers::ViewId, cx: &mut Context<Self>) {
@@ -1106,7 +1173,8 @@ impl LoginApp {
         let Some(entry) = self.server_runtime.server_by_id(&snap.server_id) else {
             return;
         };
-        let (_, team_slug) = self.team_display_and_slug(snap.target.team_id());
+        let (_, team_slug) =
+            self.team_display_and_slug_for_server(&snap.server_id, snap.target.team_id());
         let (_, _, ch_slug, ch_type, dm_user) = match snap.target.channel_id() {
             Some(ch_id) => self.channel_title_and_kind(&snap.server_id, ch_id),
             None => (None, false, None, None, None),
@@ -1280,31 +1348,64 @@ impl LoginApp {
                 servers::PopoutEffect::MarkRead {
                     server_id,
                     channel_id,
-                    ..
+                    thread_root_id,
                 } => {
                     let is_active =
                         self.server_runtime.active_server_id().as_ref() == Some(&server_id);
-                    if is_active && let Some(data) = self.sidebar_data.as_mut() {
-                        mattermost::mark_channels_read_optimistically(
-                            data,
-                            std::slice::from_ref(&channel_id),
+                    if let Some(root_id) = thread_root_id {
+                        // Focus on a Thread Popout marks the thread read without wiping
+                        // unrelated channel-level unreads.
+                        let team_id = self
+                            .workspace_caches
+                            .get(&server_id)
+                            .and_then(|c| c.channels_by_id.get(&channel_id))
+                            .map(|ch| ch.team_id.clone())
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| is_active.then(|| self.active_team_id.clone()).flatten());
+                        if let Some(team_id) = team_id
+                            && let Some(mm) = self.server_session_for(&server_id)
+                        {
+                            let now_ms = jiff::Timestamp::now().as_millisecond();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = mm.posts().mark_thread_read(&team_id, &root_id, now_ms);
+                                })
+                                .detach();
+                        }
+                        if is_active {
+                            cx.notify();
+                        }
+                    } else {
+                        let tab_changed = self.server_runtime.update_channel_unreads_for_tabs(
+                            &server_id,
+                            &channel_id,
+                            false,
+                            0,
                         );
-                        self.sync_tab_unreads_from_sidebar();
-                        cx.notify();
-                    }
-                    if let Some(mm) = self.server_session_for(&server_id) {
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = mm.channels().mark_viewed(&channel_id, None);
-                            })
-                            .detach();
+                        if is_active && let Some(data) = self.sidebar_data.as_mut() {
+                            mattermost::mark_channels_read_optimistically(
+                                data,
+                                std::slice::from_ref(&channel_id),
+                            );
+                            self.sync_tab_unreads_from_sidebar();
+                            cx.notify();
+                        } else if tab_changed {
+                            cx.notify();
+                        }
+                        if let Some(mm) = self.server_session_for(&server_id) {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = mm.channels().mark_viewed(&channel_id, None);
+                                })
+                                .detach();
+                        }
                     }
                 }
                 servers::PopoutEffect::FocusReplyPost {
                     server_id,
                     team_id,
                     channel_id,
-                    post_id: _,
+                    post_id,
                     root_post_id,
                 } => {
                     let resolved_team_id = channel_id
@@ -1317,6 +1418,7 @@ impl LoginApp {
                                 .filter(|t| !t.is_empty())
                         })
                         .or(team_id);
+                    self.pending_focus_post_id = Some(post_id.clone());
                     let target = servers::NavigationTarget {
                         server_id,
                         team_id: resolved_team_id,
@@ -1339,62 +1441,114 @@ impl LoginApp {
                     if let Ok(fx) = self.server_runtime.navigate_to(target, leaving) {
                         self.apply_runtime_effects(fx, None, cx);
                     }
+                    self.try_focus_pending_post_in_active_timeline(cx);
                     self.activate_main_window(cx);
                 }
                 servers::PopoutEffect::DockToMainWindow { server_id, target } => {
-                    if self.server_runtime.active_server_id().as_ref() != Some(&server_id) {
-                        return;
-                    }
-                    match target {
-                        servers::PopoutTarget::Channel { channel_id, .. } => {
-                            self.select_channel(channel_id, cx);
-                        }
-                        servers::PopoutTarget::Thread {
-                            channel_id,
-                            root_post_id,
-                            ..
-                        } => {
-                            self.open_thread_in_channel(channel_id, root_post_id, None, cx);
-                        }
-                        servers::PopoutTarget::RecentMentions { .. } => {
-                            if self.search.mode != search::RhsMode::RecentMentions {
-                                self.apply_rhs_transition(
-                                    search::RhsAction::ToggleRecentMentions,
-                                    None,
-                                    cx,
-                                );
-                            }
-                            self.fetch_recent_mentions(0, cx);
-                        }
-                        servers::PopoutTarget::SavedMessages { .. } => {
-                            if self.search.mode != search::RhsMode::SavedMessages {
-                                self.apply_rhs_transition(
-                                    search::RhsAction::ToggleSavedMessages,
-                                    None,
-                                    cx,
-                                );
-                            }
-                            self.fetch_saved_messages(cx);
-                        }
-                        servers::PopoutTarget::Search { query, .. } => {
-                            self.search.query = query.clone();
-                            let main_win = self.main_window_handle;
-                            let main_ent = cx.entity().downgrade();
-                            cx.defer(move |cx| {
-                                let _ = main_win.update(cx, |_, window, cx| {
-                                    let _ = main_ent.update(cx, |app, cx| {
-                                        app.search.input.update(cx, |state, cx| {
-                                            state.set_value(query, window, cx);
-                                        });
-                                    });
-                                });
-                            });
-                            self.submit_search(0, None, cx);
-                        }
+                    let active_matches =
+                        self.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                    if !active_matches || self.session.is_none() || self.sidebar_loading {
+                        self.pending_dock_rhs = Some((server_id, target));
+                    } else {
+                        self.apply_dock_target(target, cx);
                     }
                     cx.notify();
                 }
             }
+        }
+    }
+
+    fn apply_dock_target(&mut self, target: servers::PopoutTarget, cx: &mut Context<Self>) {
+        match target {
+            servers::PopoutTarget::Channel { channel_id, .. } => {
+                self.select_channel(channel_id, cx);
+            }
+            servers::PopoutTarget::Thread {
+                channel_id,
+                root_post_id,
+                ..
+            } => {
+                self.open_thread_in_channel(channel_id, root_post_id, None, cx);
+            }
+            servers::PopoutTarget::RecentMentions { .. } => {
+                if self.search.mode != search::RhsMode::RecentMentions {
+                    self.apply_rhs_transition(search::RhsAction::ToggleRecentMentions, None, cx);
+                }
+                self.fetch_recent_mentions(0, cx);
+            }
+            servers::PopoutTarget::SavedMessages { .. } => {
+                if self.search.mode != search::RhsMode::SavedMessages {
+                    self.apply_rhs_transition(search::RhsAction::ToggleSavedMessages, None, cx);
+                }
+                self.fetch_saved_messages(cx);
+            }
+            servers::PopoutTarget::Search { query, .. } => {
+                self.search.query = query.clone();
+                let main_win = self.main_window_handle;
+                let main_ent = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = main_win.update(cx, |_, window, cx| {
+                        let _ = main_ent.update(cx, |app, cx| {
+                            app.search.input.update(cx, |state, cx| {
+                                state.set_value(query, window, cx);
+                            });
+                        });
+                    });
+                });
+                self.submit_search(0, None, cx);
+            }
+        }
+    }
+
+    fn flush_pending_dock_rhs(&mut self, server_id: &servers::ServerId, cx: &mut Context<Self>) {
+        if self
+            .pending_dock_rhs
+            .as_ref()
+            .is_some_and(|(sid, _)| sid == server_id)
+            && let Some((_, target)) = self.pending_dock_rhs.take()
+        {
+            self.apply_dock_target(target, cx);
+        }
+    }
+
+    fn trigger_post_highlight(&mut self, post_id: String, cx: &mut Context<Self>) {
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        let seq = self.highlight_seq;
+        self.highlighted_post_id = Some((post_id, seq));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .highlighted_post_id
+                    .as_ref()
+                    .is_some_and(|(_, active_seq)| *active_seq == seq)
+                {
+                    app.highlighted_post_id = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn try_focus_pending_post_in_active_timeline(&mut self, cx: &mut Context<Self>) {
+        let Some(target_post_id) = self.pending_focus_post_id.clone() else {
+            return;
+        };
+        let found_idx = self.active_cache().and_then(|c| {
+            c.active_timeline
+                .iter()
+                .position(|r| r.post_id() == Some(target_post_id.as_str()))
+        });
+        if let Some(idx) = found_idx {
+            self.pending_focus_post_id = None;
+            self.message_scroller.update(cx, |s, cx| {
+                s.scroll_to_item(idx, cx);
+            });
+            self.trigger_post_highlight(target_post_id, cx);
         }
     }
 
@@ -1455,8 +1609,17 @@ impl LoginApp {
             self.evict_server_caches(&server_id);
         }
 
-        if !effects.popouts.is_empty() {
-            self.apply_popout_effects(effects.popouts, window.as_deref_mut(), cx);
+        let mut other_popouts = Vec::new();
+        let mut dock_popouts = Vec::new();
+        for effect in effects.popouts {
+            if matches!(effect, servers::PopoutEffect::DockToMainWindow { .. }) {
+                dock_popouts.push(effect);
+            } else {
+                other_popouts.push(effect);
+            }
+        }
+        if !other_popouts.is_empty() {
+            self.apply_popout_effects(other_popouts, window.as_deref_mut(), cx);
         }
 
         if let Some(transition) = effects.workspace {
@@ -1586,6 +1749,10 @@ impl LoginApp {
                     self.apply_activated_tab(tab, window.as_deref_mut(), cx);
                 }
             }
+        }
+
+        if !dock_popouts.is_empty() {
+            self.apply_popout_effects(dock_popouts, window.as_deref_mut(), cx);
         }
 
         for task in effects.tasks {
@@ -3396,6 +3563,7 @@ impl LoginApp {
             self.pending_jump = plan.select_channel_id.map(|channel_id| PendingJump {
                 channel_id,
                 thread_root_id: plan.open_thread_root_id,
+                post_id: None,
             });
         } else {
             if let Some(channel_id) = plan.select_channel_id {
@@ -3543,6 +3711,12 @@ impl LoginApp {
                             this.apply_runtime_effects(loaded_fx, None, cx);
                         }
                         this.teams = workspace.teams;
+                        if let Some(active_id) = request_server_id.as_ref() {
+                            this.workspace_caches
+                                .entry(active_id.clone())
+                                .or_default()
+                                .teams = this.teams.clone();
+                        }
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
                         this.server_client_config = workspace.server_client_config;
@@ -3591,6 +3765,7 @@ impl LoginApp {
                                     .map(|channel_id| PendingJump {
                                         channel_id,
                                         thread_root_id: nav.active_thread_root_id.clone(),
+                                        post_id: this.pending_focus_post_id.clone(),
                                     });
                             this.load_custom_emojis(cx);
                             this.refresh_sidebar(cx);
@@ -3631,6 +3806,9 @@ impl LoginApp {
                         }
                         this.sync_active_tab_from_state();
                         this.sync_tab_unreads_from_sidebar();
+                        if let Some(active_id) = request_server_id.as_ref() {
+                            this.flush_pending_dock_rhs(active_id, cx);
+                        }
                         this.load_custom_emojis(cx);
                     }
                     Err(err) => {
@@ -3712,10 +3890,13 @@ impl LoginApp {
                         }
                         if let Some(pending) = this.pending_jump.take() {
                             this.sidebar_data = Some(sidebar);
+                            if let Some(post_id) = pending.post_id {
+                                this.pending_focus_post_id = Some(post_id);
+                            }
                             this.select_channel(pending.channel_id.clone(), cx);
                             if let Some(root_id) = pending.thread_root_id {
                                 this.open_thread_in_channel(pending.channel_id, root_id, None, cx);
-                            } else {
+                            } else if this.pending_focus_post_id.is_none() {
                                 this.show_toast("Jumped to channel", false, cx);
                             }
                         } else {
@@ -3739,6 +3920,7 @@ impl LoginApp {
                             this.sync_active_tab_from_state();
                             this.sync_tab_unreads_from_sidebar();
                         }
+                        this.flush_pending_dock_rhs(&server_id, cx);
                     }
                     Err(err) => {
                         this.sidebar_error = Some(err.to_string().into());
@@ -4341,7 +4523,40 @@ impl LoginApp {
             server_cache.active_timeline = timeline.clone();
         }
 
-        if let Some(anchor_id) = anchor_post_id
+        let focus_target_idx = self
+            .pending_focus_post_id
+            .as_deref()
+            .and_then(|pid| timeline.iter().position(|r| r.post_id() == Some(pid)));
+        let tab_scroll_restore = self
+            .pending_tab_scroll_offset
+            .as_ref()
+            .filter(|(ch_id, _)| ch_id == &channel_id)
+            .map(|(_, offset)| *offset);
+
+        if let Some(target_idx) = focus_target_idx
+            && let Some(pid) = self.pending_focus_post_id.take()
+        {
+            self.message_scroller.update(cx, |s, cx| {
+                s.reset(new_len, cx);
+                s.scroll_to_item(target_idx, cx);
+            });
+            self.trigger_post_highlight(pid, cx);
+        } else if let Some(offset) = tab_scroll_restore
+            && new_len > 0
+        {
+            self.pending_tab_scroll_offset = None;
+            let clamped_ix = offset.item_ix.min(new_len.saturating_sub(1));
+            self.message_scroller.update(cx, |s, cx| {
+                s.reset(new_len, cx);
+                s.scroll_to_offset(
+                    ListOffset {
+                        item_ix: clamped_ix,
+                        offset_in_item: px(offset.offset_in_item_px()),
+                    },
+                    cx,
+                );
+            });
+        } else if let Some(anchor_id) = anchor_post_id
             && let Some(new_idx) = timeline
                 .iter()
                 .position(|r| r.post_id() == Some(anchor_id.as_str()))
@@ -4876,8 +5091,46 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(channel_id) = self.selected_channel_id.clone() {
-            let target = composer::ComposerTarget::Channel { channel_id };
-            self.handle_composer_input_event(target, event, window, cx);
+            let target = composer::ComposerTarget::Channel {
+                channel_id: channel_id.clone(),
+            };
+            self.handle_composer_input_event(target.clone(), event, window, cx);
+            if matches!(event, InputEvent::Change)
+                && let Some(server_id) = self.server_runtime.active_server_id()
+            {
+                let key = target.draft_key();
+                let draft = self.channel_composer.to_draft(cx);
+                self.server_runtime
+                    .save_draft(&server_id, key.clone(), draft.clone());
+                self.composer_drafts.insert(key.clone(), draft.clone());
+                let matching: Vec<(AnyWindowHandle, Entity<popout::PopoutWindowApp>)> = self
+                    .popout_handles
+                    .iter()
+                    .filter_map(|(vid, pair)| {
+                        let snap = self.server_runtime.popout_snapshot(vid)?;
+                        (snap.server_id == server_id
+                            && matches!(
+                                &snap.target,
+                                servers::PopoutTarget::Channel { channel_id: cid, .. }
+                                if cid == &channel_id
+                            ))
+                        .then_some(pair.clone())
+                    })
+                    .collect();
+                if !matching.is_empty() {
+                    cx.defer(move |cx| {
+                        for (handle, ent) in matching {
+                            let d = draft.clone();
+                            let k = key.clone();
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = ent.update(cx, |p, cx| {
+                                    p.apply_shared_draft(&k, Some(d), window, cx);
+                                });
+                            });
+                        }
+                    });
+                }
+            }
         } else if matches!(event, InputEvent::Change) {
             cx.notify();
         }
@@ -4903,7 +5156,7 @@ impl LoginApp {
                 let draft = self.thread_composer.to_draft(cx);
                 self.server_runtime
                     .save_draft(&server_id, key.clone(), draft.clone());
-                self.composer_drafts.insert(key, draft.clone());
+                self.composer_drafts.insert(key.clone(), draft.clone());
                 let root_id = target.root_id().map(str::to_string);
                 if let Some(root_id) = root_id {
                     let matching: Vec<(AnyWindowHandle, Entity<popout::PopoutWindowApp>)> = self
@@ -4920,9 +5173,10 @@ impl LoginApp {
                         cx.defer(move |cx| {
                             for (handle, ent) in matching {
                                 let d = draft.clone();
+                                let k = key.clone();
                                 let _ = handle.update(cx, |_, window, cx| {
                                     let _ = ent.update(cx, |p, cx| {
-                                        p.apply_shared_draft(Some(d), window, cx);
+                                        p.apply_shared_draft(&k, Some(d), window, cx);
                                     });
                                 });
                             }
@@ -6391,6 +6645,7 @@ impl LoginApp {
             .selected_channel_id
             .as_deref()
             .and_then(|ch_id| self.channel_display_name_for_tab(ch_id));
+        let rhs_query = (!self.search.query.is_empty()).then(|| self.search.query.clone());
         servers::TabContext {
             team_id: self.active_team_id.clone(),
             team_name,
@@ -6398,7 +6653,21 @@ impl LoginApp {
             channel_name,
             active_thread_root_id: self.active_thread_root_id(),
             rhs_mode: self.search.mode,
+            rhs_query,
+            scroll_offset: None,
         }
+    }
+
+    fn current_tab_context_with_scroll(&self, cx: &App) -> servers::TabContext {
+        let mut ctx = self.current_tab_context();
+        if self.selected_channel_id.is_some() {
+            let top = self.message_scroller.read(cx).logical_scroll_top();
+            ctx.scroll_offset = Some(servers::TabScrollOffset::from_px(
+                top.item_ix,
+                f32::from(top.offset_in_item),
+            ));
+        }
+        ctx
     }
 
     fn sync_active_tab_from_state(&mut self) {
@@ -6435,7 +6704,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self.server_runtime.open_new_tab(&server_id, Some(leaving)) {
             Ok((_view_id, effects)) => {
                 self.apply_runtime_effects(effects, Some(window), cx);
@@ -6457,7 +6726,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         let target = servers::TabContext {
             team_id: self.active_team_id.clone(),
             team_name: self.team_display_name_for_tab(self.active_team_id.as_deref()),
@@ -6465,6 +6734,8 @@ impl LoginApp {
             channel_id: Some(channel_id),
             active_thread_root_id: None,
             rhs_mode: search::RhsMode::Closed,
+            rhs_query: None,
+            scroll_offset: None,
         };
         match self
             .server_runtime
@@ -6491,7 +6762,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .move_tab(&server_id, dragged_id, target_id, Some(leaving))
@@ -6570,7 +6841,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .switch_tab(&server_id, &view_id, Some(leaving))
@@ -6595,7 +6866,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .close_tab(&server_id, &view_id, Some(leaving))
@@ -6615,7 +6886,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .close_active_tab(&server_id, Some(leaving))
@@ -6635,7 +6906,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .cycle_tab(&server_id, offset, Some(leaving))
@@ -6660,7 +6931,7 @@ impl LoginApp {
             return;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self
             .server_runtime
             .switch_tab_by_number(&server_id, number, Some(leaving))
@@ -6688,12 +6959,18 @@ impl LoginApp {
         if let Some(server_id) = self.server_runtime.active_server_id() {
             self.composer_drafts = self.server_runtime.server_drafts(&server_id);
         }
+        let prev_rhs_mode = self.search.mode;
+        let prev_rhs_query = self.search.query.clone();
+        let next_rhs_query = tab.rhs_query.clone().unwrap_or_default();
+        self.pending_tab_scroll_offset = tab.channel_id.clone().zip(tab.scroll_offset);
+
         let team_changed = tab.team_id.is_some() && tab.team_id != self.active_team_id;
         if team_changed && let Some(tid) = tab.team_id.clone() {
             self.active_team_id = Some(tid);
             self.pending_jump = tab.channel_id.clone().map(|channel_id| PendingJump {
                 channel_id,
                 thread_root_id: tab.active_thread_root_id.clone(),
+                post_id: None,
             });
             self.search.mode = search::RhsMode::Closed;
             if let Some(cache) = self.ensure_active_cache_mut() {
@@ -6704,10 +6981,33 @@ impl LoginApp {
             self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
             self.refresh_sidebar(cx);
         } else {
-            if let Some(ch_id) = tab.channel_id.clone()
-                && self.selected_channel_id.as_deref() != Some(ch_id.as_str())
+            let mut restored_same_channel = false;
+            if let Some(ch_id) = tab.channel_id.clone() {
+                if self.selected_channel_id.as_deref() != Some(ch_id.as_str()) {
+                    self.select_channel(ch_id, cx);
+                } else {
+                    restored_same_channel = true;
+                }
+            }
+            if restored_same_channel
+                && let Some((_, offset)) = self.pending_tab_scroll_offset.take()
             {
-                self.select_channel(ch_id, cx);
+                let timeline_len = self
+                    .active_cache()
+                    .map(|c| c.active_timeline.len())
+                    .unwrap_or(0);
+                if timeline_len > 0 {
+                    let clamped_ix = offset.item_ix.min(timeline_len.saturating_sub(1));
+                    self.message_scroller.update(cx, |s, cx| {
+                        s.scroll_to_offset(
+                            ListOffset {
+                                item_ix: clamped_ix,
+                                offset_in_item: px(offset.offset_in_item_px()),
+                            },
+                            cx,
+                        );
+                    });
+                }
             }
             match (tab.rhs_mode, tab.active_thread_root_id) {
                 (search::RhsMode::Thread, Some(root_id)) => {
@@ -6728,6 +7028,28 @@ impl LoginApp {
                         cache.active_thread = None;
                     }
                     self.search.mode = mode;
+                    self.search.query = next_rhs_query.clone();
+                    if let Some(w) = window.as_deref_mut() {
+                        self.search.input.update(cx, |state, cx| {
+                            state.set_value(next_rhs_query.clone(), w, cx);
+                        });
+                    }
+                    let rhs_changed = prev_rhs_mode != mode || prev_rhs_query != next_rhs_query;
+                    if rhs_changed || self.search.results.is_empty() {
+                        match mode {
+                            search::RhsMode::RecentMentions => self.fetch_recent_mentions(0, cx),
+                            search::RhsMode::SavedMessages => self.fetch_saved_messages(cx),
+                            search::RhsMode::SearchResults => {
+                                if !next_rhs_query.trim().is_empty() {
+                                    self.submit_search(0, None, cx);
+                                } else {
+                                    self.search.results.clear();
+                                    self.search.has_searched = false;
+                                }
+                            }
+                            search::RhsMode::Closed | search::RhsMode::Thread => {}
+                        }
+                    }
                 }
             }
         }
@@ -6827,7 +7149,7 @@ impl LoginApp {
             return false;
         };
         self.flush_composer_drafts_to_runtime(window, cx);
-        let leaving = self.current_tab_context();
+        let leaving = self.current_tab_context_with_scroll(cx);
         match self.server_runtime.open_new_tab(&server_id, Some(leaving)) {
             Ok((_view_id, effects)) => {
                 self.apply_runtime_effects(effects, Some(window), cx);
@@ -6859,6 +7181,7 @@ impl LoginApp {
             self.pending_jump = channel_id.map(|ch_id| PendingJump {
                 channel_id: ch_id,
                 thread_root_id: root_post_id,
+                post_id: self.pending_focus_post_id.clone(),
             });
             self.search.mode = search::RhsMode::Closed;
             if let Some(cache) = self.ensure_active_cache_mut() {
@@ -6908,13 +7231,7 @@ impl LoginApp {
             && self.server_runtime.total_view_count() >= self.server_runtime.view_limit()
         {
             let limit = self.server_runtime.view_limit();
-            self.show_toast(
-                format!(
-                    "View limit reached ({limit} across all servers). Close a tab to open another."
-                ),
-                true,
-                cx,
-            );
+            self.show_toast(servers::format_view_limit_message(limit), true, cx);
             return;
         }
 
@@ -7258,10 +7575,7 @@ impl LoginApp {
             return;
         }
         if let Some(server_cache) = self.ensure_active_cache_mut() {
-            server_cache.chat_caches.clear();
-            server_cache.avatars.clear();
-            server_cache.file_previews.clear();
-            server_cache.image_preview_overrides.clear();
+            server_cache.clear_heavy();
         }
         if let Some(user_id) = self.session.as_ref().map(|s| s.user.id.clone()) {
             self.ensure_avatar_loaded(&user_id, cx);
@@ -9791,6 +10105,7 @@ impl Render for LoginApp {
                         servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
                         servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
                         servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
+                        servers::TabShortcut::CloseWindow => this.close_all_popouts_and_quit(cx),
                         servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
                         servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
                         servers::TabShortcut::SwitchToNumber(number) => {
