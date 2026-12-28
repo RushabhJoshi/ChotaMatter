@@ -7,14 +7,23 @@ pub const POPOUT_CREATION_COOLDOWN_MS: u64 = 1_000;
 /// Default width (logical px) for Right-Hand Sidebar **Popout Windows**.
 pub const DEFAULT_RHS_POPOUT_WIDTH: f32 = 800.0;
 
+/// Default dimensions and offset (logical px) for Channel/DM **Popout Windows**.
+pub const DEFAULT_CHANNEL_POPOUT_WIDTH: f32 = 1280.0;
+pub const DEFAULT_CHANNEL_POPOUT_HEIGHT: f32 = 800.0;
+pub const CHANNEL_POPOUT_OFFSET_X: f32 = 40.0;
+pub const CHANNEL_POPOUT_OFFSET_Y: f32 = 40.0;
+
 /// Minimum dimensions (logical px) for native **Popout Windows**.
 pub const MIN_POPOUT_WIDTH: f32 = 600.0;
 pub const MIN_POPOUT_HEIGHT: f32 = 500.0;
 
 /// Target surface hosted by a **Popout Window**.
-/// Kept open for future `Channel` popouts in `#51`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PopoutTarget {
+    Channel {
+        team_id: Option<String>,
+        channel_id: String,
+    },
     Thread {
         team_id: Option<String>,
         channel_id: String,
@@ -39,6 +48,7 @@ pub enum PopoutTarget {
 impl PopoutTarget {
     pub fn is_rhs(&self) -> bool {
         match self {
+            Self::Channel { .. } => false,
             Self::Thread { .. }
             | Self::Search { .. }
             | Self::RecentMentions { .. }
@@ -48,7 +58,8 @@ impl PopoutTarget {
 
     pub fn team_id(&self) -> Option<&str> {
         match self {
-            Self::Thread { team_id, .. }
+            Self::Channel { team_id, .. }
+            | Self::Thread { team_id, .. }
             | Self::Search { team_id, .. }
             | Self::RecentMentions { team_id, .. }
             | Self::SavedMessages { team_id, .. } => team_id.as_deref(),
@@ -57,7 +68,9 @@ impl PopoutTarget {
 
     pub fn channel_id(&self) -> Option<&str> {
         match self {
-            Self::Thread { channel_id, .. } => Some(channel_id.as_str()),
+            Self::Channel { channel_id, .. } | Self::Thread { channel_id, .. } => {
+                Some(channel_id.as_str())
+            }
             Self::Search { .. } | Self::RecentMentions { .. } | Self::SavedMessages { .. } => None,
         }
     }
@@ -65,7 +78,10 @@ impl PopoutTarget {
     pub fn thread_root_id(&self) -> Option<&str> {
         match self {
             Self::Thread { root_post_id, .. } => Some(root_post_id.as_str()),
-            Self::Search { .. } | Self::RecentMentions { .. } | Self::SavedMessages { .. } => None,
+            Self::Channel { .. }
+            | Self::Search { .. }
+            | Self::RecentMentions { .. }
+            | Self::SavedMessages { .. } => None,
         }
     }
 }
@@ -94,6 +110,17 @@ pub fn rhs_popout_bounds(main: WindowRect, title_bar_height: f32) -> WindowRect 
     }
 }
 
+/// Computes bounds for a Channel/DM **Popout Window**: `1280×800`, offset `(+40, +40)` px
+/// from the main window.
+pub fn channel_popout_bounds(main: WindowRect) -> WindowRect {
+    WindowRect {
+        x: main.x + CHANNEL_POPOUT_OFFSET_X,
+        y: main.y + CHANNEL_POPOUT_OFFSET_Y,
+        width: DEFAULT_CHANNEL_POPOUT_WIDTH,
+        height: DEFAULT_CHANNEL_POPOUT_HEIGHT,
+    }
+}
+
 /// Formats the templated native window title with channel / **Team** / **Server** context.
 pub fn format_popout_title(
     target: &PopoutTarget,
@@ -108,6 +135,14 @@ pub fn format_popout_title(
 
     let mut parts: Vec<&str> = Vec::with_capacity(4);
     match target {
+        PopoutTarget::Channel { .. } => {
+            if let Some(ch) = channel {
+                parts.push(ch);
+            }
+            if !is_dm_or_gm && let Some(tm) = team {
+                parts.push(tm);
+            }
+        }
         PopoutTarget::Thread { .. } => {
             parts.push("Thread");
             if let Some(ch) = channel {
@@ -152,6 +187,14 @@ pub fn format_popout_link(
     dm_username: Option<&str>,
 ) -> String {
     match target {
+        PopoutTarget::Channel { .. } => format_tab_link(
+            server_url,
+            team_slug,
+            channel_slug,
+            channel_type,
+            dm_username,
+            None,
+        ),
         PopoutTarget::Thread { root_post_id, .. } => format_tab_link(
             server_url,
             team_slug,
@@ -313,6 +356,97 @@ mod tests {
         assert_eq!(clamped.width, 800.0);
         assert_eq!(clamped.x, 100.0);
         assert_eq!(clamped.height, 0.0);
+    }
+
+    #[test]
+    fn channel_popout_bounds_is_1280x800_offset_by_40_40_with_min_600x500() {
+        assert_eq!(DEFAULT_CHANNEL_POPOUT_WIDTH, 1280.0);
+        assert_eq!(DEFAULT_CHANNEL_POPOUT_HEIGHT, 800.0);
+        assert_eq!(CHANNEL_POPOUT_OFFSET_X, 40.0);
+        assert_eq!(CHANNEL_POPOUT_OFFSET_Y, 40.0);
+        assert_eq!(MIN_POPOUT_WIDTH, 600.0);
+        assert_eq!(MIN_POPOUT_HEIGHT, 500.0);
+
+        let main = WindowRect {
+            x: 120.0,
+            y: 60.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            channel_popout_bounds(main),
+            WindowRect {
+                x: 160.0,
+                y: 100.0,
+                width: 1280.0,
+                height: 800.0,
+            }
+        );
+    }
+
+    #[test]
+    fn format_popout_title_handles_channel_and_dm_targets() {
+        let ch = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+        };
+        assert!(!ch.is_rhs());
+        assert_eq!(ch.team_id(), Some("t1"));
+        assert_eq!(ch.channel_id(), Some("c1"));
+        assert_eq!(ch.thread_root_id(), None);
+        assert_eq!(
+            format_popout_title(&ch, Some("General"), Some("Core"), "Acme", false),
+            "General - Core - Acme"
+        );
+        assert_eq!(
+            format_popout_title(&ch, Some("@alice"), Some("Core"), "Acme", true),
+            "@alice - Acme"
+        );
+        assert_eq!(
+            format_popout_title(&ch, None, Some("Core"), "Acme", false),
+            "Core - Acme"
+        );
+    }
+
+    #[test]
+    fn format_popout_link_handles_channel_dm_and_gm_targets() {
+        let ch = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+        };
+        assert_eq!(
+            format_popout_link(
+                "https://mm.example.com/",
+                &ch,
+                Some("core"),
+                Some("general"),
+                Some("O"),
+                None
+            ),
+            "https://mm.example.com/core/channels/general"
+        );
+        assert_eq!(
+            format_popout_link(
+                "https://mm.example.com",
+                &ch,
+                Some("core"),
+                Some("u1__u2"),
+                Some("D"),
+                Some("alice")
+            ),
+            "https://mm.example.com/core/messages/@alice"
+        );
+        assert_eq!(
+            format_popout_link(
+                "https://mm.example.com",
+                &ch,
+                Some("core"),
+                Some("gm-slug"),
+                Some("G"),
+                None
+            ),
+            "https://mm.example.com/core/messages/gm-slug"
+        );
     }
 
     #[test]

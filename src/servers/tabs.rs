@@ -254,6 +254,7 @@ pub fn disambiguate_tab_title(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabShortcut {
     NewTab,
+    NewWindow,
     CloseTab,
     NextTab,
     PreviousTab,
@@ -309,6 +310,9 @@ pub fn parse_tab_shortcut(
 
     if key.eq_ignore_ascii_case("t") {
         return Some(TabShortcut::NewTab);
+    }
+    if key.eq_ignore_ascii_case("n") {
+        return Some(TabShortcut::NewWindow);
     }
     if key.eq_ignore_ascii_case("w") {
         return Some(TabShortcut::CloseTab);

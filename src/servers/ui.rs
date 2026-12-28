@@ -664,9 +664,11 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
         let tab_id_drag_over = tab.id.clone();
         let tab_id_drop = tab.id.clone();
         let tab_id_copy = tab.id.clone();
+        let tab_id_move = tab.id.clone();
         let tab_id_menu_close = tab.id.clone();
         let tab_drag_label = tab.title.clone();
         let can_close = tab.can_close;
+        let has_channel = tab.channel_id.is_some();
         let app_for_drag = app_entity.clone();
         let app_for_menu = app_entity.clone();
 
@@ -774,6 +776,8 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
             .context_menu(move |menu, _window, _cx| {
                 let app_copy = app_for_menu.clone();
                 let copy_id = tab_id_copy.clone();
+                let app_move = app_for_menu.clone();
+                let move_id = tab_id_move.clone();
                 let app_close = app_for_menu.clone();
                 let close_id = tab_id_menu_close.clone();
                 menu.item(PopupMenuItem::new("Copy Link").on_click(move |_, _, cx| {
@@ -781,6 +785,15 @@ pub(crate) fn render_tab_bar(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl
                         this.copy_tab_link(copy_id.clone(), cx);
                     });
                 }))
+                .item(
+                    PopupMenuItem::new("Move to New Window")
+                        .disabled(!can_close || !has_channel)
+                        .on_click(move |_, window, cx| {
+                            let _ = app_move.update(cx, |this, cx| {
+                                this.move_tab_to_new_window(move_id.clone(), window, cx);
+                            });
+                        }),
+                )
                 .when(can_close, |m| {
                     m.separator()
                         .item(PopupMenuItem::new("Close Tab").danger().on_click(

@@ -329,41 +329,63 @@ impl UrlHoverBridge {
     }
 }
 
+type HoverCallback = Arc<dyn Fn(&str, &mut Window, &mut App) + Send + Sync + 'static>;
+
 pub fn create_link_hover_tooltip(
     url: SharedString,
     app_weak: WeakEntity<LoginApp>,
     bridge: UrlHoverBridge,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    create_link_hover_tooltip_with_handler(
+        url,
+        bridge,
+        move |raw_url, window, cx| {
+            let _ = app_weak.update(cx, |this, cx| {
+                this.on_message_link_hover(raw_url, window, cx);
+            });
+        },
+        window,
+        cx,
+    )
+}
+
+pub fn create_link_hover_tooltip_with_handler(
+    url: SharedString,
+    bridge: UrlHoverBridge,
+    on_hover: impl Fn(&str, &mut Window, &mut App) + Send + Sync + 'static,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
     cx.new(|_| LinkHoverNotifier {
         url,
-        app_weak,
         bridge,
+        on_hover: Arc::new(on_hover),
     })
     .into()
 }
 
 struct LinkHoverNotifier {
     url: SharedString,
-    app_weak: WeakEntity<LoginApp>,
     bridge: UrlHoverBridge,
+    on_hover: HoverCallback,
 }
 
 impl Render for LinkHoverNotifier {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         LinkHoverElement {
             url: self.url.clone(),
-            app_weak: self.app_weak.clone(),
             bridge: self.bridge.clone(),
+            on_hover: self.on_hover.clone(),
         }
     }
 }
 
 struct LinkHoverElement {
     url: SharedString,
-    app_weak: WeakEntity<LoginApp>,
     bridge: UrlHoverBridge,
+    on_hover: HoverCallback,
 }
 
 impl Element for LinkHoverElement {
@@ -402,11 +424,9 @@ impl Element for LinkHoverElement {
         // Only runs when TextView's `check_visible_and_update` confirms the pointer is over this link.
         self.bridge.mark_painted();
         let url = self.url.clone();
-        let app_weak = self.app_weak.clone();
+        let on_hover = self.on_hover.clone();
         window.defer(cx, move |window, cx| {
-            let _ = app_weak.update(cx, |this, cx| {
-                this.on_message_link_hover(url.as_ref(), window, cx);
-            });
+            on_hover(url.as_ref(), window, cx);
         });
     }
 
