@@ -24,32 +24,43 @@ impl<'a> FilesScope<'a> {
         })
     }
 
-    pub fn preview(
-        self,
-        file_id: &str,
-        has_preview_image: bool,
-    ) -> Result<FetchedImage, MattermostError> {
+    pub fn fetch_preview(&self, file_id: &str) -> Result<FetchedImage, MattermostError> {
+        let encoded_id = self.encoded_file_id(file_id)?;
+        self.0.get_image(
+            &format!("/api/v4/files/{encoded_id}/preview"),
+            "file preview",
+        )
+    }
+
+    pub fn fetch_raw(&self, file_id: &str) -> Result<FetchedImage, MattermostError> {
+        let encoded_id = self.encoded_file_id(file_id)?;
+        self.0
+            .get_image(&format!("/api/v4/files/{encoded_id}"), "file preview")
+    }
+
+    fn encoded_file_id(&self, file_id: &str) -> Result<String, MattermostError> {
         let trimmed_id = file_id.trim();
         if trimmed_id.is_empty() {
             return Err(MattermostError::InvalidInput(
                 "File ID is required".to_string(),
             ));
         }
-        let encoded_id = percent_encode_path_segment(trimmed_id);
-        let base = format!("/api/v4/files/{encoded_id}");
-        let paths: Vec<String> = if has_preview_image {
-            vec![format!("{base}/preview"), base]
-        } else {
-            vec![base]
-        };
+        Ok(percent_encode_path_segment(trimmed_id))
+    }
 
-        let mut last_err = MattermostError::Decode("Failed to load file preview".to_string());
-        for path in paths {
-            match self.0.get_image(&path, "file preview") {
-                Ok(img) => return Ok(img),
-                Err(err) => last_err = err,
+    #[cfg(test)]
+    pub fn preview(
+        self,
+        file_id: &str,
+        has_preview_image: bool,
+    ) -> Result<FetchedImage, MattermostError> {
+        if has_preview_image {
+            match self.fetch_preview(file_id) {
+                Ok(img) => Ok(img),
+                Err(_) => self.fetch_raw(file_id),
             }
+        } else {
+            self.fetch_raw(file_id)
         }
-        Err(last_err)
     }
 }

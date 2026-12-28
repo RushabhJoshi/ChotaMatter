@@ -6,6 +6,7 @@ mod composer;
 mod custom_status;
 mod desktop;
 mod desktop_settings;
+mod http_bridge;
 mod icons;
 mod keywords;
 mod links;
@@ -51,25 +52,59 @@ pub(crate) enum AvatarState {
     Failed,
 }
 
+#[derive(Clone)]
+pub(crate) enum FilePreviewState {
+    Loading,
+    Ready(Arc<gpui_kit::RenderImage>),
+    Failed,
+}
+
 fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(gpui_kit::ImageFormat::Png);
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(gpui_kit::ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(gpui_kit::ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(gpui_kit::ImageFormat::Webp);
+    }
+    if bytes.starts_with(b"BM") {
+        return Some(gpui_kit::ImageFormat::Bmp);
+    }
+    if bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") {
+        return Some(gpui_kit::ImageFormat::Tiff);
+    }
+    if bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some(gpui_kit::ImageFormat::Ico);
+    }
     if let Some(mime) = content_type
         && let Some(fmt) = gpui_kit::ImageFormat::from_mime_type(mime)
     {
         return Some(fmt);
     }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(gpui_kit::ImageFormat::Png)
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(gpui_kit::ImageFormat::Jpeg)
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some(gpui_kit::ImageFormat::Gif)
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(gpui_kit::ImageFormat::Webp)
-    } else if bytes.starts_with(b"BM") {
-        Some(gpui_kit::ImageFormat::Bmp)
-    } else {
-        None
-    }
+    None
+}
+
+fn decode_fetched_image(
+    fetched: mattermost::FetchedImage,
+    svg_renderer: &gpui_kit::SvgRenderer,
+) -> Option<Arc<gpui_kit::RenderImage>> {
+    let format = detect_image_format(fetched.content_type.as_deref(), &fetched.bytes)?;
+    gpui_kit::Image::from_bytes(format, fetched.bytes)
+        .to_image_data(svg_renderer.clone())
+        .ok()
+}
+
+fn post_needs_file_hydration(post: &mattermost::Post) -> bool {
+    !post.file_ids.is_empty()
+        && post
+            .metadata
+            .as_ref()
+            .is_none_or(|meta| meta.files.is_empty())
 }
 
 struct PendingJump {
@@ -89,7 +124,7 @@ pub(crate) struct ServerWorkspaceCache {
     pub(crate) in_flight_channel_fetches: HashSet<String>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) avatars: HashMap<String, AvatarState>,
-    pub(crate) file_previews: HashMap<String, AvatarState>,
+    pub(crate) file_previews: HashMap<String, FilePreviewState>,
     pub(crate) image_preview_overrides: HashMap<String, bool>,
     pub(crate) in_flight_status_fetches: HashSet<String>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
@@ -2404,7 +2439,7 @@ impl LoginApp {
     ) -> bool {
         let is_active = self.server_runtime.active_server_id().as_ref() == Some(server_id);
         if !is_active {
-            return self.handle_inactive_visible_ws_event(server_id, event);
+            return self.handle_inactive_visible_ws_event(server_id, event, cx);
         }
         match event {
             websocket::WebSocketEvent::Posted(posted) => {
@@ -2452,6 +2487,8 @@ impl LoginApp {
                 if is_active_channel && timeline_updated {
                     self.rebuild_active_timeline(false, cx);
                 }
+
+                self.hydrate_post_files_if_missing(server_id.clone(), &posted.post, cx);
 
                 if !posted.post.user_id.is_empty() {
                     self.ensure_user_statuses_loaded(
@@ -2529,72 +2566,83 @@ impl LoginApp {
         &mut self,
         server_id: &servers::ServerId,
         event: websocket::WebSocketEvent,
+        cx: &mut Context<Self>,
     ) -> bool {
-        let Some(server_cache) = self.workspace_caches.get_mut(server_id) else {
-            return false;
+        let mut post_to_hydrate: Option<mattermost::Post> = None;
+        let changed = {
+            let Some(server_cache) = self.workspace_caches.get_mut(server_id) else {
+                return false;
+            };
+            match event {
+                websocket::WebSocketEvent::Posted(posted) => {
+                    let mut changed = false;
+                    let channel_id = posted.post.channel_id.clone();
+                    if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                        && cache.has_loaded_once
+                        && chat::append_realtime_post_to_cache(cache, posted.post.clone())
+                    {
+                        changed = true;
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::append_realtime_post_to_thread(thread, posted.post.clone())
+                    {
+                        changed = true;
+                    }
+                    if changed && post_needs_file_hydration(&posted.post) {
+                        post_to_hydrate = Some(posted.post);
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::PostEdited(edited_post) => {
+                    let mut changed = false;
+                    for cache in server_cache.chat_caches.values_mut() {
+                        if chat::apply_post_edited_to_cache(cache, &edited_post) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::apply_post_edited_to_thread(thread, &edited_post)
+                    {
+                        changed = true;
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::PostDeleted(deleted_post) => {
+                    let mut changed = false;
+                    for cache in server_cache.chat_caches.values_mut() {
+                        if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
+                    {
+                        changed = true;
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::UserUpdated(user) => {
+                    let picture_updated =
+                        server_cache
+                            .users_by_id
+                            .get(&user.id)
+                            .is_some_and(|existing| {
+                                user.last_picture_update > 0
+                                    && existing.last_picture_update != user.last_picture_update
+                            });
+                    if picture_updated {
+                        server_cache.avatars.remove(&user.id);
+                    }
+                    server_cache.users_by_id.insert(user.id.clone(), user);
+                    true
+                }
+                _ => false,
+            }
         };
-        match event {
-            websocket::WebSocketEvent::Posted(posted) => {
-                let mut changed = false;
-                let channel_id = posted.post.channel_id.clone();
-                if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
-                    && cache.has_loaded_once
-                    && chat::append_realtime_post_to_cache(cache, posted.post.clone())
-                {
-                    changed = true;
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::append_realtime_post_to_thread(thread, posted.post)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::PostEdited(edited_post) => {
-                let mut changed = false;
-                for cache in server_cache.chat_caches.values_mut() {
-                    if chat::apply_post_edited_to_cache(cache, &edited_post) {
-                        changed = true;
-                    }
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::apply_post_edited_to_thread(thread, &edited_post)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::PostDeleted(deleted_post) => {
-                let mut changed = false;
-                for cache in server_cache.chat_caches.values_mut() {
-                    if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
-                        changed = true;
-                    }
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::UserUpdated(user) => {
-                let picture_updated =
-                    server_cache
-                        .users_by_id
-                        .get(&user.id)
-                        .is_some_and(|existing| {
-                            user.last_picture_update > 0
-                                && existing.last_picture_update != user.last_picture_update
-                        });
-                if picture_updated {
-                    server_cache.avatars.remove(&user.id);
-                }
-                server_cache.users_by_id.insert(user.id.clone(), user);
-                true
-            }
-            _ => false,
+        if let Some(post) = post_to_hydrate {
+            self.hydrate_post_files_if_missing(server_id.clone(), &post, cx);
         }
+        changed
     }
 
     fn apply_post_mutation_across_views(
@@ -4415,7 +4463,7 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&AvatarState> {
+    pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&FilePreviewState> {
         self.active_cache()?.file_previews.get(file_id.trim())
     }
 
@@ -4444,7 +4492,12 @@ impl LoginApp {
             cache
                 .image_preview_overrides
                 .insert(trimmed.to_string(), next);
-            if next && matches!(cache.file_previews.get(trimmed), Some(AvatarState::Failed)) {
+            if next
+                && matches!(
+                    cache.file_previews.get(trimmed),
+                    Some(FilePreviewState::Failed)
+                )
+            {
                 cache.file_previews.remove(trimmed);
             }
         }
@@ -4477,32 +4530,103 @@ impl LoginApp {
         let target_id = trimmed.to_string();
         server_cache
             .file_previews
-            .insert(target_id.clone(), AvatarState::Loading);
+            .insert(target_id.clone(), FilePreviewState::Loading);
+        let svg_renderer = cx.svg_renderer();
 
         cx.spawn(async move |this, cx| {
             let fetch_id = target_id.clone();
-            let result = cx
+            let decoded = cx
                 .background_executor()
-                .spawn(async move { mm.files().preview(&fetch_id, has_preview_image) })
+                .spawn(async move {
+                    let files = mm.files();
+                    if has_preview_image
+                        && let Ok(fetched) = files.fetch_preview(&fetch_id)
+                        && let Some(image) = decode_fetched_image(fetched, &svg_renderer)
+                    {
+                        return Some(image);
+                    }
+                    files
+                        .fetch_raw(&fetch_id)
+                        .ok()
+                        .and_then(|fetched| decode_fetched_image(fetched, &svg_renderer))
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 let Some(server_cache) = this.workspace_caches.get_mut(&server_id) else {
                     return;
                 };
-                let next_state = match result {
-                    Ok(fetched) => {
-                        match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
-                            Some(format) => AvatarState::Ready(Arc::new(
-                                gpui_kit::Image::from_bytes(format, fetched.bytes),
-                            )),
-                            None => AvatarState::Failed,
-                        }
-                    }
-                    Err(_) => AvatarState::Failed,
+                let next_state = match decoded {
+                    Some(image) => FilePreviewState::Ready(image),
+                    None => FilePreviewState::Failed,
                 };
                 server_cache.file_previews.insert(target_id, next_state);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn hydrate_post_files_if_missing(
+        &mut self,
+        server_id: servers::ServerId,
+        post: &mattermost::Post,
+        cx: &mut Context<Self>,
+    ) {
+        if !post_needs_file_hydration(post) {
+            return;
+        }
+        let Some(mm) = self.server_session_for(&server_id) else {
+            return;
+        };
+        let post_id = post.id.clone();
+        let channel_id = post.channel_id.clone();
+        cx.spawn(async move |this, cx| {
+            let fetch_id = post_id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { mm.posts().get(&fetch_id).ok() })
+                .await;
+            let Some(hydrated) = fetched else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let mut updated = false;
+                if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                    if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                        && cache.posts_by_id.contains_key(&post_id)
+                    {
+                        cache.posts_by_id.insert(post_id.clone(), hydrated.clone());
+                        updated = true;
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && thread.posts_by_id.contains_key(&post_id)
+                    {
+                        thread.posts_by_id.insert(post_id.clone(), hydrated.clone());
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    return;
+                }
+                let is_active_server =
+                    this.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                if is_active_server {
+                    if this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    let images: Vec<(String, bool)> = hydrated
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.files.iter())
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| mattermost::is_image_file(f))
+                        .map(|f| (f.id.clone(), f.has_preview_image))
+                        .collect();
+                    this.ensure_expanded_image_previews(images, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -6245,7 +6369,7 @@ impl LoginApp {
                                         if !thread.posts_by_id.contains_key(&post.id) {
                                             thread.chronological_ids.push(post.id.clone());
                                         }
-                                        thread.posts_by_id.insert(post.id.clone(), post);
+                                        thread.posts_by_id.insert(post.id.clone(), post.clone());
                                         thread.chronological_ids.sort_by(|a, b| {
                                             let pa = &thread.posts_by_id[a];
                                             let pb = &thread.posts_by_id[b];
@@ -6265,6 +6389,10 @@ impl LoginApp {
                                     if !is_thread {
                                         this.scroll_chat_to_bottom(cx);
                                     }
+                                }
+
+                                if let Some(sid) = server_id.clone() {
+                                    this.hydrate_post_files_if_missing(sid, &post, cx);
                                 }
                             }
                             Err(err) => {
@@ -10808,7 +10936,9 @@ fn main() {
 
     let main_window_slot: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
-    let app = application().with_assets(assets::AllAssets);
+    let app = application()
+        .with_assets(assets::AllAssets)
+        .with_http_client(Arc::new(http_bridge::UreqGpuiHttpClient::new()));
     if cfg!(target_os = "macos") {
         let reopen_slot = std::rc::Rc::clone(&main_window_slot);
         app.on_reopen(move |cx| {
@@ -11036,11 +11166,12 @@ fn apply_preference_sync_events(
 
 #[cfg(test)]
 mod tests {
-    use super::detect_image_format;
-    use gpui_kit::ImageFormat;
+    use super::{decode_fetched_image, detect_image_format, post_needs_file_hydration};
+    use crate::mattermost;
+    use gpui_kit::{ImageFormat, assets};
 
     #[test]
-    fn detect_image_format_prefers_mime_then_magic_bytes() {
+    fn detect_image_format_prefers_magic_bytes_then_mime() {
         assert_eq!(
             detect_image_format(Some("image/png"), b""),
             Some(ImageFormat::Png)
@@ -11054,6 +11185,10 @@ mod tests {
             Some(ImageFormat::Png)
         );
         assert_eq!(
+            detect_image_format(Some("image/png"), b"\xff\xd8\xff\xe0jpeg-body"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
             detect_image_format(Some("application/octet-stream"), b"\xff\xd8\xff\xe0"),
             Some(ImageFormat::Jpeg)
         );
@@ -11062,9 +11197,71 @@ mod tests {
             Some(ImageFormat::Webp)
         );
         assert_eq!(
+            detect_image_format(None, b"II*\x00rest"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            detect_image_format(None, b"\x00\x00\x01\x00rest"),
+            Some(ImageFormat::Ico)
+        );
+        assert_eq!(
             detect_image_format(None, b"<html>not an image</html>"),
             None
         );
+    }
+
+    #[test]
+    fn decode_fetched_image_decodes_valid_png_and_rejects_corrupt_bytes() {
+        // Minimal valid 1x1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(assets::AllAssets));
+        let ok = decode_fetched_image(
+            mattermost::FetchedImage {
+                bytes: PNG_1X1.to_vec(),
+                content_type: Some("image/jpeg".to_string()),
+            },
+            &renderer,
+        );
+        assert!(ok.is_some(), "valid 1x1 PNG must decode despite wrong MIME");
+
+        let bad = decode_fetched_image(
+            mattermost::FetchedImage {
+                bytes: b"\x89PNG\r\n\x1a\ncorrupt".to_vec(),
+                content_type: Some("image/png".to_string()),
+            },
+            &renderer,
+        );
+        assert!(bad.is_none(), "corrupt PNG must return None for fallback");
+    }
+
+    #[test]
+    fn post_needs_file_hydration_checks_file_ids_and_metadata_files() {
+        let mut post = mattermost::Post::default();
+        assert!(!post_needs_file_hydration(&post));
+
+        post.file_ids = vec!["f1".to_string()];
+        assert!(post_needs_file_hydration(&post));
+
+        post.metadata = Some(mattermost::PostMetadata {
+            files: vec![],
+            ..Default::default()
+        });
+        assert!(post_needs_file_hydration(&post));
+
+        post.metadata = Some(mattermost::PostMetadata {
+            files: vec![mattermost::FileInfo {
+                id: "f1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(!post_needs_file_hydration(&post));
     }
 
     #[test]

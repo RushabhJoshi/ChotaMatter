@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::AvatarState;
+use crate::FilePreviewState;
 use crate::LoginApp;
 use crate::composer::{
     ComposerTarget, EmojiCategory, filter_emojis, render_composer, render_post_priority_badge,
@@ -1695,7 +1695,7 @@ fn render_image_attachment(
         .when(is_expanded, |this| {
             this.child(
                 div().px_2().pb_2().child(match preview_state {
-                    Some(AvatarState::Ready(image)) => div()
+                    Some(FilePreviewState::Ready(image)) => div()
                         .w(rem(box_w))
                         .h(rem(box_h))
                         .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
@@ -1708,7 +1708,7 @@ fn render_image_attachment(
                         .justify_center()
                         .child(img(image).size_full().object_fit(ObjectFit::Contain))
                         .into_any_element(),
-                    Some(AvatarState::Failed) => div()
+                    Some(FilePreviewState::Failed) => div()
                         .px_2()
                         .py_1p5()
                         .rounded(rem(4.))
@@ -1719,7 +1719,7 @@ fn render_image_attachment(
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .into_any_element(),
-                    Some(AvatarState::Loading) | None => div()
+                    Some(FilePreviewState::Loading) | None => div()
                         .w(rem(box_w.min(240.0)))
                         .h(rem(box_h.min(120.0)))
                         .rounded(rem(4.))
@@ -1829,6 +1829,15 @@ fn attach_message_link_handlers(
     }
 }
 
+fn attachment_image_url(att: &MessageAttachment) -> Option<&str> {
+    [att.image_url.trim(), att.thumb_url.trim()]
+        .into_iter()
+        .find(|url| {
+            let lower = url.to_ascii_lowercase();
+            lower.starts_with("http://") || lower.starts_with("https://")
+        })
+}
+
 fn render_message_attachments(
     attachments: &[MessageAttachment],
     app_ref: Option<&LoginApp>,
@@ -1935,6 +1944,25 @@ fn render_message_attachments(
                                         }),
                                     ))
                                 })
+                                .when_some(
+                                    attachment_image_url(att).map(ToOwned::to_owned),
+                                    |this, url| {
+                                        this.child(
+                                            div()
+                                                .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
+                                                .max_h(rem(IMAGE_PREVIEW_MAX_HEIGHT))
+                                                .rounded(rem(4.))
+                                                .overflow_hidden()
+                                                .bg(cx.theme().background)
+                                                .child(
+                                                    img(SharedUri::from(url))
+                                                        .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
+                                                        .max_h(rem(IMAGE_PREVIEW_MAX_HEIGHT))
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                    },
+                                )
                                 .when(!att.footer.trim().is_empty(), |this| {
                                     this.child(
                                         Label::new(att.footer.trim().to_string())

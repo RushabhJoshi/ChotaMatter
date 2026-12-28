@@ -1053,6 +1053,10 @@ pub struct MessageAttachment {
     #[serde(default)]
     pub footer: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub image_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub thumb_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub fields: Vec<AttachmentField>,
 }
 
