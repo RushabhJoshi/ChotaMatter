@@ -9,7 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div,
 };
 use jiff::{SignedDuration, ToSpan as _, ZonedDateTime};
 
@@ -18,6 +18,7 @@ use crate::chat::{emoji_display, render_emoji_glyph};
 use crate::composer::{EmojiCategory, filter_emojis};
 use crate::icons::icon;
 use crate::mattermost::{CustomStatus, parse_recent_custom_statuses};
+use crate::zoom::rem;
 
 pub const DEFAULT_CUSTOM_STATUS_EMOJI: &str = "speech_balloon";
 pub const CUSTOM_STATUS_TEXT_LIMIT: usize = 100;
@@ -512,9 +513,9 @@ pub fn render_custom_status_modal(
             div()
                 .id("custom-status-modal-card")
                 .v_flex()
-                .w(px(520.))
-                .max_w(px(520.))
-                .max_h(px(620.))
+                .w(rem(520.))
+                .max_w(rem(520.))
+                .max_h(rem(620.))
                 .rounded(cx.theme().radius_lg)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -546,8 +547,8 @@ pub fn render_custom_status_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(26.))
-                                .rounded(px(6.))
+                                .size(rem(26.))
+                                .rounded(rem(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(
@@ -582,8 +583,8 @@ pub fn render_custom_status_modal(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(36.))
-                                        .rounded(px(6.))
+                                        .size(rem(36.))
+                                        .rounded(rem(6.))
                                         .border_1()
                                         .border_color(if modal.emoji_picker_open {
                                             cx.theme().primary
@@ -627,8 +628,8 @@ pub fn render_custom_status_modal(
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .size(px(26.))
-                                            .rounded(px(6.))
+                                            .size(rem(26.))
+                                            .rounded(rem(6.))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(cx.theme().secondary_hover))
                                             .child(icon(
@@ -652,7 +653,7 @@ pub fn render_custom_status_modal(
                                     .w_full()
                                     .gap_2()
                                     .p_2p5()
-                                    .rounded(px(8.))
+                                    .rounded(rem(8.))
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .bg(cx.theme().background)
@@ -667,7 +668,7 @@ pub fn render_custom_status_modal(
                                                     .id("cs-emoji-cat-all")
                                                     .px_2()
                                                     .py_0p5()
-                                                    .rounded(px(4.))
+                                                    .rounded(rem(4.))
                                                     .cursor_pointer()
                                                     .bg(if modal.emoji_category.is_none() {
                                                         cx.theme().accent
@@ -690,7 +691,7 @@ pub fn render_custom_status_modal(
                                                     .id(format!("cs-emoji-cat-{}", cat.label()))
                                                     .px_2()
                                                     .py_0p5()
-                                                    .rounded(px(4.))
+                                                    .rounded(rem(4.))
                                                     .cursor_pointer()
                                                     .bg(if selected {
                                                         cx.theme().accent
@@ -713,7 +714,7 @@ pub fn render_custom_status_modal(
                                             .h_flex()
                                             .flex_wrap()
                                             .gap_1()
-                                            .max_h(px(140.))
+                                            .max_h(rem(140.))
                                             .overflow_y_scrollbar()
                                             .children(emoji_entries.into_iter().take(48).map(
                                                 |entry| {
@@ -723,8 +724,8 @@ pub fn render_custom_status_modal(
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .size(px(28.))
-                                                        .rounded(px(4.))
+                                                        .size(rem(28.))
+                                                        .rounded(rem(4.))
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().secondary_hover))
                                                         .child(render_emoji_glyph(
@@ -770,7 +771,7 @@ pub fn render_custom_status_modal(
                                         .justify_between()
                                         .px_3()
                                         .py_1p5()
-                                        .rounded(px(6.))
+                                        .rounded(rem(6.))
                                         .border_1()
                                         .border_color(cx.theme().border)
                                         .bg(cx.theme().background)
@@ -801,7 +802,7 @@ pub fn render_custom_status_modal(
                                             .v_flex()
                                             .w_full()
                                             .py_1()
-                                            .rounded(px(6.))
+                                            .rounded(rem(6.))
                                             .border_1()
                                             .border_color(cx.theme().border)
                                             .bg(cx.theme().background)
@@ -945,7 +946,7 @@ pub fn render_custom_status_modal(
                                                 .gap_2()
                                                 .px_2p5()
                                                 .py_1p5()
-                                                .rounded(px(6.))
+                                                .rounded(rem(6.))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                                 .child(
@@ -978,8 +979,8 @@ pub fn render_custom_status_modal(
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .size(px(22.))
-                                                        .rounded(px(4.))
+                                                        .size(rem(22.))
+                                                        .rounded(rem(4.))
                                                         .cursor_pointer()
                                                         .hover(|s| s.bg(cx.theme().accent))
                                                         .on_mouse_down(
@@ -1042,7 +1043,7 @@ pub fn render_custom_status_modal(
                                                 .gap_2()
                                                 .px_2p5()
                                                 .py_1p5()
-                                                .rounded(px(6.))
+                                                .rounded(rem(6.))
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                                 .child(render_emoji_glyph(glyph, 16., false, cx))
@@ -1077,7 +1078,7 @@ pub fn render_custom_status_modal(
                                 div()
                                     .px_3()
                                     .py_2()
-                                    .rounded(px(6.))
+                                    .rounded(rem(6.))
                                     .bg(cx.theme().danger.opacity(0.12))
                                     .child(
                                         Label::new(err.clone())

@@ -3578,3 +3578,19 @@ fn rejects_invalid_path_segments_in_channel_and_post_scopes() {
         );
     }
 }
+
+#[test]
+fn message_attachment_deserializes_image_and_thumb_urls() {
+    let raw = r#"{
+        "title": "Screenshot",
+        "image_url": "https://example.com/full.png",
+        "thumb_url": null
+    }"#;
+    let parsed: MessageAttachment = serde_json::from_str(raw).expect("valid attachment");
+    assert_eq!(parsed.image_url, "https://example.com/full.png");
+    assert_eq!(parsed.thumb_url, "");
+
+    let minimal: MessageAttachment = serde_json::from_str(r#"{"text":"hi"}"#).unwrap();
+    assert_eq!(minimal.image_url, "");
+    assert_eq!(minimal.thumb_url, "");
+}

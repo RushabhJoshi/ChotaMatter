@@ -1337,7 +1337,6 @@ impl ServerRuntime {
         self.total_view_count() >= self.view_limit()
     }
 
-    #[cfg(test)]
     pub fn set_view_limit(&mut self, limit: usize) -> Result<RuntimeEffects, RuntimeError> {
         let prev = self.view_limit;
         self.view_limit = floor_view_limit(limit, self.servers.len());

@@ -17,6 +17,8 @@ use gpui_kit::{
 use crate::LoginApp;
 use crate::icons::icon;
 use crate::mattermost::TlsFailureKind;
+use crate::shortcuts::parse_shortcut_digit;
+use crate::zoom::rem;
 
 use super::config::ServerConfigEntry;
 use super::runtime::{
@@ -29,49 +31,6 @@ use super::validation::{
     ServerRemoteInfo, UrlValidationResult, derive_server_name_from_url, is_safe_browser_url,
     normalize_server_url,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlobalServerShortcut {
-    ToggleSwitcher,
-    SwitchToNumber(usize),
-}
-
-pub fn parse_shortcut_digit(key: &str) -> Option<usize> {
-    match key {
-        "1" | "!" => Some(1),
-        "2" | "@" => Some(2),
-        "3" | "#" => Some(3),
-        "4" | "$" => Some(4),
-        "5" | "%" => Some(5),
-        "6" | "^" => Some(6),
-        "7" | "&" => Some(7),
-        "8" | "*" => Some(8),
-        "9" | "(" => Some(9),
-        _ => None,
-    }
-}
-
-pub fn parse_global_server_shortcut(
-    key: &str,
-    control: bool,
-    shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> Option<GlobalServerShortcut> {
-    let modifiers_match = if is_macos {
-        platform && control && !alt && !shift
-    } else {
-        control && shift && !alt && !platform
-    };
-    if !modifiers_match {
-        return None;
-    }
-    if key.eq_ignore_ascii_case("s") {
-        return Some(GlobalServerShortcut::ToggleSwitcher);
-    }
-    parse_shortcut_digit(key).map(GlobalServerShortcut::SwitchToNumber)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerSwitcherKeyAction {
@@ -956,127 +915,135 @@ pub(crate) fn render_server_switcher_dropdown(
             }),
         )
         .child(
-            div().flex().pt(TITLE_BAR_HEIGHT + px(4.)).pl_3().child(
-                div()
-                    .id("server-switcher-menu")
-                    .v_flex()
-                    .w(px(320.))
-                    .p_1p5()
-                    .gap_1()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .px_2()
-                            .py_1()
-                            .child(
-                                Label::new("Servers")
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(muted),
-                            )
-                            .child(Label::new(shortcut_hint).text_xs().text_color(muted)),
-                    )
-                    .when(rows.is_empty(), |this| {
-                        this.child(
-                            div().px_2().py_2().child(
-                                Label::new("No servers configured")
-                                    .text_xs()
-                                    .text_color(muted),
-                            ),
+            div()
+                .flex()
+                .pt(TITLE_BAR_HEIGHT + px(4.))
+                .pl(px(12.))
+                .child(
+                    div()
+                        .id("server-switcher-menu")
+                        .v_flex()
+                        .w(rem(320.))
+                        .p_1p5()
+                        .gap_1()
+                        .rounded(cx.theme().radius_lg)
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    Label::new("Servers")
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(muted),
+                                )
+                                .child(Label::new(shortcut_hint).text_xs().text_color(muted)),
                         )
-                    })
-                    .children(rows.iter().cloned().enumerate().map(|(idx, row)| {
-                        let server_id = row.id.clone();
-                        let edit_server_id = row.id.clone();
-                        let remove_server_id = row.id.clone();
-                        let drag_server_id = row.id.clone();
-                        let drag_over_server_id = row.id.clone();
-                        let drop_target_id = row.id.clone();
-                        let display_name = if row.name.is_empty() {
-                            row.url.clone()
-                        } else {
-                            row.name.clone()
-                        };
-                        let drag_label = display_name.clone();
-                        let is_active = row.is_active;
-                        let badge_el = render_badge_pill(&row.badge, primary, danger, fg_on_accent);
-                        let is_selected = selected_index == Some(idx);
-                        div()
-                            .id(SharedString::from(format!("server-row-{}", row.id)))
-                            .h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(gpui_kit::transparent_black())
-                            .cursor_pointer()
-                            .when(is_active, |s| s.bg(active_row_bg))
-                            .when(is_selected, |s| s.bg(hover_bg).border_color(primary))
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_drag(
-                                DraggedServerRow {
-                                    server_id: drag_server_id,
-                                    label: drag_label,
-                                },
-                                |dragged, _, _, cx| {
-                                    let label = dragged.label.clone();
-                                    cx.new(|_| DraggedServerPreview { label })
-                                },
+                        .when(rows.is_empty(), |this| {
+                            this.child(
+                                div().px_2().py_2().child(
+                                    Label::new("No servers configured")
+                                        .text_xs()
+                                        .text_color(muted),
+                                ),
                             )
-                            .drag_over::<DraggedServerRow>(move |style, dragged, _, _cx| {
-                                if dragged.server_id == drag_over_server_id {
-                                    style
-                                } else {
-                                    style.border_t_2().border_color(primary)
-                                }
-                            })
-                            .on_drop(cx.listener(
-                                move |this, dragged: &DraggedServerRow, _window, cx| {
-                                    this.reorder_server_by_id(
-                                        &dragged.server_id,
-                                        &drop_target_id,
-                                        cx,
-                                    );
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.server_switcher.close();
-                                this.switch_to_server(server_id.clone(), window, cx);
-                            }))
-                            .child(if is_active {
-                                icon(AssetIconName::Check, 14., primary, cx)
+                        })
+                        .children(rows.iter().cloned().enumerate().map(|(idx, row)| {
+                            let server_id = row.id.clone();
+                            let edit_server_id = row.id.clone();
+                            let remove_server_id = row.id.clone();
+                            let drag_server_id = row.id.clone();
+                            let drag_over_server_id = row.id.clone();
+                            let drop_target_id = row.id.clone();
+                            let display_name = if row.name.is_empty() {
+                                row.url.clone()
                             } else {
-                                icon(AssetIconName::Globe, 14., muted, cx)
-                            })
-                            .child(
-                                div()
-                                    .v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        Label::new(display_name)
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(fg),
-                                    )
-                                    .child(Label::new(row.url).text_xs().text_color(muted)),
-                            )
-                            .children(badge_el)
-                            .child(
-                                Button::new(SharedString::from(format!("edit-server-{}", row.id)))
+                                row.name.clone()
+                            };
+                            let drag_label = display_name.clone();
+                            let is_active = row.is_active;
+                            let badge_el =
+                                render_badge_pill(&row.badge, primary, danger, fg_on_accent);
+                            let is_selected = selected_index == Some(idx);
+                            div()
+                                .id(SharedString::from(format!("server-row-{}", row.id)))
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(gpui_kit::transparent_black())
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(active_row_bg))
+                                .when(is_selected, |s| s.bg(hover_bg).border_color(primary))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_drag(
+                                    DraggedServerRow {
+                                        server_id: drag_server_id,
+                                        label: drag_label,
+                                    },
+                                    |dragged, _, _, cx| {
+                                        let label = dragged.label.clone();
+                                        cx.new(|_| DraggedServerPreview { label })
+                                    },
+                                )
+                                .drag_over::<DraggedServerRow>(move |style, dragged, _, _cx| {
+                                    if dragged.server_id == drag_over_server_id {
+                                        style
+                                    } else {
+                                        style.border_t_2().border_color(primary)
+                                    }
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, dragged: &DraggedServerRow, _window, cx| {
+                                        this.reorder_server_by_id(
+                                            &dragged.server_id,
+                                            &drop_target_id,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.server_switcher.close();
+                                    this.switch_to_server(server_id.clone(), window, cx);
+                                }))
+                                .child(if is_active {
+                                    icon(AssetIconName::Check, 14., primary, cx)
+                                } else {
+                                    icon(AssetIconName::Globe, 14., muted, cx)
+                                })
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Label::new(display_name)
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(fg),
+                                        )
+                                        .child(Label::new(row.url).text_xs().text_color(muted)),
+                                )
+                                .children(badge_el)
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "edit-server-{}",
+                                        row.id
+                                    )))
                                     .ghost()
                                     .xsmall()
                                     .label("Edit")
@@ -1087,70 +1054,42 @@ pub(crate) fn render_server_switcher_dropdown(
                                         this.server_switcher.close();
                                         this.open_edit_server_modal(&edit_server_id, window, cx);
                                     })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "remove-server-{}",
-                                    row.id
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .label("Remove")
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "remove-server-{}",
+                                        row.id
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Remove")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.server_switcher.close();
                                         this.prompt_remove_server(&remove_server_id, cx);
-                                    },
-                                )),
-                            )
-                            .when_some(row.shortcut_number, |this, num| {
-                                this.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(cx.theme().radius)
-                                        .bg(active_row_bg)
-                                        .child(
-                                            Label::new(format!("{num}"))
-                                                .text_xs()
-                                                .text_color(muted),
-                                        ),
+                                    })),
                                 )
-                            })
-                    }))
-                    .child(div().h_px().w_full().my_0p5().bg(border))
-                    .child(
-                        div()
-                            .id("server-switcher-add-server")
-                            .h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(cx.theme().radius)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.server_switcher.close();
-                                this.open_add_server_modal(window, cx);
-                            }))
-                            .child(icon(AssetIconName::Plus, 14., primary, cx))
-                            .child(
-                                Label::new("Add a server")
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(fg),
-                            ),
-                    )
-                    .when(!rows.is_empty(), |this| {
-                        let danger = cx.theme().danger;
-                        this.child(
+                                .when_some(row.shortcut_number, |this, num| {
+                                    this.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(cx.theme().radius)
+                                            .bg(active_row_bg)
+                                            .child(
+                                                Label::new(format!("{num}"))
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            ),
+                                    )
+                                })
+                        }))
+                        .child(div().h_px().w_full().my_0p5().bg(border))
+                        .child(
                             div()
-                                .id("server-switcher-clear-all-data")
+                                .id("server-switcher-add-server")
                                 .h_flex()
                                 .w_full()
                                 .items_center()
@@ -1160,20 +1099,71 @@ pub(crate) fn render_server_switcher_dropdown(
                                 .rounded(cx.theme().radius)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.server_switcher.close();
-                                    this.prompt_clear_all_data(cx);
+                                    this.open_add_server_modal(window, cx);
                                 }))
-                                .child(icon(AssetIconName::X, 14., danger, cx))
+                                .child(icon(AssetIconName::Plus, 14., primary, cx))
                                 .child(
-                                    Label::new("Clear All Data")
+                                    Label::new("Add a server")
                                         .text_sm()
                                         .font_medium()
-                                        .text_color(danger),
+                                        .text_color(fg),
                                 ),
                         )
-                    }),
-            ),
+                        .when(!rows.is_empty(), |this| {
+                            let danger = cx.theme().danger;
+                            this.child(
+                                div()
+                                    .id("server-switcher-clear-all-data")
+                                    .h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(cx.theme().radius)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.server_switcher.close();
+                                        this.prompt_clear_all_data(cx);
+                                    }))
+                                    .child(icon(AssetIconName::X, 14., danger, cx))
+                                    .child(
+                                        Label::new("Clear All Data")
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(danger),
+                                    ),
+                            )
+                        })
+                        .child(div().h_px().w_full().my_0p5().bg(border))
+                        .child(
+                            div()
+                                .id("server-switcher-desktop-settings")
+                                .h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(rem(8.))
+                                .px(rem(8.))
+                                .py(rem(6.))
+                                .rounded(cx.theme().radius)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.server_switcher.close();
+                                    this.open_desktop_settings(cx);
+                                }))
+                                .child(icon(AssetIconName::Settings, 14., muted, cx))
+                                .child(
+                                    Label::new("Desktop Settings…")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(fg),
+                                ),
+                        ),
+                ),
         )
 }
 
@@ -1253,7 +1243,7 @@ fn render_add_server_card(
             "add-server-onboarding-card"
         })
         .v_flex()
-        .w(px(440.))
+        .w(rem(440.))
         .p_6()
         .gap_4()
         .rounded(cx.theme().radius_lg)
@@ -1402,7 +1392,7 @@ pub(crate) fn render_loading_screen(
         .child(
             div()
                 .v_flex()
-                .w(px(420.))
+                .w(rem(420.))
                 .p_6()
                 .gap_4()
                 .items_center()
@@ -1531,7 +1521,7 @@ pub(crate) fn render_connection_error_view(
         .child(
             div()
                 .v_flex()
-                .w(px(540.))
+                .w(rem(540.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1699,7 +1689,7 @@ pub(crate) fn render_incompatible_error_view(
         .child(
             div()
                 .v_flex()
-                .w(px(480.))
+                .w(rem(480.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1818,7 +1808,7 @@ pub(crate) fn render_edit_server_modal(
             div()
                 .id("edit-server-modal-card")
                 .v_flex()
-                .w(px(440.))
+                .w(rem(440.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)
@@ -1974,7 +1964,7 @@ pub(crate) fn render_server_confirm_modal(
             div()
                 .id("server-confirm-modal-card")
                 .v_flex()
-                .w(px(400.))
+                .w(rem(400.))
                 .p_6()
                 .gap_4()
                 .rounded(cx.theme().radius_lg)

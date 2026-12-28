@@ -212,38 +212,6 @@ pub fn format_popout_link(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PopoutShortcut {
-    CloseWindow,
-}
-
-/// Parses keyboard shortcuts scoped to a focused **Popout Window**.
-pub fn parse_popout_shortcut(
-    key: &str,
-    control: bool,
-    _shift: bool,
-    alt: bool,
-    platform: bool,
-    is_macos: bool,
-) -> Option<PopoutShortcut> {
-    if alt {
-        return None;
-    }
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    if !primary {
-        return None;
-    }
-    if key.eq_ignore_ascii_case("w") {
-        Some(PopoutShortcut::CloseWindow)
-    } else {
-        None
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopoutWindowState {
     pub view_id: ViewId,
@@ -558,51 +526,6 @@ mod tests {
                 None
             ),
             "https://mm.example.com"
-        );
-    }
-
-    #[test]
-    fn parse_popout_shortcut_matches_close_window_only() {
-        // Linux/Windows: Ctrl+W and Ctrl+Shift+W
-        assert_eq!(
-            parse_popout_shortcut("w", true, false, false, false, false),
-            Some(PopoutShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_popout_shortcut("W", true, true, false, false, false),
-            Some(PopoutShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_popout_shortcut("w", false, false, false, true, false),
-            None
-        );
-        assert_eq!(
-            parse_popout_shortcut("w", true, false, true, false, false),
-            None
-        );
-
-        // macOS: Cmd+W and Cmd+Shift+W
-        assert_eq!(
-            parse_popout_shortcut("w", false, false, false, true, true),
-            Some(PopoutShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_popout_shortcut("W", false, true, false, true, true),
-            Some(PopoutShortcut::CloseWindow)
-        );
-        assert_eq!(
-            parse_popout_shortcut("w", true, false, false, false, true),
-            None
-        );
-
-        // Unrelated shortcuts ignored
-        assert_eq!(
-            parse_popout_shortcut("t", true, false, false, false, false),
-            None
-        );
-        assert_eq!(
-            parse_popout_shortcut("n", true, false, false, false, false),
-            None
         );
     }
 }

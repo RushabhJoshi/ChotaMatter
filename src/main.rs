@@ -1,7 +1,12 @@
 mod account;
+mod autostart;
 mod chat;
+mod close_lifecycle;
 mod composer;
 mod custom_status;
+mod desktop;
+mod desktop_settings;
+mod http_bridge;
 mod icons;
 mod keywords;
 mod links;
@@ -12,10 +17,14 @@ mod profile;
 mod search;
 mod servers;
 mod settings;
+mod shortcuts;
 mod sidebar;
+mod single_instance;
 mod sound;
 mod wake_channel;
 mod websocket;
+mod window_bounds;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -34,8 +43,8 @@ use mattermost::{
     Team, TeamSidebarData, build_sidebar_sections_with_display,
 };
 
-const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+const DEFAULT_WINDOW_WIDTH: f32 = window_bounds::DEFAULT_WINDOW_WIDTH as f32;
+const DEFAULT_WINDOW_HEIGHT: f32 = window_bounds::DEFAULT_WINDOW_HEIGHT as f32;
 
 #[derive(Clone)]
 pub(crate) enum AvatarState {
@@ -44,25 +53,59 @@ pub(crate) enum AvatarState {
     Failed,
 }
 
+#[derive(Clone)]
+pub(crate) enum FilePreviewState {
+    Loading,
+    Ready(Arc<gpui_kit::RenderImage>),
+    Failed,
+}
+
 fn detect_image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui_kit::ImageFormat> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(gpui_kit::ImageFormat::Png);
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Some(gpui_kit::ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(gpui_kit::ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(gpui_kit::ImageFormat::Webp);
+    }
+    if bytes.starts_with(b"BM") {
+        return Some(gpui_kit::ImageFormat::Bmp);
+    }
+    if bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") {
+        return Some(gpui_kit::ImageFormat::Tiff);
+    }
+    if bytes.starts_with(b"\x00\x00\x01\x00") {
+        return Some(gpui_kit::ImageFormat::Ico);
+    }
     if let Some(mime) = content_type
         && let Some(fmt) = gpui_kit::ImageFormat::from_mime_type(mime)
     {
         return Some(fmt);
     }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(gpui_kit::ImageFormat::Png)
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(gpui_kit::ImageFormat::Jpeg)
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some(gpui_kit::ImageFormat::Gif)
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some(gpui_kit::ImageFormat::Webp)
-    } else if bytes.starts_with(b"BM") {
-        Some(gpui_kit::ImageFormat::Bmp)
-    } else {
-        None
-    }
+    None
+}
+
+fn decode_fetched_image(
+    fetched: mattermost::FetchedImage,
+    svg_renderer: &gpui_kit::SvgRenderer,
+) -> Option<Arc<gpui_kit::RenderImage>> {
+    let format = detect_image_format(fetched.content_type.as_deref(), &fetched.bytes)?;
+    gpui_kit::Image::from_bytes(format, fetched.bytes)
+        .to_image_data(svg_renderer.clone())
+        .ok()
+}
+
+fn post_needs_file_hydration(post: &mattermost::Post) -> bool {
+    !post.file_ids.is_empty()
+        && post
+            .metadata
+            .as_ref()
+            .is_none_or(|meta| meta.files.is_empty())
 }
 
 struct PendingJump {
@@ -82,7 +125,7 @@ pub(crate) struct ServerWorkspaceCache {
     pub(crate) in_flight_channel_fetches: HashSet<String>,
     pub(crate) users_by_id: HashMap<String, MattermostUser>,
     pub(crate) avatars: HashMap<String, AvatarState>,
-    pub(crate) file_previews: HashMap<String, AvatarState>,
+    pub(crate) file_previews: HashMap<String, FilePreviewState>,
     pub(crate) image_preview_overrides: HashMap<String, bool>,
     pub(crate) in_flight_status_fetches: HashSet<String>,
     pub(crate) active_timeline: Arc<Vec<chat::TimelineRow>>,
@@ -106,6 +149,7 @@ impl ServerWorkspaceCache {
 }
 
 pub(crate) struct LoginApp {
+    pub(crate) desktop: desktop::DesktopLifecycle,
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
     password_input: Entity<InputState>,
@@ -201,7 +245,10 @@ pub(crate) struct LoginApp {
     highlight_seq: u64,
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
-    main_window_handle: AnyWindowHandle,
+    pub(crate) main_window_handle: AnyWindowHandle,
+    bounds_tracker: window_bounds::MainWindowBoundsTracker,
+    pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
+    pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
@@ -209,16 +256,53 @@ pub(crate) struct LoginApp {
 }
 
 impl LoginApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        desktop: desktop::DesktopLifecycle,
+        bounds_tracker: window_bounds::MainWindowBoundsTracker,
+        single_instance_rx: Option<wake_channel::Receiver<single_instance::InstanceMessage>>,
+    ) -> Self {
+        let config_path = desktop.config_path();
+        let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
         let mut app = Self::new_with_runtime(
             window,
             cx,
+            desktop,
             mattermost::MattermostClient::new(),
             servers::ServerRuntime::empty(
-                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
-                Box::new(servers::KeyringCredentialStore),
+                servers::RuntimeConfig::with_path(config_path),
+                Box::new(cred_store),
             ),
         );
+        app.bounds_tracker = bounds_tracker;
+        if let Some(rx) = single_instance_rx {
+            let window_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Some(batch) = rx.recv_batch().await {
+                    for message in batch {
+                        let entity = this.clone();
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                let _ = entity.update(cx, |app, cx| {
+                                    if let single_instance::InstanceMessage::OpenDeepLink(url) =
+                                        message
+                                    {
+                                        app.handle_deep_link(&url, Some(window), cx);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(url) = app.desktop.take_pending_deep_link() {
+            app.handle_deep_link(&url, Some(window), cx);
+        }
         app.restore_saved_session(window, cx);
         app
     }
@@ -226,9 +310,11 @@ impl LoginApp {
     fn new_with_runtime(
         window: &mut Window,
         cx: &mut Context<Self>,
+        desktop: desktop::DesktopLifecycle,
         http_client: mattermost::MattermostClient,
         server_runtime: servers::ServerRuntime,
     ) -> Self {
+        window.set_rem_size(px(desktop.rem_size_px()));
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://mm.indianic.com")
@@ -453,10 +539,19 @@ impl LoginApp {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
                 this.thread_composer.sync_submit_on_enter(mode, cx);
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.record_window_bounds_and_schedule_save(window, cx);
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.clear_url_preview(cx);
+                    this.record_and_flush_window_bounds(Some(window));
                 }
+            }),
+            cx.on_app_quit(|this, _cx| {
+                this.close_lifecycle.mark_will_quit();
+                this.record_and_flush_window_bounds(None);
+                async {}
             }),
         ];
 
@@ -482,14 +577,16 @@ impl LoginApp {
         .detach();
 
         let self_for_close = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = self_for_close.update(cx, |app, cx| {
-                app.close_all_popouts_and_quit(cx);
-            });
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            self_for_close
+                .update(cx, |app, cx| {
+                    app.request_main_window_close(Some(window), cx)
+                })
+                .unwrap_or(true)
         });
 
         let app = Self {
+            desktop,
             server_input,
             login_id_input,
             password_input,
@@ -590,6 +687,23 @@ impl LoginApp {
             url_preview: links::UrlPreviewState::default(),
             url_hover_bridge: links::UrlHoverBridge::default(),
             main_window_handle: window_handle,
+            bounds_tracker: {
+                let snap = snapshot_window_bounds(window);
+                let initial = window_bounds::SavedWindowBounds {
+                    x: snap.x,
+                    y: snap.y,
+                    width: snap.width,
+                    height: snap.height,
+                    maximized: false,
+                };
+                window_bounds::MainWindowBoundsTracker::new(
+                    initial,
+                    window_bounds::StartupWindowMode::Windowed,
+                    None,
+                )
+            },
+            close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
+            desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
             closing_all_popouts: false,
@@ -1230,6 +1344,17 @@ impl LoginApp {
         }
     }
 
+    fn handle_deep_link(
+        &mut self,
+        _url: &str,
+        _window: Option<&mut Window>,
+        _cx: &mut Context<Self>,
+    ) {
+        // Section 3.12 will wire full mattermost:// navigation into the primary tab.
+        #[cfg(debug_assertions)]
+        eprintln!("Debug: received deep link (navigation pending Section 3.12)");
+    }
+
     fn activate_main_window(&self, cx: &mut Context<Self>) {
         let main_win = self.main_window_handle;
         cx.defer(move |cx| {
@@ -1238,6 +1363,185 @@ impl LoginApp {
                 window.activate_window();
             });
         });
+    }
+
+    pub(crate) fn apply_zoom_shortcut(
+        &mut self,
+        shortcut: zoom::ZoomShortcut,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.desktop.apply_zoom_shortcut(shortcut) {
+            return;
+        }
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to persist zoom setting: {err}");
+        }
+        self.sync_zoom_to_all_windows(active_window, active_handle, cx);
+    }
+
+    fn sync_zoom_to_all_windows(
+        &self,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let rem_size = px(self.desktop.rem_size_px());
+        if let Some(window) = active_window {
+            window.set_rem_size(rem_size);
+            window.refresh();
+        }
+        let other_handles: Vec<AnyWindowHandle> = std::iter::once(self.main_window_handle)
+            .chain(self.popout_handles.values().map(|(h, _)| *h))
+            .filter(|h| *h != active_handle)
+            .collect();
+        if !other_handles.is_empty() {
+            cx.defer(move |cx| {
+                for handle in other_handles {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.set_rem_size(rem_size);
+                        window.refresh();
+                    });
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn record_window_bounds_and_schedule_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.desktop.bounds_info_path().is_none() {
+            return;
+        }
+        let snap = snapshot_window_bounds(window);
+        if !self.bounds_tracker.observe(snap) {
+            return;
+        }
+        let token = self.bounds_tracker.schedule_debounce();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(window_bounds::BOUNDS_SAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |app, _cx| {
+                if let Some(path) = app.desktop.bounds_info_path()
+                    && let Err(err) = app.bounds_tracker.flush_token_to_path(&path, token)
+                {
+                    eprintln!("Warning: failed to save window bounds: {err}");
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn record_and_flush_window_bounds(&mut self, window: Option<&Window>) {
+        let Some(path) = self.desktop.bounds_info_path() else {
+            return;
+        };
+        if let Some(window) = window {
+            self.bounds_tracker.observe(snapshot_window_bounds(window));
+        }
+        if let Err(err) = self.bounds_tracker.flush_to_path(&path) {
+            eprintln!("Warning: failed to save window bounds: {err}");
+        }
+    }
+
+    fn is_on_last_tab(&self) -> bool {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return true;
+        };
+        self.server_runtime
+            .tab_bar_snapshot(&server_id)
+            .is_none_or(|snap| snap.tabs.len() <= 1)
+    }
+
+    pub(crate) fn quit_immediately(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        self.close_lifecycle.mark_will_quit();
+        self.record_and_flush_window_bounds(window);
+        self.close_all_popouts_and_quit(cx);
+    }
+
+    /// Routes a **Main Window** close request through [`close_lifecycle::CloseLifecycleState`].
+    ///
+    /// Returns `true` when the caller should allow the native window to close now.
+    fn request_main_window_close(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = self.close_lifecycle.request_close(
+            close_lifecycle::ClosePlatform::current(),
+            self.desktop.settings(),
+        ) else {
+            return false;
+        };
+        match action {
+            close_lifecycle::CloseAction::QuitImmediately => {
+                self.quit_immediately(window, cx);
+                true
+            }
+            close_lifecycle::CloseAction::HideToDock | close_lifecycle::CloseAction::HideToTray => {
+                self.record_and_flush_window_bounds(window);
+                cx.hide();
+                false
+            }
+            close_lifecycle::CloseAction::ShowMinimizeToTrayDialog
+            | close_lifecycle::CloseAction::ShowCloseConfirmDialog => {
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn set_close_dialog_checkbox(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.close_lifecycle.set_dialog_checkbox(checked);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.close_lifecycle.cancel_close();
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_close_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let dont_ask_again = self
+            .close_lifecycle
+            .dialog()
+            .is_some_and(close_lifecycle::CloseDialogState::checkbox_checked);
+        let mut next = self.desktop.settings().clone();
+        let (_action, persist) = self
+            .close_lifecycle
+            .confirm_close(dont_ask_again, &mut next);
+        if persist {
+            self.desktop.update_settings(next);
+            if let Err(err) = self.desktop.save_settings() {
+                eprintln!("Warning: failed to save desktop settings: {err}");
+            }
+        }
+        self.quit_immediately(Some(window), cx);
+    }
+
+    pub(crate) fn confirm_minimize_to_tray_dialog(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dont_show_again = self
+            .close_lifecycle
+            .dialog()
+            .is_some_and(close_lifecycle::CloseDialogState::checkbox_checked);
+        let mut next = self.desktop.settings().clone();
+        let (_action, persist) = self
+            .close_lifecycle
+            .confirm_minimize_to_tray(dont_show_again, &mut next);
+        if persist {
+            self.desktop.update_settings(next);
+            if let Err(err) = self.desktop.save_settings() {
+                eprintln!("Warning: failed to save desktop settings: {err}");
+            }
+        }
+        self.record_and_flush_window_bounds(Some(window));
+        cx.hide();
+        cx.notify();
     }
 
     fn close_all_popouts_and_quit(&mut self, cx: &mut Context<Self>) {
@@ -1309,6 +1613,8 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_WIDTH),
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
+                            app_id: Some(single_instance::APP_ID.to_string()),
+                            window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
                         cx,
@@ -1592,7 +1898,7 @@ impl LoginApp {
             .and_then(|c| c.active_thread.as_ref().map(|t| t.root_post_id.clone()))
     }
 
-    fn apply_runtime_effects(
+    pub(crate) fn apply_runtime_effects(
         &mut self,
         effects: servers::RuntimeEffects,
         mut window: Option<&mut Window>,
@@ -2134,7 +2440,7 @@ impl LoginApp {
     ) -> bool {
         let is_active = self.server_runtime.active_server_id().as_ref() == Some(server_id);
         if !is_active {
-            return self.handle_inactive_visible_ws_event(server_id, event);
+            return self.handle_inactive_visible_ws_event(server_id, event, cx);
         }
         match event {
             websocket::WebSocketEvent::Posted(posted) => {
@@ -2182,6 +2488,8 @@ impl LoginApp {
                 if is_active_channel && timeline_updated {
                     self.rebuild_active_timeline(false, cx);
                 }
+
+                self.hydrate_post_files_if_missing(server_id.clone(), &posted.post, cx);
 
                 if !posted.post.user_id.is_empty() {
                     self.ensure_user_statuses_loaded(
@@ -2259,72 +2567,83 @@ impl LoginApp {
         &mut self,
         server_id: &servers::ServerId,
         event: websocket::WebSocketEvent,
+        cx: &mut Context<Self>,
     ) -> bool {
-        let Some(server_cache) = self.workspace_caches.get_mut(server_id) else {
-            return false;
+        let mut post_to_hydrate: Option<mattermost::Post> = None;
+        let changed = {
+            let Some(server_cache) = self.workspace_caches.get_mut(server_id) else {
+                return false;
+            };
+            match event {
+                websocket::WebSocketEvent::Posted(posted) => {
+                    let mut changed = false;
+                    let channel_id = posted.post.channel_id.clone();
+                    if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                        && cache.has_loaded_once
+                        && chat::append_realtime_post_to_cache(cache, posted.post.clone())
+                    {
+                        changed = true;
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::append_realtime_post_to_thread(thread, posted.post.clone())
+                    {
+                        changed = true;
+                    }
+                    if changed && post_needs_file_hydration(&posted.post) {
+                        post_to_hydrate = Some(posted.post);
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::PostEdited(edited_post) => {
+                    let mut changed = false;
+                    for cache in server_cache.chat_caches.values_mut() {
+                        if chat::apply_post_edited_to_cache(cache, &edited_post) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::apply_post_edited_to_thread(thread, &edited_post)
+                    {
+                        changed = true;
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::PostDeleted(deleted_post) => {
+                    let mut changed = false;
+                    for cache in server_cache.chat_caches.values_mut() {
+                        if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
+                    {
+                        changed = true;
+                    }
+                    changed
+                }
+                websocket::WebSocketEvent::UserUpdated(user) => {
+                    let picture_updated =
+                        server_cache
+                            .users_by_id
+                            .get(&user.id)
+                            .is_some_and(|existing| {
+                                user.last_picture_update > 0
+                                    && existing.last_picture_update != user.last_picture_update
+                            });
+                    if picture_updated {
+                        server_cache.avatars.remove(&user.id);
+                    }
+                    server_cache.users_by_id.insert(user.id.clone(), user);
+                    true
+                }
+                _ => false,
+            }
         };
-        match event {
-            websocket::WebSocketEvent::Posted(posted) => {
-                let mut changed = false;
-                let channel_id = posted.post.channel_id.clone();
-                if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
-                    && cache.has_loaded_once
-                    && chat::append_realtime_post_to_cache(cache, posted.post.clone())
-                {
-                    changed = true;
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::append_realtime_post_to_thread(thread, posted.post)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::PostEdited(edited_post) => {
-                let mut changed = false;
-                for cache in server_cache.chat_caches.values_mut() {
-                    if chat::apply_post_edited_to_cache(cache, &edited_post) {
-                        changed = true;
-                    }
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::apply_post_edited_to_thread(thread, &edited_post)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::PostDeleted(deleted_post) => {
-                let mut changed = false;
-                for cache in server_cache.chat_caches.values_mut() {
-                    if chat::apply_post_deleted_to_cache(cache, &deleted_post.id) {
-                        changed = true;
-                    }
-                }
-                if let Some(thread) = server_cache.active_thread.as_mut()
-                    && chat::apply_post_deleted_to_thread(thread, &deleted_post.id)
-                {
-                    changed = true;
-                }
-                changed
-            }
-            websocket::WebSocketEvent::UserUpdated(user) => {
-                let picture_updated =
-                    server_cache
-                        .users_by_id
-                        .get(&user.id)
-                        .is_some_and(|existing| {
-                            user.last_picture_update > 0
-                                && existing.last_picture_update != user.last_picture_update
-                        });
-                if picture_updated {
-                    server_cache.avatars.remove(&user.id);
-                }
-                server_cache.users_by_id.insert(user.id.clone(), user);
-                true
-            }
-            _ => false,
+        if let Some(post) = post_to_hydrate {
+            self.hydrate_post_files_if_missing(server_id.clone(), &post, cx);
         }
+        changed
     }
 
     fn apply_post_mutation_across_views(
@@ -2554,7 +2873,8 @@ impl LoginApp {
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config_path = servers::default_config_path().ok();
+        let config_path = self.desktop.config_path();
+        let credential_scope = self.desktop.credential_scope();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -2563,7 +2883,7 @@ impl LoginApp {
                     .spawn(async move {
                         servers::ServerRuntime::open(
                             servers::RuntimeConfig::with_path(config_path),
-                            Box::new(servers::KeyringCredentialStore),
+                            Box::new(servers::KeyringCredentialStore::new(credential_scope)),
                         )
                     })
                     .await;
@@ -4144,7 +4464,7 @@ impl LoginApp {
         .detach();
     }
 
-    pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&AvatarState> {
+    pub(crate) fn file_preview_state(&self, file_id: &str) -> Option<&FilePreviewState> {
         self.active_cache()?.file_previews.get(file_id.trim())
     }
 
@@ -4173,7 +4493,12 @@ impl LoginApp {
             cache
                 .image_preview_overrides
                 .insert(trimmed.to_string(), next);
-            if next && matches!(cache.file_previews.get(trimmed), Some(AvatarState::Failed)) {
+            if next
+                && matches!(
+                    cache.file_previews.get(trimmed),
+                    Some(FilePreviewState::Failed)
+                )
+            {
                 cache.file_previews.remove(trimmed);
             }
         }
@@ -4206,32 +4531,103 @@ impl LoginApp {
         let target_id = trimmed.to_string();
         server_cache
             .file_previews
-            .insert(target_id.clone(), AvatarState::Loading);
+            .insert(target_id.clone(), FilePreviewState::Loading);
+        let svg_renderer = cx.svg_renderer();
 
         cx.spawn(async move |this, cx| {
             let fetch_id = target_id.clone();
-            let result = cx
+            let decoded = cx
                 .background_executor()
-                .spawn(async move { mm.files().preview(&fetch_id, has_preview_image) })
+                .spawn(async move {
+                    let files = mm.files();
+                    if has_preview_image
+                        && let Ok(fetched) = files.fetch_preview(&fetch_id)
+                        && let Some(image) = decode_fetched_image(fetched, &svg_renderer)
+                    {
+                        return Some(image);
+                    }
+                    files
+                        .fetch_raw(&fetch_id)
+                        .ok()
+                        .and_then(|fetched| decode_fetched_image(fetched, &svg_renderer))
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 let Some(server_cache) = this.workspace_caches.get_mut(&server_id) else {
                     return;
                 };
-                let next_state = match result {
-                    Ok(fetched) => {
-                        match detect_image_format(fetched.content_type.as_deref(), &fetched.bytes) {
-                            Some(format) => AvatarState::Ready(Arc::new(
-                                gpui_kit::Image::from_bytes(format, fetched.bytes),
-                            )),
-                            None => AvatarState::Failed,
-                        }
-                    }
-                    Err(_) => AvatarState::Failed,
+                let next_state = match decoded {
+                    Some(image) => FilePreviewState::Ready(image),
+                    None => FilePreviewState::Failed,
                 };
                 server_cache.file_previews.insert(target_id, next_state);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn hydrate_post_files_if_missing(
+        &mut self,
+        server_id: servers::ServerId,
+        post: &mattermost::Post,
+        cx: &mut Context<Self>,
+    ) {
+        if !post_needs_file_hydration(post) {
+            return;
+        }
+        let Some(mm) = self.server_session_for(&server_id) else {
+            return;
+        };
+        let post_id = post.id.clone();
+        let channel_id = post.channel_id.clone();
+        cx.spawn(async move |this, cx| {
+            let fetch_id = post_id.clone();
+            let fetched = cx
+                .background_executor()
+                .spawn(async move { mm.posts().get(&fetch_id).ok() })
+                .await;
+            let Some(hydrated) = fetched else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let mut updated = false;
+                if let Some(server_cache) = this.workspace_caches.get_mut(&server_id) {
+                    if let Some(cache) = server_cache.chat_caches.get_mut(&channel_id)
+                        && cache.posts_by_id.contains_key(&post_id)
+                    {
+                        cache.posts_by_id.insert(post_id.clone(), hydrated.clone());
+                        updated = true;
+                    }
+                    if let Some(thread) = server_cache.active_thread.as_mut()
+                        && thread.posts_by_id.contains_key(&post_id)
+                    {
+                        thread.posts_by_id.insert(post_id.clone(), hydrated.clone());
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    return;
+                }
+                let is_active_server =
+                    this.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                if is_active_server {
+                    if this.selected_channel_id.as_deref() == Some(channel_id.as_str()) {
+                        this.rebuild_active_timeline(true, cx);
+                    }
+                    let images: Vec<(String, bool)> = hydrated
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.files.iter())
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| mattermost::is_image_file(f))
+                        .map(|f| (f.id.clone(), f.has_preview_image))
+                        .collect();
+                    this.ensure_expanded_image_previews(images, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -5974,7 +6370,7 @@ impl LoginApp {
                                         if !thread.posts_by_id.contains_key(&post.id) {
                                             thread.chronological_ids.push(post.id.clone());
                                         }
-                                        thread.posts_by_id.insert(post.id.clone(), post);
+                                        thread.posts_by_id.insert(post.id.clone(), post.clone());
                                         thread.chronological_ids.sort_by(|a, b| {
                                             let pa = &thread.posts_by_id[a];
                                             let pb = &thread.posts_by_id[b];
@@ -5994,6 +6390,10 @@ impl LoginApp {
                                     if !is_thread {
                                         this.scroll_chat_to_bottom(cx);
                                     }
+                                }
+
+                                if let Some(sid) = server_id.clone() {
+                                    this.hydrate_post_files_if_missing(sid, &post, cx);
                                 }
                             }
                             Err(err) => {
@@ -9644,7 +10044,7 @@ impl LoginApp {
         .detach();
     }
 
-    fn is_any_input_focused(&self, window: &Window, cx: &App) -> bool {
+    fn is_non_modal_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.server_input
             .read(cx)
             .focus_handle(cx)
@@ -9711,21 +10111,275 @@ impl LoginApp {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
-            || self
-                .forward_channel_filter_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .forward_comment_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
-            || self
-                .timezone_search_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
+    }
+
+    fn build_key_dispatch_context(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> shortcuts::MainWindowKeyContext {
+        let active_modal = if self.close_lifecycle.dialog().is_some() {
+            Some(shortcuts::ActiveModal::CloseDialog)
+        } else if self.desktop_settings_modal.is_open {
+            Some(shortcuts::ActiveModal::DesktopSettings)
+        } else if self.server_confirm_action.is_some() {
+            Some(shortcuts::ActiveModal::ServerConfirm)
+        } else if self.edit_server_form.is_modal_open {
+            Some(shortcuts::ActiveModal::EditServer)
+        } else if self.add_server_form.is_modal_open {
+            Some(shortcuts::ActiveModal::AddServer)
+        } else if self.profile_modal.is_some() {
+            Some(shortcuts::ActiveModal::Profile)
+        } else if self.user_settings_modal.is_some() {
+            Some(shortcuts::ActiveModal::UserSettings)
+        } else if self.custom_status_modal.is_some() {
+            Some(shortcuts::ActiveModal::CustomStatus)
+        } else if self.account_menu.ooo_reset_modal.is_some() {
+            Some(shortcuts::ActiveModal::OooReset)
+        } else if self.account_menu.dnd_custom_modal.is_some() {
+            Some(shortcuts::ActiveModal::DndCustom)
+        } else if self.forward_modal.is_some() {
+            Some(shortcuts::ActiveModal::Forward)
+        } else {
+            None
+        };
+
+        let active_dismissable = if self.server_switcher.is_open {
+            Some(shortcuts::DismissableSurface::ServerSwitcher)
+        } else if self.account_menu.is_open {
+            Some(shortcuts::DismissableSurface::AccountMenu)
+        } else if self.post_overlay.is_some() {
+            Some(shortcuts::DismissableSurface::PostOverlay)
+        } else if self.channel_composer.active_popover.is_some()
+            || self.thread_composer.active_popover.is_some()
+        {
+            Some(shortcuts::DismissableSurface::ComposerPopover)
+        } else if self.search.dropdown_open {
+            Some(shortcuts::DismissableSurface::SearchDropdown)
+        } else if self.search.mode != search::RhsMode::Closed
+            || self.active_thread_root_id().is_some()
+        {
+            Some(shortcuts::DismissableSurface::RightHandSidebar)
+        } else {
+            None
+        };
+
+        let signed_in = self.session.is_some();
+        shortcuts::MainWindowKeyContext {
+            signed_in,
+            active_modal,
+            server_switcher_open: self.server_switcher.is_open,
+            active_dismissable,
+            text_input_focused: signed_in
+                && active_modal.is_none()
+                && self.is_non_modal_text_input_focused(window, cx),
+            has_active_shortcut_post: self.active_shortcut_post_id().is_some(),
+            quick_reactions_enabled: signed_in && self.display_settings().quick_reactions_active(),
+            is_on_last_tab: self.is_on_last_tab(),
+        }
+    }
+
+    fn handle_key_action(
+        &mut self,
+        action: shortcuts::KeyAction,
+        ks: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use shortcuts::{ActiveModal, DismissableSurface, KeyAction, PostKeyAction};
+        match action {
+            KeyAction::Quit => self.quit_immediately(Some(window), cx),
+            KeyAction::Zoom(zoom_shortcut) => {
+                let active_handle = window.window_handle();
+                self.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+            }
+            KeyAction::ToggleFullscreen => window.toggle_fullscreen(),
+            KeyAction::OpenDesktopSettings => self.open_desktop_settings(cx),
+            KeyAction::CloseDesktopSettings => self.close_desktop_settings(cx),
+            KeyAction::DismissModal(modal) => match modal {
+                ActiveModal::CloseDialog => self.cancel_close_dialog(cx),
+                ActiveModal::DesktopSettings => self.close_desktop_settings(cx),
+                ActiveModal::ServerConfirm => self.close_server_confirm_modal(cx),
+                ActiveModal::EditServer => self.close_edit_server_modal(cx),
+                ActiveModal::AddServer => self.close_add_server_modal(cx),
+                ActiveModal::Profile => {
+                    if let Some(m) = self.profile_modal.as_ref() {
+                        if m.expanded_section.is_some() && !m.is_busy() {
+                            self.cancel_profile_edit(cx);
+                        } else if m.expanded_security_section.is_some() && !m.is_busy() {
+                            self.cancel_security_edit(window, cx);
+                        } else {
+                            self.close_profile_modal(window, cx);
+                        }
+                    }
+                }
+                ActiveModal::UserSettings => {
+                    if let Some(m) = self.user_settings_modal.as_ref() {
+                        if m.confirm_deactivate_account {
+                            self.dismiss_deactivate_confirmation(cx);
+                        } else {
+                            self.close_user_settings(Some(window), cx);
+                        }
+                    }
+                }
+                ActiveModal::CustomStatus => {
+                    if let Some(m) = self.custom_status_modal.as_mut() {
+                        if m.emoji_picker_open {
+                            m.emoji_picker_open = false;
+                            cx.notify();
+                        } else if m.expiry_menu_open {
+                            m.expiry_menu_open = false;
+                            cx.notify();
+                        } else {
+                            self.close_custom_status_modal(cx);
+                        }
+                    }
+                }
+                ActiveModal::OooReset => {
+                    self.account_menu.cancel_ooo_reset();
+                    cx.notify();
+                }
+                ActiveModal::DndCustom => {
+                    self.account_menu.close_dnd_custom_modal();
+                    cx.notify();
+                }
+                ActiveModal::Forward => self.close_forward_modal(cx),
+            },
+            KeyAction::ToggleServerSwitcher => {
+                self.server_switcher.toggle_with_active(
+                    self.server_runtime.active_server_index(),
+                    self.server_runtime.len(),
+                );
+                cx.notify();
+            }
+            KeyAction::SwitchServer(number) => self.switch_to_server_by_number(number, window, cx),
+            KeyAction::ServerSwitcherKey => {
+                match self.server_switcher.handle_key_down(
+                    &ks.key,
+                    ks.modifiers.modified(),
+                    &self.server_runtime,
+                ) {
+                    servers::ServerSwitcherKeyAction::Handled => cx.notify(),
+                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
+                        self.switch_to_server(server_id, window, cx);
+                        cx.notify();
+                    }
+                    servers::ServerSwitcherKeyAction::Ignored => {}
+                }
+            }
+            KeyAction::CloseMainWindow => {
+                self.request_main_window_close(Some(window), cx);
+            }
+            KeyAction::NewTab => self.open_new_tab(window, cx),
+            KeyAction::NewWindow => self.pop_out_active_channel(window, cx),
+            KeyAction::CloseActiveTab => self.close_active_tab(window, cx),
+            KeyAction::NextTab => self.cycle_tab(1, window, cx),
+            KeyAction::PreviousTab => self.cycle_tab(-1, window, cx),
+            KeyAction::SwitchTab(number) => self.switch_to_tab_by_number(number, window, cx),
+            KeyAction::ReloadView => self.reload_active_view(cx),
+            KeyAction::HardReloadView => self.hard_reload_active_view(cx),
+            KeyAction::FocusChannelFilter => {
+                self.filter_input
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            KeyAction::OpenSearch => self.open_search(Some(window), cx),
+            KeyAction::ToggleRecentMentions => self.toggle_recent_mentions(Some(window), cx),
+            KeyAction::ToggleFormattingBar => {
+                let thread_focused = self.active_thread_root_id().is_some()
+                    && self
+                        .thread_composer
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window);
+                if thread_focused {
+                    self.thread_composer.show_formatting = !self.thread_composer.show_formatting;
+                } else {
+                    self.channel_composer.show_formatting = !self.channel_composer.show_formatting;
+                }
+                cx.notify();
+            }
+            KeyAction::DismissSurface(surface) => match surface {
+                DismissableSurface::ServerSwitcher => {
+                    self.server_switcher.close();
+                    cx.notify();
+                }
+                DismissableSurface::AccountMenu => self.close_account_menu(cx),
+                DismissableSurface::PostOverlay => self.close_post_overlay(cx),
+                DismissableSurface::ComposerPopover => {
+                    self.channel_composer.active_popover = None;
+                    self.thread_composer.active_popover = None;
+                    cx.notify();
+                }
+                DismissableSurface::SearchDropdown => self.close_search_dropdown(cx),
+                DismissableSurface::RightHandSidebar => self.close_rhs(cx),
+            },
+            KeyAction::PostAction(post_action) => {
+                let Some(post_id) = self.active_shortcut_post_id() else {
+                    return;
+                };
+                match post_action {
+                    PostKeyAction::Reply => self.reply_to_post(post_id, Some(window), cx),
+                    PostKeyAction::Forward => self.open_forward_modal(post_id, Some(window), cx),
+                    PostKeyAction::MarkUnread => {
+                        self.close_post_overlay(cx);
+                        self.mark_post_as_unread(post_id, cx);
+                    }
+                    PostKeyAction::ToggleSave => {
+                        self.close_post_overlay(cx);
+                        self.toggle_save_post(post_id, cx);
+                    }
+                    PostKeyAction::TogglePin => {
+                        self.close_post_overlay(cx);
+                        self.toggle_pin_post(post_id, cx);
+                    }
+                    PostKeyAction::CopyLink => {
+                        self.close_post_overlay(cx);
+                        self.copy_post_link(post_id, cx);
+                    }
+                    PostKeyAction::CopyText => {
+                        self.close_post_overlay(cx);
+                        self.copy_post_text(post_id, cx);
+                    }
+                    PostKeyAction::OpenEmojiPicker | PostKeyAction::OpenActionMenu => {
+                        let kind = if matches!(post_action, PostKeyAction::OpenEmojiPicker) {
+                            chat::PostOverlayKind::EmojiPicker
+                        } else {
+                            chat::PostOverlayKind::ActionMenu
+                        };
+                        let row_key = self
+                            .hovered_post_key
+                            .clone()
+                            .unwrap_or_else(|| format!("chat:{post_id}"));
+                        let channel_id = self
+                            .find_post(&post_id)
+                            .map(|p| p.channel_id.clone())
+                            .or_else(|| self.selected_channel_id.clone())
+                            .unwrap_or_default();
+                        let anchor = point(window.bounds().size.width - px(48.), px(140.));
+                        self.open_post_overlay(
+                            post_id,
+                            row_key,
+                            channel_id,
+                            kind,
+                            anchor,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    PostKeyAction::QuickReaction(idx) => {
+                        if let Some(emoji) = self.quick_reaction_emojis.get(idx).cloned() {
+                            self.close_post_overlay(cx);
+                            self.toggle_post_reaction(post_id, emoji, cx);
+                        }
+                    }
+                }
+            }
+            KeyAction::ClosePopoutWindow
+            | KeyAction::ReloadPopout { .. }
+            | KeyAction::DismissPopoutMenu
+            | KeyAction::DismissPopoutInlineRhs => {}
+        }
     }
 
     fn active_shortcut_post_id(&self) -> Option<String> {
@@ -9738,16 +10392,27 @@ impl LoginApp {
             .map(|(_, id)| id.to_string())
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let fg = cx.theme().foreground;
-        let hover_bg = cx.theme().secondary_hover;
-        let danger_bg = cx.theme().danger;
-        let danger_fg = cx.theme().danger_foreground;
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main_for_close_left = cx.entity().downgrade();
+        let main_for_close_right = cx.entity().downgrade();
+        let close_action = |weak: WeakEntity<Self>| {
+            move |window: &mut Window, cx: &mut App| {
+                let should_close = weak
+                    .update(cx, |this, cx| {
+                        this.request_main_window_close(Some(window), cx)
+                    })
+                    .unwrap_or(false);
+                if should_close {
+                    window.remove_window();
+                }
+            }
+        };
 
         TitleBar::new().window_controls(false).child(
             div()
                 .h_flex()
                 .w_full()
+                .min_w_0()
                 .h_full()
                 .items_center()
                 .justify_between()
@@ -9758,92 +10423,32 @@ impl LoginApp {
                         .min_w_0()
                         .h_full()
                         .items_center()
+                        .child(icons::render_window_controls(
+                            icons::WindowControlSide::Left,
+                            "main-win-ctrl-left",
+                            window,
+                            cx,
+                            close_action(main_for_close_left),
+                        ))
                         .child(servers::render_server_switcher_button(self, cx))
                         .when(self.session.is_some(), |this| {
                             this.child(servers::render_tab_bar(self, cx))
                         }),
                 )
-                .child(
-                    div()
-                        .h_flex()
-                        .h_full()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("win-minimize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                })
-                                .child(div().w(px(10.)).h(px(1.5)).bg(fg)),
-                        )
-                        .child(
-                            div()
-                                .id("win-maximize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                })
-                                .child(
-                                    div()
-                                        .w(px(10.))
-                                        .h(px(10.))
-                                        .border_1()
-                                        .border_color(fg)
-                                        .rounded(px(1.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("win-close")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_all_popouts_and_quit(cx);
-                                    window.remove_window();
-                                }))
-                                .child(Label::new("×").text_base().font_medium()),
-                        ),
-                ),
+                .child(icons::render_window_controls(
+                    icons::WindowControlSide::Right,
+                    "main-win-ctrl-right",
+                    window,
+                    cx,
+                    close_action(main_for_close_right),
+                )),
         )
     }
 
     fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
-            .w(px(400.))
+            .w(zoom::rem(400.))
             .p_6()
             .gap_4()
             .rounded(cx.theme().radius_lg)
@@ -10026,273 +10631,15 @@ impl Render for LoginApp {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let ks = &event.keystroke;
-                if this.server_confirm_action.is_some() {
-                    if ks.key == "escape" {
-                        this.close_server_confirm_modal(cx);
-                    }
-                    return;
-                }
-                if this.edit_server_form.is_modal_open {
-                    if ks.key == "escape" {
-                        this.close_edit_server_modal(cx);
-                    }
-                    return;
-                }
-                if this.add_server_form.is_modal_open {
-                    if ks.key == "escape" {
-                        this.close_add_server_modal(cx);
-                    }
-                    return;
-                }
-                if let Some(shortcut) = servers::parse_global_server_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    match shortcut {
-                        servers::GlobalServerShortcut::ToggleSwitcher => {
-                            this.server_switcher.toggle_with_active(
-                                this.server_runtime.active_server_index(),
-                                this.server_runtime.len(),
-                            );
-                            cx.notify();
-                        }
-                        servers::GlobalServerShortcut::SwitchToNumber(number) => {
-                            this.switch_to_server_by_number(number, window, cx);
-                        }
-                    }
-                    return;
-                }
-                match this.server_switcher.handle_key_down(
-                    &ks.key,
-                    ks.modifiers.modified(),
-                    &this.server_runtime,
-                ) {
-                    servers::ServerSwitcherKeyAction::Handled => {
-                        cx.notify();
-                        return;
-                    }
-                    servers::ServerSwitcherKeyAction::SwitchToServer(server_id) => {
-                        this.switch_to_server(server_id, window, cx);
-                        cx.notify();
-                        return;
-                    }
-                    servers::ServerSwitcherKeyAction::Ignored => {}
-                }
-                if this.session.is_none() {
-                    return;
-                }
-                if let Some(modal) = this.profile_modal.as_ref() {
-                    if ks.key == "escape" {
-                        if modal.expanded_section.is_some() && !modal.is_busy() {
-                            this.cancel_profile_edit(cx);
-                        } else if modal.expanded_security_section.is_some() && !modal.is_busy() {
-                            this.cancel_security_edit(window, cx);
-                        } else {
-                            this.close_profile_modal(window, cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some(modal) = this.user_settings_modal.as_ref() {
-                    if ks.key == "escape" {
-                        if modal.confirm_deactivate_account {
-                            this.dismiss_deactivate_confirmation(cx);
-                        } else {
-                            this.close_user_settings(Some(window), cx);
-                        }
-                    }
-                    return;
-                }
-                if let Some(tab_shortcut) = servers::parse_tab_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                ) {
-                    match tab_shortcut {
-                        servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
-                        servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
-                        servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
-                        servers::TabShortcut::CloseWindow => this.close_all_popouts_and_quit(cx),
-                        servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
-                        servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),
-                        servers::TabShortcut::SwitchToNumber(number) => {
-                            this.switch_to_tab_by_number(number, window, cx);
-                        }
-                        servers::TabShortcut::Reload => this.reload_active_view(cx),
-                        servers::TabShortcut::HardReload => this.hard_reload_active_view(cx),
-                    }
-                    return;
-                }
-                if ks.modifiers.secondary(cx) && ks.key == "k" {
-                    this.filter_input
-                        .update(cx, |state, cx| state.focus(window, cx));
-                    return;
-                }
-                if ks.modifiers.secondary(cx) && ks.key == "f" {
-                    this.open_search(Some(window), cx);
-                    return;
-                }
-                if ks.modifiers.secondary(cx)
-                    && ks.modifiers.shift
-                    && !ks.modifiers.alt
-                    && ks.key.eq_ignore_ascii_case("m")
+                let ctx = this.build_key_dispatch_context(window, cx);
+                let input = shortcuts::KeyInput::from_gpui(&event.keystroke);
+                if let Some(action) =
+                    shortcuts::resolve_key(&input, shortcuts::KeyDispatchContext::Main(ctx))
                 {
-                    this.toggle_recent_mentions(Some(window), cx);
-                    return;
-                }
-                if ks.modifiers.control && ks.modifiers.alt && ks.key == "t" {
-                    let thread_focused = this.active_thread_root_id().is_some()
-                        && this
-                            .thread_composer
-                            .input
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                    if thread_focused {
-                        this.thread_composer.show_formatting =
-                            !this.thread_composer.show_formatting;
-                    } else {
-                        this.channel_composer.show_formatting =
-                            !this.channel_composer.show_formatting;
-                    }
-                    cx.notify();
-                } else if ks.key == "escape" {
-                    if let Some(modal) = this.custom_status_modal.as_mut() {
-                        if modal.emoji_picker_open {
-                            modal.emoji_picker_open = false;
-                            cx.notify();
-                        } else if modal.expiry_menu_open {
-                            modal.expiry_menu_open = false;
-                            cx.notify();
-                        } else {
-                            this.close_custom_status_modal(cx);
-                        }
-                    } else if this.account_menu.ooo_reset_modal.is_some() {
-                        this.account_menu.cancel_ooo_reset();
-                        cx.notify();
-                    } else if this.account_menu.dnd_custom_modal.is_some() {
-                        this.account_menu.close_dnd_custom_modal();
-                        cx.notify();
-                    } else if this.account_menu.is_open {
-                        this.close_account_menu(cx);
-                    } else if this.forward_modal.is_some() {
-                        this.close_forward_modal(cx);
-                    } else if this.post_overlay.is_some() {
-                        this.close_post_overlay(cx);
-                    } else if this.channel_composer.active_popover.is_some()
-                        || this.thread_composer.active_popover.is_some()
-                    {
-                        this.channel_composer.active_popover = None;
-                        this.thread_composer.active_popover = None;
-                        cx.notify();
-                    } else if this.search.dropdown_open {
-                        this.close_search_dropdown(cx);
-                    } else if this.search.mode != search::RhsMode::Closed
-                        || this.active_thread_root_id().is_some()
-                    {
-                        this.close_rhs(cx);
-                    }
-                } else if !this.is_any_input_focused(window, cx)
-                    && this.forward_modal.is_none()
-                    && !ks.modifiers.control
-                    && !ks.modifiers.alt
-                    && !ks.modifiers.platform
-                {
-                    if let Some(post_id) = this.active_shortcut_post_id() {
-                        match ks.key.as_str() {
-                            "r" => this.reply_to_post(post_id, Some(window), cx),
-                            "f" => this.open_forward_modal(post_id, Some(window), cx),
-                            "u" => {
-                                this.close_post_overlay(cx);
-                                this.mark_post_as_unread(post_id, cx);
-                            }
-                            "s" => {
-                                this.close_post_overlay(cx);
-                                this.toggle_save_post(post_id, cx);
-                            }
-                            "p" => {
-                                this.close_post_overlay(cx);
-                                this.toggle_pin_post(post_id, cx);
-                            }
-                            "k" => {
-                                this.close_post_overlay(cx);
-                                this.copy_post_link(post_id, cx);
-                            }
-                            "c" => {
-                                this.close_post_overlay(cx);
-                                this.copy_post_text(post_id, cx);
-                            }
-                            "e" => {
-                                let row_key = this
-                                    .hovered_post_key
-                                    .clone()
-                                    .unwrap_or_else(|| format!("chat:{post_id}"));
-                                let channel_id = this
-                                    .find_post(&post_id)
-                                    .map(|p| p.channel_id.clone())
-                                    .or_else(|| this.selected_channel_id.clone())
-                                    .unwrap_or_default();
-                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
-                                this.open_post_overlay(
-                                    post_id,
-                                    row_key,
-                                    channel_id,
-                                    chat::PostOverlayKind::EmojiPicker,
-                                    anchor,
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                            "m" => {
-                                let row_key = this
-                                    .hovered_post_key
-                                    .clone()
-                                    .unwrap_or_else(|| format!("chat:{post_id}"));
-                                let channel_id = this
-                                    .find_post(&post_id)
-                                    .map(|p| p.channel_id.clone())
-                                    .or_else(|| this.selected_channel_id.clone())
-                                    .unwrap_or_default();
-                                let anchor = point(window.bounds().size.width - px(48.), px(140.));
-                                this.open_post_overlay(
-                                    post_id,
-                                    row_key,
-                                    channel_id,
-                                    chat::PostOverlayKind::ActionMenu,
-                                    anchor,
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                            "1" | "2" | "3" => {
-                                if this.display_settings().quick_reactions_active() {
-                                    let idx = match ks.key.as_str() {
-                                        "1" => 0,
-                                        "2" => 1,
-                                        _ => 2,
-                                    };
-                                    if let Some(emoji) =
-                                        this.quick_reaction_emojis.get(idx).cloned()
-                                    {
-                                        this.close_post_overlay(cx);
-                                        this.toggle_post_reaction(post_id, emoji, cx);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    this.handle_key_action(action, &event.keystroke, window, cx);
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
@@ -10381,6 +10728,12 @@ impl Render for LoginApp {
             .when_some(self.server_confirm_action.as_ref(), |this, action| {
                 this.child(servers::render_server_confirm_modal(self, action, cx))
             })
+            .when(self.desktop_settings_modal.is_open, |this| {
+                this.child(desktop_settings::render_desktop_settings_modal(self, cx))
+            })
+            .when_some(self.close_lifecycle.dialog().copied(), |this, dialog| {
+                this.child(close_lifecycle::render_close_dialog_modal(&dialog, cx))
+            })
             .when_some(self.url_preview.visible_url(), |this, url| {
                 this.child(links::render_url_preview_overlay(url, cx))
             })
@@ -10390,25 +10743,227 @@ impl Render for LoginApp {
     }
 }
 
+fn snapshot_window_bounds(window: &Window) -> window_bounds::WindowBoundsSnapshot {
+    let raw = window.window_bounds();
+    let is_fullscreen = window.is_fullscreen() || matches!(raw, WindowBounds::Fullscreen(_));
+    let is_maximized = window.is_maximized() || matches!(raw, WindowBounds::Maximized(_));
+    let rect = raw.get_bounds();
+    window_bounds::WindowBoundsSnapshot {
+        x: f32::from(rect.origin.x).round() as i32,
+        y: f32::from(rect.origin.y).round() as i32,
+        width: f32::from(rect.size.width).round().max(0.0) as u32,
+        height: f32::from(rect.size.height).round().max(0.0) as u32,
+        is_maximized,
+        is_fullscreen,
+    }
+}
+
+fn display_rects(cx: &App) -> Vec<window_bounds::DisplayRect> {
+    cx.displays()
+        .into_iter()
+        .map(|display| {
+            let b = display.bounds();
+            window_bounds::DisplayRect {
+                x: f32::from(b.origin.x).round() as i32,
+                y: f32::from(b.origin.y).round() as i32,
+                width: f32::from(b.size.width).round().max(0.0) as u32,
+                height: f32::from(b.size.height).round().max(0.0) as u32,
+            }
+        })
+        .collect()
+}
+
 fn main() {
-    application().with_assets(assets::AllAssets).run(|cx| {
+    let cli = match desktop::parse_cli_args(std::env::args_os()) {
+        desktop::CliOutcome::Run(cli) => cli,
+        desktop::CliOutcome::Exit { output, code } => {
+            if code == 0 {
+                print!("{output}");
+            } else {
+                eprint!("{output}");
+            }
+            std::process::exit(code);
+        }
+    };
+
+    let data_dir = match desktop::DataDir::resolve(cli.data_dir.as_deref()) {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            eprintln!("Warning: failed to resolve data directory: {err}");
+            None
+        }
+    };
+    let (mut desktop_lifecycle, desktop_warning) =
+        desktop::DesktopLifecycle::load_or_default(data_dir, &cli);
+    if let Some(warning) = desktop_warning {
+        eprintln!("Warning: failed to load desktop settings: {warning}");
+    }
+
+    let mut instance_rx = None;
+    let instance_guard = if let Some(dir) = desktop_lifecycle.data_dir() {
+        let message = single_instance::message_for_deep_link(desktop_lifecycle.pending_deep_link());
+        match single_instance::acquire(dir, message) {
+            Ok(single_instance::AcquireOutcome::Primary { guard, rx }) => {
+                instance_rx = Some(rx);
+                Some(guard)
+            }
+            Ok(single_instance::AcquireOutcome::SecondaryNotified) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to initialize single-instance lock: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    match autostart::SystemAutoLaunch::for_current_exe() {
+        Ok(auto_launch) => {
+            if let Err(warning) = desktop_lifecycle.refresh_autostart_status(&auto_launch) {
+                eprintln!("Warning: failed to query autostart status: {warning}");
+            }
+        }
+        Err(warning) => {
+            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
+        }
+    }
+
+    let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
+    let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
+
+    let main_window_slot: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app = application()
+        .with_assets(assets::AllAssets)
+        .with_http_client(Arc::new(http_bridge::UreqGpuiHttpClient::new()));
+    if cfg!(target_os = "macos") {
+        let reopen_slot = std::rc::Rc::clone(&main_window_slot);
+        app.on_reopen(move |cx| {
+            cx.activate(true);
+            if let Some(handle) = *reopen_slot.borrow() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.activate_window();
+                });
+            }
+        });
+    }
+    let main_window_slot_for_run = std::rc::Rc::clone(&main_window_slot);
+    app.run(move |cx| {
         init(cx);
 
-        let bounds = Bounds::centered(
-            None,
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            cx,
+        let displays = display_rects(cx);
+        let saved_bounds = desktop_lifecycle.bounds_info_path().and_then(|path| {
+            match window_bounds::load_window_bounds(&path) {
+                Ok(bounds) => bounds,
+                Err(err) => {
+                    eprintln!("Warning: failed to load window bounds: {err}");
+                    None
+                }
+            }
+        });
+        let resolved = window_bounds::resolve_startup_window(
+            saved_bounds,
+            &displays,
+            desktop_lifecycle.cli_fullscreen(),
+            desktop_lifecycle.settings().start_in_fullscreen,
         );
+        let initial_rect = if resolved.used_fallback && displays.is_empty() {
+            Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            )
+        } else {
+            Bounds::new(
+                point(px(resolved.bounds.x as f32), px(resolved.bounds.y as f32)),
+                size(
+                    px(resolved.bounds.width as f32),
+                    px(resolved.bounds.height as f32),
+                ),
+            )
+        };
+        let initial_window_bounds = if cfg!(target_os = "windows") {
+            match resolved.mode {
+                window_bounds::StartupWindowMode::Windowed => WindowBounds::Windowed(initial_rect),
+                window_bounds::StartupWindowMode::Maximized => {
+                    WindowBounds::Maximized(initial_rect)
+                }
+                window_bounds::StartupWindowMode::Fullscreen => {
+                    WindowBounds::Fullscreen(initial_rect)
+                }
+            }
+        } else {
+            // Wayland/X11 and macOS apply maximize/fullscreen cleanly post-open without
+            // double-toggling X11 hints or hitting pre-orderFront zoom issues on macOS.
+            WindowBounds::Windowed(initial_rect)
+        };
+        let initial_mode = resolved.mode;
+        let initial_windowed = window_bounds::SavedWindowBounds {
+            x: f32::from(initial_rect.origin.x).round() as i32,
+            y: f32::from(initial_rect.origin.y).round() as i32,
+            width: f32::from(initial_rect.size.width).round().max(0.0) as u32,
+            height: f32::from(initial_rect.size.height).round().max(0.0) as u32,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_windowed,
+            initial_mode,
+            saved_bounds,
+        );
+        let main_window_slot_for_open = std::rc::Rc::clone(&main_window_slot_for_run);
+        let desktop_lifecycle = desktop_lifecycle.clone();
         open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_window_bounds),
+                window_min_size: Some(size(
+                    px(window_bounds::MIN_WINDOW_WIDTH as f32),
+                    px(window_bounds::MIN_WINDOW_HEIGHT as f32),
+                )),
+                app_id: Some(single_instance::APP_ID.to_string()),
+                window_decorations: desktop_lifecycle.window_decorations(),
                 ..TitleBar::window_options()
             },
             cx,
-            |window, cx| cx.new(|cx| LoginApp::new(window, cx)),
+            move |window, cx| {
+                let handle = window.window_handle();
+                *main_window_slot_for_open.borrow_mut() = Some(handle);
+                if cfg!(not(target_os = "windows")) {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| {
+                            match window_bounds::should_apply_post_open_mode(
+                                initial_mode,
+                                window.is_maximized(),
+                                window.is_fullscreen(),
+                            ) {
+                                Some(window_bounds::PostOpenWindowAction::Maximize) => {
+                                    window.zoom_window();
+                                }
+                                Some(window_bounds::PostOpenWindowAction::Fullscreen) => {
+                                    window.toggle_fullscreen();
+                                }
+                                None => {}
+                            }
+                        });
+                    });
+                }
+                let app =
+                    cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx));
+                // Register after LoginApp::new so LoginApp's FIFO on_app_quit bounds flush runs
+                // before the single-instance lock and socket are released.
+                cx.on_app_quit(move |_| {
+                    let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+                    drop(guard);
+                    async {}
+                })
+                .detach();
+                app
+            },
         )
         .detach_and_log_err(cx);
     });
+    drop(instance_guard_slot);
 }
 
 fn apply_status_change(
@@ -10510,11 +11065,12 @@ fn apply_preference_sync_events(
 
 #[cfg(test)]
 mod tests {
-    use super::detect_image_format;
-    use gpui_kit::ImageFormat;
+    use super::{decode_fetched_image, detect_image_format, post_needs_file_hydration};
+    use crate::mattermost;
+    use gpui_kit::{ImageFormat, assets};
 
     #[test]
-    fn detect_image_format_prefers_mime_then_magic_bytes() {
+    fn detect_image_format_prefers_magic_bytes_then_mime() {
         assert_eq!(
             detect_image_format(Some("image/png"), b""),
             Some(ImageFormat::Png)
@@ -10528,6 +11084,10 @@ mod tests {
             Some(ImageFormat::Png)
         );
         assert_eq!(
+            detect_image_format(Some("image/png"), b"\xff\xd8\xff\xe0jpeg-body"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
             detect_image_format(Some("application/octet-stream"), b"\xff\xd8\xff\xe0"),
             Some(ImageFormat::Jpeg)
         );
@@ -10536,9 +11096,71 @@ mod tests {
             Some(ImageFormat::Webp)
         );
         assert_eq!(
+            detect_image_format(None, b"II*\x00rest"),
+            Some(ImageFormat::Tiff)
+        );
+        assert_eq!(
+            detect_image_format(None, b"\x00\x00\x01\x00rest"),
+            Some(ImageFormat::Ico)
+        );
+        assert_eq!(
             detect_image_format(None, b"<html>not an image</html>"),
             None
         );
+    }
+
+    #[test]
+    fn decode_fetched_image_decodes_valid_png_and_rejects_corrupt_bytes() {
+        // Minimal valid 1x1 RGBA PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(assets::AllAssets));
+        let ok = decode_fetched_image(
+            mattermost::FetchedImage {
+                bytes: PNG_1X1.to_vec(),
+                content_type: Some("image/jpeg".to_string()),
+            },
+            &renderer,
+        );
+        assert!(ok.is_some(), "valid 1x1 PNG must decode despite wrong MIME");
+
+        let bad = decode_fetched_image(
+            mattermost::FetchedImage {
+                bytes: b"\x89PNG\r\n\x1a\ncorrupt".to_vec(),
+                content_type: Some("image/png".to_string()),
+            },
+            &renderer,
+        );
+        assert!(bad.is_none(), "corrupt PNG must return None for fallback");
+    }
+
+    #[test]
+    fn post_needs_file_hydration_checks_file_ids_and_metadata_files() {
+        let mut post = mattermost::Post::default();
+        assert!(!post_needs_file_hydration(&post));
+
+        post.file_ids = vec!["f1".to_string()];
+        assert!(post_needs_file_hydration(&post));
+
+        post.metadata = Some(mattermost::PostMetadata {
+            files: vec![],
+            ..Default::default()
+        });
+        assert!(post_needs_file_hydration(&post));
+
+        post.metadata = Some(mattermost::PostMetadata {
+            files: vec![mattermost::FileInfo {
+                id: "f1".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(!post_needs_file_hydration(&post));
     }
 
     #[test]
@@ -10818,7 +11440,13 @@ mod tests {
         let mut app_entity: Option<Entity<LoginApp>> = None;
         let window_handle = cx.add_window(|window, cx| {
             let entity = cx.new(|cx| {
-                let mut app = LoginApp::new_with_runtime(window, cx, client, runtime);
+                let mut app = LoginApp::new_with_runtime(
+                    window,
+                    cx,
+                    crate::desktop::DesktopLifecycle::empty(None),
+                    client,
+                    runtime,
+                );
                 app.is_restoring_session = false;
                 let session = LoginSuccess {
                     user: mattermost::MattermostUser {

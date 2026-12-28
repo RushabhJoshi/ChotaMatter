@@ -46,8 +46,31 @@ impl StoredSession {
     }
 }
 
-pub(crate) fn server_keyring_account(server_id: &str) -> String {
-    format!("server:{}", server_id.trim())
+/// Scopes OS keyring accounts to either the default **Data Directory** or an isolated
+/// custom `--dataDir` profile (`ADR-0005`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum CredentialScope {
+    /// Default **Data Directory**: preserves `server:<id>` accounts and legacy
+    /// `"default_session"` migration.
+    #[default]
+    Default,
+    /// Custom `--dataDir` profile: namespaces accounts as `profile:<hash>:server:<id>`
+    /// and skips legacy `"default_session"` migration.
+    Profile(String),
+}
+
+impl CredentialScope {
+    pub fn server_account(&self, server_id: &str) -> String {
+        let trimmed = server_id.trim();
+        match self {
+            Self::Default => format!("server:{trimmed}"),
+            Self::Profile(hash) => format!("profile:{hash}:server:{trimmed}"),
+        }
+    }
+
+    pub fn uses_legacy_session(&self) -> bool {
+        matches!(self, Self::Default)
+    }
 }
 
 fn keyring_entry_for_account(account: &str) -> Result<Entry, String> {
@@ -91,15 +114,29 @@ pub trait CredentialStore: Send + Sync {
     fn clear_server_session(&self, server_id: &str) -> Result<(), String>;
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct KeyringCredentialStore;
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KeyringCredentialStore {
+    scope: CredentialScope,
+}
+
+impl KeyringCredentialStore {
+    pub fn new(scope: CredentialScope) -> Self {
+        Self { scope }
+    }
+}
 
 impl CredentialStore for KeyringCredentialStore {
     fn load_legacy_session(&self) -> Result<Option<StoredSession>, String> {
+        if !self.scope.uses_legacy_session() {
+            return Ok(None);
+        }
         load_session_for_account(LEGACY_KEYRING_ACCOUNT)
     }
 
     fn clear_legacy_session(&self) -> Result<(), String> {
+        if !self.scope.uses_legacy_session() {
+            return Ok(());
+        }
         clear_session_for_account(LEGACY_KEYRING_ACCOUNT)
     }
 
@@ -109,27 +146,46 @@ impl CredentialStore for KeyringCredentialStore {
         server_url: &str,
         token: &str,
     ) -> Result<(), String> {
-        save_session_for_account(&server_keyring_account(server_id), server_url, token)
+        save_session_for_account(&self.scope.server_account(server_id), server_url, token)
     }
 
     fn load_server_session(&self, server_id: &str) -> Result<Option<StoredSession>, String> {
-        load_session_for_account(&server_keyring_account(server_id))
+        load_session_for_account(&self.scope.server_account(server_id))
     }
 
     fn clear_server_session(&self, server_id: &str) -> Result<(), String> {
-        clear_session_for_account(&server_keyring_account(server_id))
+        clear_session_for_account(&self.scope.server_account(server_id))
     }
 }
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryCredentialStore {
+    scope: CredentialScope,
     legacy: Arc<Mutex<Option<StoredSession>>>,
     per_server: Arc<Mutex<HashMap<String, StoredSession>>>,
 }
 
 #[cfg(test)]
 impl InMemoryCredentialStore {
+    pub fn with_scope(scope: CredentialScope) -> Self {
+        Self {
+            scope,
+            legacy: Arc::new(Mutex::new(None)),
+            per_server: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Creates another view over the same backing keyring map using `scope`,
+    /// simulating separate client instances sharing the host OS keyring.
+    pub fn share_with_scope(&self, scope: CredentialScope) -> Self {
+        Self {
+            scope,
+            legacy: Arc::clone(&self.legacy),
+            per_server: Arc::clone(&self.per_server),
+        }
+    }
+
     pub fn set_legacy_session(&self, server_url: &str, token: &str) {
         let session = StoredSession::normalized(server_url, token).expect("valid legacy session");
         *self.legacy.lock().expect("lock legacy") = Some(session);
@@ -139,15 +195,33 @@ impl InMemoryCredentialStore {
         self.save_server_session(server_id, server_url, token)
             .expect("seed server session");
     }
+
+    pub fn stored_account_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .per_server
+            .lock()
+            .expect("lock per_server")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
 }
 
 #[cfg(test)]
 impl CredentialStore for InMemoryCredentialStore {
     fn load_legacy_session(&self) -> Result<Option<StoredSession>, String> {
+        if !self.scope.uses_legacy_session() {
+            return Ok(None);
+        }
         Ok(self.legacy.lock().expect("lock legacy").clone())
     }
 
     fn clear_legacy_session(&self) -> Result<(), String> {
+        if !self.scope.uses_legacy_session() {
+            return Ok(());
+        }
         *self.legacy.lock().expect("lock legacy") = None;
         Ok(())
     }
@@ -162,7 +236,7 @@ impl CredentialStore for InMemoryCredentialStore {
         self.per_server
             .lock()
             .expect("lock per_server")
-            .insert(server_keyring_account(server_id), session);
+            .insert(self.scope.server_account(server_id), session);
         Ok(())
     }
 
@@ -171,7 +245,7 @@ impl CredentialStore for InMemoryCredentialStore {
             .per_server
             .lock()
             .expect("lock per_server")
-            .get(&server_keyring_account(server_id))
+            .get(&self.scope.server_account(server_id))
             .cloned())
     }
 
@@ -179,14 +253,14 @@ impl CredentialStore for InMemoryCredentialStore {
         self.per_server
             .lock()
             .expect("lock per_server")
-            .remove(&server_keyring_account(server_id));
+            .remove(&self.scope.server_account(server_id));
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::StoredSession;
+    use super::{CredentialScope, CredentialStore, InMemoryCredentialStore, StoredSession};
 
     #[test]
     fn stored_session_normalizes_and_roundtrips_json() {
@@ -214,6 +288,89 @@ mod tests {
             StoredSession::from_json(r#"{"server_url":"https://mm.example.com","token":""}"#)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn credential_scope_isolates_profile_accounts_and_skips_legacy() {
+        let default_store = InMemoryCredentialStore::with_scope(CredentialScope::Default);
+        let profile_a =
+            default_store.share_with_scope(CredentialScope::Profile("0123456789abcdef".into()));
+        let profile_b =
+            default_store.share_with_scope(CredentialScope::Profile("fedcba9876543210".into()));
+
+        default_store.set_legacy_session("https://legacy.example.com", "legacy-tok");
+        default_store
+            .save_server_session("srv-1", "https://default.example.com", "tok-default")
+            .expect("save default");
+        profile_a
+            .save_server_session("srv-1", "https://a.example.com", "tok-a")
+            .expect("save profile a");
+        profile_b
+            .save_server_session("srv-1", "https://b.example.com", "tok-b")
+            .expect("save profile b");
+
+        assert_eq!(
+            default_store.load_legacy_session().unwrap().unwrap().token,
+            "legacy-tok"
+        );
+        assert_eq!(profile_a.load_legacy_session().unwrap(), None);
+        profile_a.clear_legacy_session().unwrap();
+        assert_eq!(
+            default_store.load_legacy_session().unwrap().unwrap().token,
+            "legacy-tok"
+        );
+
+        assert_eq!(
+            default_store
+                .load_server_session("srv-1")
+                .unwrap()
+                .unwrap()
+                .token,
+            "tok-default"
+        );
+        assert_eq!(
+            profile_a
+                .load_server_session("srv-1")
+                .unwrap()
+                .unwrap()
+                .token,
+            "tok-a"
+        );
+        assert_eq!(
+            profile_b
+                .load_server_session("srv-1")
+                .unwrap()
+                .unwrap()
+                .token,
+            "tok-b"
+        );
+        assert_eq!(
+            default_store.stored_account_keys(),
+            vec![
+                "profile:0123456789abcdef:server:srv-1",
+                "profile:fedcba9876543210:server:srv-1",
+                "server:srv-1",
+            ]
+        );
+
+        profile_a.clear_server_session("srv-1").unwrap();
+        assert_eq!(profile_a.load_server_session("srv-1").unwrap(), None);
+        assert_eq!(
+            default_store
+                .load_server_session("srv-1")
+                .unwrap()
+                .unwrap()
+                .token,
+            "tok-default"
+        );
+        assert_eq!(
+            profile_b
+                .load_server_session("srv-1")
+                .unwrap()
+                .unwrap()
+                .token,
+            "tok-b"
         );
     }
 }

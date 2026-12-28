@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::AvatarState;
+use crate::FilePreviewState;
 use crate::LoginApp;
 use crate::composer::{
     ComposerTarget, EmojiCategory, filter_emojis, render_composer, render_post_priority_badge,
@@ -30,6 +30,7 @@ use crate::mattermost::{
 #[cfg(test)]
 use crate::mattermost::{Preference, is_crt_enabled, teammate_name_display, use_military_time};
 use crate::sidebar::{GOLD_STAR, status_color};
+use crate::zoom::rem;
 
 const POST_COLLAPSE_TIMEOUT_MS: i64 = 300_000;
 const MAX_COLLAPSED_POST_HEIGHT: f32 = 360.0;
@@ -465,7 +466,7 @@ pub(crate) fn render_emoji_glyph(
     } else {
         div()
             .font(resolved_emoji_font(cx))
-            .text_size(px(size_px))
+            .text_size(rem(size_px))
             .child(text)
             .into_any_element()
     }
@@ -1149,7 +1150,7 @@ fn render_header_channel_icon(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
+                .size(rem(26.))
                 .rounded_full()
                 .bg(cx.theme().secondary)
                 .border_1()
@@ -1168,7 +1169,7 @@ fn render_header_channel_icon(
                         .absolute()
                         .right(px(-1.))
                         .bottom(px(-1.))
-                        .size(px(8.))
+                        .size(rem(8.))
                         .rounded_full()
                         .border_1()
                         .border_color(cx.theme().background)
@@ -1180,8 +1181,8 @@ fn render_header_channel_icon(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(24.))
-            .rounded(px(5.))
+            .size(rem(24.))
+            .rounded(rem(5.))
             .bg(cx.theme().secondary)
             .border_1()
             .border_color(cx.theme().border)
@@ -1258,7 +1259,7 @@ fn render_channel_header(
     div()
         .h_flex()
         .w_full()
-        .h(px(56.))
+        .h(rem(56.))
         .overflow_hidden()
         .px_4()
         .items_center()
@@ -1281,8 +1282,8 @@ fn render_channel_header(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(26.))
-                        .rounded(px(5.))
+                        .size(rem(26.))
+                        .rounded(rem(5.))
                         .flex_shrink_0()
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -1335,9 +1336,9 @@ fn render_channel_header(
                                 .gap_1()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(px(4.))
+                                .rounded(rem(4.))
                                 .bg(cx.theme().secondary)
-                                .child(div().size(px(6.)).rounded_full().bg(status_color(&status)))
+                                .child(div().size(rem(6.)).rounded_full().bg(status_color(&status)))
                                 .child(
                                     Label::new(status_display_label(&status))
                                         .text_xs()
@@ -1357,7 +1358,7 @@ fn render_channel_header(
                             .child(
                                 div()
                                     .w(px(1.))
-                                    .h(px(16.))
+                                    .h(rem(16.))
                                     .flex_shrink_0()
                                     .bg(cx.theme().border),
                             )
@@ -1389,7 +1390,7 @@ fn render_channel_header(
                             .gap_1()
                             .px_2()
                             .py_1()
-                            .rounded(px(5.))
+                            .rounded(rem(5.))
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)
@@ -1414,7 +1415,7 @@ fn render_channel_header(
                             .gap_1()
                             .px_2()
                             .py_1()
-                            .rounded(px(5.))
+                            .rounded(rem(5.))
                             .bg(cx.theme().secondary)
                             .border_1()
                             .border_color(cx.theme().border)
@@ -1435,7 +1436,7 @@ fn render_channel_header(
                     div()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
@@ -1474,8 +1475,8 @@ fn render_channel_header(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(28.))
-                        .rounded(px(6.))
+                        .size(rem(28.))
+                        .rounded(rem(6.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .child(icon(
@@ -1527,8 +1528,8 @@ fn render_non_image_file_chip(file: &FileInfo, cx: &App) -> AnyElement {
         .gap_2()
         .px_2p5()
         .py_1p5()
-        .max_w(px(280.))
-        .rounded(px(6.))
+        .max_w(rem(280.))
+        .rounded(rem(6.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
@@ -1537,8 +1538,8 @@ fn render_non_image_file_chip(file: &FileInfo, cx: &App) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
-                .rounded(px(5.))
+                .size(rem(28.))
+                .rounded(rem(5.))
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -1660,7 +1661,7 @@ fn render_image_attachment(
                     .gap_1()
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(4.))
+                    .rounded(rem(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().background))
                     .child(icon(toggle_icon, 12., cx.theme().muted_foreground, cx))
@@ -1684,8 +1685,8 @@ fn render_image_attachment(
 
     div()
         .v_flex()
-        .max_w(px(IMAGE_PREVIEW_MAX_WIDTH + 16.0))
-        .rounded(px(6.))
+        .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH + 16.0))
+        .rounded(rem(6.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().secondary)
@@ -1694,12 +1695,12 @@ fn render_image_attachment(
         .when(is_expanded, |this| {
             this.child(
                 div().px_2().pb_2().child(match preview_state {
-                    Some(AvatarState::Ready(image)) => div()
-                        .w(px(box_w))
-                        .h(px(box_h))
-                        .max_w(px(IMAGE_PREVIEW_MAX_WIDTH))
-                        .max_h(px(IMAGE_PREVIEW_MAX_HEIGHT))
-                        .rounded(px(4.))
+                    Some(FilePreviewState::Ready(image)) => div()
+                        .w(rem(box_w))
+                        .h(rem(box_h))
+                        .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
+                        .max_h(rem(IMAGE_PREVIEW_MAX_HEIGHT))
+                        .rounded(rem(4.))
                         .bg(cx.theme().background)
                         .overflow_hidden()
                         .flex()
@@ -1707,10 +1708,10 @@ fn render_image_attachment(
                         .justify_center()
                         .child(img(image).size_full().object_fit(ObjectFit::Contain))
                         .into_any_element(),
-                    Some(AvatarState::Failed) => div()
+                    Some(FilePreviewState::Failed) => div()
                         .px_2()
                         .py_1p5()
-                        .rounded(px(4.))
+                        .rounded(rem(4.))
                         .bg(cx.theme().background)
                         .child(
                             Label::new("Preview unavailable")
@@ -1718,10 +1719,10 @@ fn render_image_attachment(
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .into_any_element(),
-                    Some(AvatarState::Loading) | None => div()
-                        .w(px(box_w.min(240.0)))
-                        .h(px(box_h.min(120.0)))
-                        .rounded(px(4.))
+                    Some(FilePreviewState::Loading) | None => div()
+                        .w(rem(box_w.min(240.0)))
+                        .h(rem(box_h.min(120.0)))
+                        .rounded(rem(4.))
                         .bg(cx.theme().background)
                         .flex()
                         .items_center()
@@ -1828,6 +1829,15 @@ fn attach_message_link_handlers(
     }
 }
 
+fn attachment_image_url(att: &MessageAttachment) -> Option<&str> {
+    [att.image_url.trim(), att.thumb_url.trim()]
+        .into_iter()
+        .find(|url| {
+            let lower = url.to_ascii_lowercase();
+            lower.starts_with("http://") || lower.starts_with("https://")
+        })
+}
+
 fn render_message_attachments(
     attachments: &[MessageAttachment],
     app_ref: Option<&LoginApp>,
@@ -1869,12 +1879,12 @@ fn render_message_attachments(
                     div()
                         .h_flex()
                         .w_full()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .border_1()
                         .border_color(cx.theme().border)
                         .bg(cx.theme().secondary)
                         .overflow_hidden()
-                        .child(div().w(px(3.)).flex_shrink_0().bg(accent))
+                        .child(div().w(rem(3.)).flex_shrink_0().bg(accent))
                         .child(
                             div()
                                 .v_flex()
@@ -1919,7 +1929,7 @@ fn render_message_attachments(
                                             };
                                             div()
                                                 .v_flex()
-                                                .min_w(px(120.))
+                                                .min_w(rem(120.))
                                                 .child(
                                                     Label::new(field.title.clone())
                                                         .text_xs()
@@ -1934,6 +1944,25 @@ fn render_message_attachments(
                                         }),
                                     ))
                                 })
+                                .when_some(
+                                    attachment_image_url(att).map(ToOwned::to_owned),
+                                    |this, url| {
+                                        this.child(
+                                            div()
+                                                .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
+                                                .max_h(rem(IMAGE_PREVIEW_MAX_HEIGHT))
+                                                .rounded(rem(4.))
+                                                .overflow_hidden()
+                                                .bg(cx.theme().background)
+                                                .child(
+                                                    img(SharedUri::from(url))
+                                                        .max_w(rem(IMAGE_PREVIEW_MAX_WIDTH))
+                                                        .max_h(rem(IMAGE_PREVIEW_MAX_HEIGHT))
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                    },
+                                )
                                 .when(!att.footer.trim().is_empty(), |this| {
                                     this.child(
                                         Label::new(att.footer.trim().to_string())
@@ -2421,7 +2450,7 @@ fn render_post_message_body(
                     .relative()
                     .w_full()
                     .min_w_0()
-                    .max_h(px(MAX_COLLAPSED_POST_HEIGHT))
+                    .max_h(rem(MAX_COLLAPSED_POST_HEIGHT))
                     .overflow_hidden()
                     .text_sm()
                     .text_color(cx.theme().foreground)
@@ -2432,7 +2461,7 @@ fn render_post_message_body(
                             .left_0()
                             .right_0()
                             .bottom_0()
-                            .h(px(56.))
+                            .h(rem(56.))
                             .bg(linear_gradient(
                                 0.,
                                 linear_color_stop(cx.theme().background, 0.),
@@ -2474,14 +2503,14 @@ fn render_post_hover_actions(
     div()
         .id(SharedString::from(format!("post-actions-{row_key}")))
         .absolute()
-        .top(px(2.))
-        .right(px(16.))
+        .top(rem(2.))
+        .right(rem(16.))
         .h_flex()
         .items_center()
         .gap_0p5()
         .px_1()
         .py_0p5()
-        .rounded(px(7.))
+        .rounded(rem(7.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().background)
@@ -2503,8 +2532,8 @@ fn render_post_hover_actions(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(26.))
-                    .rounded(px(5.))
+                    .size(rem(26.))
+                    .rounded(rem(5.))
                     .cursor_pointer()
                     .when(reacted, |s| s.bg(cx.theme().accent))
                     .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -2523,7 +2552,7 @@ fn render_post_hover_actions(
                         }
                     })
             }))
-            .child(div().w(px(1.)).h(px(16.)).bg(cx.theme().border).mx_0p5())
+            .child(div().w(px(1.)).h(rem(16.)).bg(cx.theme().border).mx_0p5())
         })
         .child({
             let pid = post_id.to_string();
@@ -2535,8 +2564,8 @@ fn render_post_hover_actions(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
-                .rounded(px(5.))
+                .size(rem(26.))
+                .rounded(rem(5.))
                 .cursor_pointer()
                 .when(emoji_active, |s| s.bg(cx.theme().secondary_hover))
                 .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -2576,8 +2605,8 @@ fn render_post_hover_actions(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
-                .rounded(px(5.))
+                .size(rem(26.))
+                .rounded(rem(5.))
                 .cursor_pointer()
                 .hover(|s| s.bg(cx.theme().secondary_hover))
                 .child(icon_filled(
@@ -2608,8 +2637,8 @@ fn render_post_hover_actions(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
-                .rounded(px(5.))
+                .size(rem(26.))
+                .rounded(rem(5.))
                 .cursor_pointer()
                 .hover(|s| s.bg(cx.theme().secondary_hover))
                 .child(icon(
@@ -2637,8 +2666,8 @@ fn render_post_hover_actions(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
-                .rounded(px(5.))
+                .size(rem(26.))
+                .rounded(rem(5.))
                 .cursor_pointer()
                 .when(menu_active, |s| s.bg(cx.theme().secondary_hover))
                 .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -2743,7 +2772,7 @@ fn attach_author_and_badges(
                 div().px_1()
             };
             this.child(
-                badge.py_0p5().rounded(px(4.)).bg(rgb(BOT_BADGE_BG)).child(
+                badge.py_0p5().rounded(rem(4.)).bg(rgb(BOT_BADGE_BG)).child(
                     Label::new("BOT")
                         .text_xs()
                         .font_bold()
@@ -2938,13 +2967,13 @@ fn render_post_row_element(
         .px_5()
         .when(compact, |this| {
             this.pt_1()
-                .pb(if is_last { px(20.) } else { px(2.) })
+                .pb(if is_last { rem(20.) } else { rem(2.) })
                 .gap_2()
         })
         .when(!compact, |this| {
             this.when(!consecutive, |this| this.pt_3())
                 .when(consecutive, |this| this.pt_0p5())
-                .pb(if is_last { px(20.) } else { px(4.) })
+                .pb(if is_last { rem(20.) } else { rem(4.) })
                 .gap_3()
         })
         .when(ui_state.focused, |this| {
@@ -2995,7 +3024,7 @@ fn render_post_row_element(
             this.child(
                 // Left gutter: 36px avatar on full posts, or subtle timestamp spacer on consecutive posts.
                 div()
-                    .w(px(36.))
+                    .w(rem(36.))
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
@@ -3006,7 +3035,7 @@ fn render_post_row_element(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(34.))
+                                .size(rem(34.))
                                 .rounded_full()
                                 .bg(cx.theme().secondary)
                                 .border_1()
@@ -3028,7 +3057,7 @@ fn render_post_row_element(
                                             .absolute()
                                             .right(px(-1.))
                                             .bottom(px(-1.))
-                                            .size(px(10.))
+                                            .size(rem(10.))
                                             .rounded_full()
                                             .border_2()
                                             .border_color(cx.theme().background)
@@ -3089,7 +3118,7 @@ fn render_post_row_element(
                                     .mb_1()
                                     .pr_1p5()
                                     .py_0p5()
-                                    .rounded(px(4.))
+                                    .rounded(rem(4.))
                                     .when(allow_reply_action, |this| {
                                         this.cursor_pointer()
                                             .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
@@ -3237,7 +3266,7 @@ fn render_post_row_element(
                             .mt_1p5()
                             .px_2p5()
                             .py_1()
-                            .rounded(px(6.))
+                            .rounded(rem(6.))
                             .border_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().secondary)
@@ -3358,7 +3387,7 @@ fn render_timeline_row(
             .w_full()
             .px_5()
             .pt_6()
-            .pb(if is_last { px(24.) } else { px(16.) })
+            .pb(if is_last { rem(24.) } else { rem(16.) })
             .gap_2()
             .border_b_1()
             .border_color(cx.theme().border)
@@ -3372,7 +3401,7 @@ fn render_timeline_row(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(44.))
+                            .size(rem(44.))
                             .rounded_full()
                             .bg(cx.theme().secondary)
                             .border_1()
@@ -3463,11 +3492,11 @@ fn render_timeline_row(
             .items_start()
             .px_5()
             .py_1p5()
-            .pb(if is_last { px(20.) } else { px(6.) })
+            .pb(if is_last { rem(20.) } else { rem(6.) })
             .gap_3()
             .child(
                 div()
-                    .w(px(36.))
+                    .w(rem(36.))
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
@@ -3706,7 +3735,7 @@ fn render_thread_panel(
 
     div()
         .v_flex()
-        .w(px(360.))
+        .w(rem(360.))
         .h_full()
         .flex_shrink_0()
         .bg(cx.theme().background)
@@ -3716,7 +3745,7 @@ fn render_thread_panel(
             div()
                 .h_flex()
                 .w_full()
-                .h(px(56.))
+                .h(rem(56.))
                 .px_4()
                 .items_center()
                 .justify_between()
@@ -3774,8 +3803,8 @@ fn render_thread_panel(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(px(6.))
+                                .size(rem(28.))
+                                .rounded(rem(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
@@ -3869,7 +3898,7 @@ fn wrap_with_stream_max_width(
         .flex()
         .justify_center()
         .when_some(bg, |this, color| this.bg(color))
-        .child(div().w_full().max_w(px(max_w)).child(element))
+        .child(div().w_full().max_w(rem(max_w)).child(element))
         .into_any_element()
 }
 
@@ -4006,7 +4035,7 @@ pub fn render_chat_session(
                         this.items_center().justify_center().p_6().child(
                             div()
                                 .v_flex()
-                                .max_w(px(380.))
+                                .max_w(rem(380.))
                                 .p_5()
                                 .gap_3()
                                 .items_center()
@@ -4068,7 +4097,7 @@ pub fn render_chat_session(
                                     .absolute()
                                     .left_0()
                                     .right_0()
-                                    .bottom(px(14.))
+                                    .bottom(rem(14.))
                                     .flex()
                                     .justify_center()
                                     .child(
@@ -4211,7 +4240,7 @@ fn render_menu_item(
         .justify_between()
         .px_2p5()
         .py_1p5()
-        .rounded(px(5.))
+        .rounded(rem(5.))
         .cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary_hover))
         .child(
@@ -4278,7 +4307,7 @@ pub fn render_post_overlay(
             div()
                 .id("post-action-dropdown")
                 .v_flex()
-                .w(px(220.))
+                .w(rem(220.))
                 .p_1p5()
                 .gap_0p5()
                 .rounded(cx.theme().radius_lg)
@@ -4408,7 +4437,7 @@ pub fn render_post_overlay(
             div()
                 .id("post-remind-dropdown")
                 .v_flex()
-                .w(px(230.))
+                .w(rem(230.))
                 .p_1p5()
                 .gap_0p5()
                 .rounded(cx.theme().radius_lg)
@@ -4425,7 +4454,7 @@ pub fn render_post_overlay(
                         .gap_1p5()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .child(icon(
@@ -4480,7 +4509,7 @@ pub fn render_post_overlay(
             div()
                 .id("post-emoji-picker")
                 .v_flex()
-                .w(px(320.))
+                .w(rem(320.))
                 .p_3()
                 .gap_2()
                 .rounded(cx.theme().radius_lg)
@@ -4544,7 +4573,7 @@ pub fn render_post_overlay(
                         .h_flex()
                         .flex_wrap()
                         .gap_1()
-                        .max_h(px(190.))
+                        .max_h(rem(190.))
                         .overflow_y_scrollbar()
                         .when(emojis.is_empty(), |d| {
                             d.child(
@@ -4569,10 +4598,10 @@ pub fn render_post_overlay(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .min_w(px(34.))
-                                        .h(px(30.))
+                                        .min_w(rem(34.))
+                                        .h(rem(30.))
                                         .px_1()
-                                        .rounded(px(6.))
+                                        .rounded(rem(6.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
                                         .child(render_emoji_glyph(
@@ -4691,8 +4720,8 @@ pub fn render_forward_modal(
             div()
                 .id("forward-modal-card")
                 .v_flex()
-                .w(px(440.))
-                .max_w(px(440.))
+                .w(rem(440.))
+                .max_w(rem(440.))
                 .p_4()
                 .gap_3()
                 .rounded(cx.theme().radius_lg)
@@ -4727,9 +4756,9 @@ pub fn render_forward_modal(
                     div()
                         .id("forward-channel-list")
                         .v_flex()
-                        .max_h(px(200.))
+                        .max_h(rem(200.))
                         .overflow_y_scrollbar()
-                        .rounded(px(6.))
+                        .rounded(rem(6.))
                         .border_1()
                         .border_color(cx.theme().border)
                         .p_1()
@@ -4760,7 +4789,7 @@ pub fn render_forward_modal(
                                 .justify_between()
                                 .px_2p5()
                                 .py_1p5()
-                                .rounded(px(5.))
+                                .rounded(rem(5.))
                                 .cursor_pointer()
                                 .when(selected, |s| s.bg(cx.theme().accent))
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -4800,7 +4829,7 @@ pub fn render_forward_modal(
                         div()
                             .px_2p5()
                             .py_2()
-                            .rounded(px(6.))
+                            .rounded(rem(6.))
                             .bg(cx.theme().secondary)
                             .border_l_2()
                             .border_color(cx.theme().primary)
@@ -4850,14 +4879,14 @@ pub fn render_forward_modal(
 pub fn render_toast(message: SharedString, is_error: bool, cx: &App) -> AnyElement {
     div()
         .absolute()
-        .bottom(px(20.))
-        .right(px(24.))
+        .bottom(rem(20.))
+        .right(rem(24.))
         .h_flex()
         .items_center()
         .gap_2()
         .px_3()
         .py_2()
-        .rounded(px(8.))
+        .rounded(rem(8.))
         .border_1()
         .border_color(if is_error {
             cx.theme().danger

@@ -18,7 +18,7 @@ use crate::chat::{
     apply_post_edited_to_thread, format_post_time, resolve_post_author,
 };
 use crate::composer::ComposerDraft;
-use crate::icons::{icon, render_avatar_image};
+use crate::icons::{WindowControlSide, icon, icon_px, render_avatar_image, render_window_controls};
 use crate::links;
 use crate::mattermost::{
     ChannelPostsQuery, CreatePostRequest, Post, PostSearchRequest, Preference,
@@ -27,8 +27,12 @@ use crate::search::{
     RhsMode, SearchResultItem, apply_posted_to_rhs_list, build_recent_mentions_query,
     time_zone_offset_seconds,
 };
-use crate::servers::{PopoutTarget, ServerId, ViewId, parse_popout_shortcut};
+use crate::servers::{PopoutTarget, ServerId, ViewId};
+use crate::shortcuts::{
+    KeyAction, KeyDispatchContext, KeyInput, PopoutWindowKeyContext, resolve_key,
+};
 use crate::websocket::WebSocketEvent;
+use crate::zoom::{self, rem};
 
 const POPOUT_RHS_WIDTH: f32 = 360.0;
 
@@ -81,6 +85,8 @@ impl PopoutWindowApp {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title(&title);
+        let initial_rem_size = main_app.read(cx).desktop.rem_size_px();
+        window.set_rem_size(px(initial_rem_size));
 
         let mut subscriptions = vec![cx.observe(&main_app, |_, _, cx| cx.notify())];
 
@@ -1417,28 +1423,40 @@ impl PopoutWindowApp {
         });
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let hover_bg = cx.theme().secondary_hover;
-        let danger_bg = cx.theme().danger;
-        let danger_fg = cx.theme().danger_foreground;
+        let self_for_close_left = cx.entity().downgrade();
+        let self_for_close_right = cx.entity().downgrade();
 
         TitleBar::new().window_controls(false).child(
             div()
                 .h_flex()
                 .w_full()
+                .min_w_0()
                 .h_full()
                 .items_center()
                 .justify_between()
-                .pl_3()
                 .child(
                     div()
                         .h_flex()
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .items_center()
                         .gap_2()
+                        .child(render_window_controls(
+                            WindowControlSide::Left,
+                            "popout-win-ctrl-left",
+                            window,
+                            cx,
+                            move |window, cx| {
+                                let _ = self_for_close_left.update(cx, |this, cx| {
+                                    this.close_this_window(window, cx);
+                                });
+                            },
+                        ))
                         .child(
                             Label::new(self.title.clone())
                                 .text_xs()
@@ -1450,12 +1468,14 @@ impl PopoutWindowApp {
                 .child(
                     div()
                         .h_flex()
+                        .flex_shrink_0()
                         .h_full()
                         .items_center()
                         .child(
                             div()
                                 .id("popout-menu-btn")
                                 .flex()
+                                .flex_shrink_0()
                                 .w(TITLE_BAR_HEIGHT)
                                 .h_full()
                                 .items_center()
@@ -1471,80 +1491,25 @@ impl PopoutWindowApp {
                                     this.menu_open = !this.menu_open;
                                     cx.notify();
                                 }))
-                                .child(icon(AssetIconName::Ellipsis, 15., muted, cx)),
+                                .child(icon_px(AssetIconName::Ellipsis, 15., muted, cx)),
                         )
-                        .child(
-                            div()
-                                .id("popout-minimize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                })
-                                .child(div().w(px(10.)).h(px(1.5)).bg(fg)),
-                        )
-                        .child(
-                            div()
-                                .id("popout-maximize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                })
-                                .child(
-                                    div()
-                                        .w(px(10.))
-                                        .h(px(10.))
-                                        .border_1()
-                                        .border_color(fg)
-                                        .rounded(px(1.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("popout-close")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
+                        .child(render_window_controls(
+                            WindowControlSide::Right,
+                            "popout-win-ctrl-right",
+                            window,
+                            cx,
+                            move |window, cx| {
+                                let _ = self_for_close_right.update(cx, |this, cx| {
                                     this.close_this_window(window, cx);
-                                }))
-                                .child(Label::new("×").text_base().font_medium()),
-                        ),
+                                });
+                            },
+                        )),
                 ),
         )
     }
 
-    fn render_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let right_offset = popout_menu_right_offset(window, cx);
         div()
             .id("popout-menu-backdrop")
             .absolute()
@@ -1561,10 +1526,10 @@ impl PopoutWindowApp {
                     .v_flex()
                     .absolute()
                     .top(TITLE_BAR_HEIGHT + px(2.))
-                    .right(TITLE_BAR_HEIGHT * 3. + px(4.))
-                    .w(px(210.))
+                    .right(right_offset)
+                    .w(rem(210.))
                     .py_1()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .bg(cx.theme().popover)
                     .border_1()
                     .border_color(cx.theme().border)
@@ -1790,7 +1755,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(rem(48.))
                     .px_4()
                     .items_center()
                     .justify_between()
@@ -1983,7 +1948,7 @@ impl PopoutWindowApp {
         };
         div()
             .v_flex()
-            .w(px(POPOUT_RHS_WIDTH))
+            .w(rem(POPOUT_RHS_WIDTH))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -1993,7 +1958,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(rem(48.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -2406,7 +2371,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(44.))
+                    .h(rem(44.))
                     .px_4()
                     .items_center()
                     .justify_between()
@@ -2556,7 +2521,7 @@ fn render_popout_avatar(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size_px))
+        .size(rem(size_px))
         .rounded_full()
         .overflow_hidden()
         .bg(cx.theme().secondary)
@@ -2584,8 +2549,44 @@ fn target_rhs_mode(target: &PopoutTarget) -> RhsMode {
     }
 }
 
+fn popout_menu_right_offset(window: &Window, cx: &App) -> Pixels {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (window, cx);
+        TITLE_BAR_HEIGHT * 3. + px(4.)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return px(4.);
+        }
+        let layout = cx
+            .button_layout()
+            .unwrap_or_else(WindowButtonLayout::linux_default);
+        let supported = window.window_controls();
+        let count = layout
+            .right
+            .into_iter()
+            .flatten()
+            .filter(|button| match button {
+                WindowButton::Minimize => supported.minimize,
+                WindowButton::Maximize => supported.maximize,
+                WindowButton::Close => true,
+            })
+            .count();
+        TITLE_BAR_HEIGHT * count as f32 + px(4.)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window, cx);
+        px(4.)
+    }
+}
+
 impl Render for PopoutWindowApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
             .relative()
@@ -2595,26 +2596,59 @@ impl Render for PopoutWindowApp {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let ks = &event.keystroke;
-                if ks.key == "escape" && this.menu_open {
-                    this.menu_open = false;
-                    cx.notify();
+                let ctx = KeyDispatchContext::Popout(PopoutWindowKeyContext {
+                    menu_open: this.menu_open,
+                    inline_rhs_open: this.inline_rhs_mode != RhsMode::Closed,
+                });
+                let Some(action) = resolve_key(&KeyInput::from_gpui(&event.keystroke), ctx) else {
                     return;
-                }
-                if parse_popout_shortcut(
-                    &ks.key,
-                    ks.modifiers.control,
-                    ks.modifiers.shift,
-                    ks.modifiers.alt,
-                    ks.modifiers.platform,
-                    cfg!(target_os = "macos"),
-                )
-                .is_some()
-                {
-                    this.close_this_window(window, cx);
+                };
+                match action {
+                    KeyAction::Quit => {
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.quit_immediately(None, cx);
+                        });
+                    }
+                    KeyAction::Zoom(zoom_shortcut) => {
+                        let active_handle = window.window_handle();
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+                        });
+                    }
+                    KeyAction::ToggleFullscreen => {
+                        window.toggle_fullscreen();
+                    }
+                    KeyAction::OpenDesktopSettings => {
+                        let main_app = this.main_app.clone();
+                        let main_handle = main_app.read(cx).main_window_handle;
+                        cx.defer(move |cx| {
+                            cx.activate(true);
+                            let _ = main_handle.update(cx, |_, main_window, _| {
+                                main_window.activate_window();
+                            });
+                            let _ = main_app.update(cx, |app, cx| {
+                                app.open_desktop_settings(cx);
+                            });
+                        });
+                    }
+                    KeyAction::ClosePopoutWindow => {
+                        this.close_this_window(window, cx);
+                    }
+                    KeyAction::ReloadPopout { .. } => {
+                        this.refresh_content(cx);
+                    }
+                    KeyAction::DismissPopoutMenu => {
+                        this.menu_open = false;
+                        cx.notify();
+                    }
+                    KeyAction::DismissPopoutInlineRhs => {
+                        this.inline_rhs_mode = RhsMode::Closed;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
             .map(|this| match self.target {
                 PopoutTarget::Channel { .. } => this.child(self.render_channel_body(cx)),
                 PopoutTarget::Thread { .. } => this.child(self.render_thread_body(cx)),
@@ -2626,7 +2660,7 @@ impl Render for PopoutWindowApp {
                 this.child(links::render_url_preview_overlay(url, cx))
             })
             .when(self.menu_open, |this| {
-                this.child(self.render_menu_overlay(cx))
+                this.child(self.render_menu_overlay(window, cx))
             })
     }
 }

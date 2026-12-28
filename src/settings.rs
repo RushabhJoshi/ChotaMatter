@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px, rgba,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, rgba,
 };
 
 use crate::LoginApp;
@@ -22,6 +22,7 @@ use crate::mattermost::{
     resolve_group_unread_channels, visible_dm_limit,
 };
 use crate::sound::{NotificationSound, preview_notification_sound};
+use crate::zoom::rem;
 
 pub const DISPLAY_SETTINGS_CATEGORY: &str = "display_settings";
 pub const PREF_COLLAPSED_REPLY_THREADS: &str = "collapsed_reply_threads";
@@ -2488,7 +2489,7 @@ fn render_checkbox_option(
         .gap_2p5()
         .px_2p5()
         .py_2()
-        .rounded(px(6.))
+        .rounded(rem(6.))
         .border_1()
         .border_color(if checked && !disabled {
             cx.theme().primary
@@ -2514,8 +2515,8 @@ fn render_checkbox_option(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(16.))
-                .rounded(px(4.))
+                .size(rem(16.))
+                .rounded(rem(4.))
                 .border_1()
                 .border_color(if disabled {
                     cx.theme().border
@@ -2565,7 +2566,7 @@ fn render_radio_option(
         .gap_2p5()
         .px_2p5()
         .py_2()
-        .rounded(px(6.))
+        .rounded(rem(6.))
         .border_1()
         .border_color(if selected {
             cx.theme().primary
@@ -2587,7 +2588,7 @@ fn render_radio_option(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(16.))
+                .size(rem(16.))
                 .rounded_full()
                 .border_1()
                 .border_color(if selected {
@@ -2596,7 +2597,7 @@ fn render_radio_option(
                     cx.theme().muted_foreground
                 })
                 .when(selected, |this| {
-                    this.child(div().size(px(8.)).rounded_full().bg(cx.theme().primary))
+                    this.child(div().size(rem(8.)).rounded_full().bg(cx.theme().primary))
                 }),
         )
         .child(
@@ -3212,7 +3213,7 @@ fn render_desktop_notification_sections(
                 .justify_between()
                 .px_2p5()
                 .py_2()
-                .rounded(px(6.))
+                .rounded(rem(6.))
                 .border_1()
                 .border_color(if selected && !disabled {
                     cx.theme().primary
@@ -3840,13 +3841,13 @@ fn render_deactivate_account_confirm_overlay(
         .child(
             div()
                 .id("deactivate-account-confirm-card")
-                .w(px(440.))
+                .w(rem(440.))
                 .max_w_full()
                 .mx_4()
                 .v_flex()
                 .gap_4()
                 .p_5()
-                .rounded(px(12.))
+                .rounded(rem(12.))
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(cx.theme().border)
@@ -3918,7 +3919,7 @@ fn render_settings_tab_button(
         .gap_2()
         .px_3()
         .py_2()
-        .rounded(px(6.))
+        .rounded(rem(6.))
         .cursor_pointer()
         .when(modal.active_tab == tab, |s| s.bg(cx.theme().accent))
         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4113,7 +4114,7 @@ pub fn render_user_settings_modal(
                 .gap_2()
                 .px_2p5()
                 .py_2()
-                .rounded(px(6.))
+                .rounded(rem(6.))
                 .border_1()
                 .border_color(if tz_draft.use_automatic {
                     cx.theme().primary
@@ -4145,8 +4146,8 @@ pub fn render_user_settings_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(16.))
-                                .rounded(px(4.))
+                                .size(rem(16.))
+                                .rounded(rem(4.))
                                 .border_1()
                                 .border_color(if tz_draft.use_automatic {
                                     cx.theme().primary
@@ -4209,9 +4210,9 @@ pub fn render_user_settings_modal(
                     .id("settings-tz-list")
                     .v_flex()
                     .w_full()
-                    .max_h(px(180.))
+                    .max_h(rem(180.))
                     .overflow_y_scrollbar()
-                    .rounded(px(6.))
+                    .rounded(rem(6.))
                     .border_1()
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
@@ -4238,7 +4239,7 @@ pub fn render_user_settings_modal(
                             .justify_between()
                             .px_2p5()
                             .py_1p5()
-                            .rounded(px(5.))
+                            .rounded(rem(5.))
                             .cursor_pointer()
                             .when(is_selected, |s| s.bg(cx.theme().accent))
                             .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -4329,7 +4330,7 @@ pub fn render_user_settings_modal(
                     .pl_6()
                     .pr_2p5()
                     .py_2()
-                    .rounded(px(6.))
+                    .rounded(rem(6.))
                     .border_1()
                     .border_color(if colorize_usernames {
                         cx.theme().primary
@@ -4353,8 +4354,8 @@ pub fn render_user_settings_modal(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(16.))
-                            .rounded(px(4.))
+                            .size(rem(16.))
+                            .rounded(rem(4.))
                             .border_1()
                             .border_color(if colorize_usernames {
                                 cx.theme().primary
@@ -4589,10 +4590,10 @@ pub fn render_user_settings_modal(
             div()
                 .id("user-settings-modal-card")
                 .v_flex()
-                .w(px(760.))
-                .h(px(560.))
-                .max_w(px(760.))
-                .max_h(px(560.))
+                .w(rem(760.))
+                .h(rem(560.))
+                .max_w(rem(760.))
+                .max_h(rem(560.))
                 .rounded(cx.theme().radius_lg)
                 .bg(cx.theme().background)
                 .border_1()
@@ -4605,7 +4606,7 @@ pub fn render_user_settings_modal(
                     div()
                         .h_flex()
                         .w_full()
-                        .h(px(52.))
+                        .h(rem(52.))
                         .px_4()
                         .items_center()
                         .justify_between()
@@ -4642,8 +4643,8 @@ pub fn render_user_settings_modal(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(px(6.))
+                                .size(rem(28.))
+                                .rounded(rem(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(AssetIconName::X, 15., cx.theme().muted_foreground, cx))
@@ -4661,7 +4662,7 @@ pub fn render_user_settings_modal(
                         .child(
                             div()
                                 .v_flex()
-                                .w(px(190.))
+                                .w(rem(190.))
                                 .h_full()
                                 .p_2()
                                 .gap_1()
@@ -4730,7 +4731,7 @@ pub fn render_user_settings_modal(
                                             .mt_3()
                                             .px_3()
                                             .py_2()
-                                            .rounded(px(6.))
+                                            .rounded(rem(6.))
                                             .border_1()
                                             .border_color(cx.theme().danger)
                                             .bg(cx.theme().secondary)
