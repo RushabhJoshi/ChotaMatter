@@ -1,4 +1,5 @@
 mod account;
+mod autostart;
 mod chat;
 mod composer;
 mod custom_status;
@@ -10345,10 +10346,20 @@ fn main() {
             None
         }
     };
-    let (desktop_lifecycle, desktop_warning) =
+    let (mut desktop_lifecycle, desktop_warning) =
         desktop::DesktopLifecycle::load_or_default(data_dir, &cli);
     if let Some(warning) = desktop_warning {
         eprintln!("Warning: failed to load desktop settings: {warning}");
+    }
+    match autostart::SystemAutoLaunch::for_current_exe() {
+        Ok(auto_launch) => {
+            if let Err(warning) = desktop_lifecycle.sync_autostart_from_os(&auto_launch) {
+                eprintln!("Warning: failed to query autostart status: {warning}");
+            }
+        }
+        Err(warning) => {
+            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
+        }
     }
 
     application().with_assets(assets::AllAssets).run(move |cx| {
