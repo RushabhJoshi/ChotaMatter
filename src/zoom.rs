@@ -3,11 +3,16 @@ use gpui_kit::{
     LayoutId, Pixels, Rems, Window, px, rems,
 };
 
-use crate::desktop::{DEFAULT_ZOOM_FACTOR, DesktopLifecycle, clamp_zoom_factor};
+use crate::desktop::{
+    DEFAULT_ZOOM_FACTOR, DesktopLifecycle, clamp_zoom_factor, matches_primary_modifier,
+};
 
 pub const BASE_REM_PX: f32 = 16.0;
+#[cfg(test)]
 pub const ZOOM_MIN: f32 = 0.5;
+#[cfg(test)]
 pub const ZOOM_MAX: f32 = 2.0;
+#[cfg(test)]
 pub const ZOOM_STEP: f32 = 0.1;
 
 const ZOOM_TENTH_MIN: i32 = 5;
@@ -61,15 +66,7 @@ pub fn parse_zoom_shortcut(
     platform: bool,
     is_macos: bool,
 ) -> Option<ZoomShortcut> {
-    if alt {
-        return None;
-    }
-    let primary = if is_macos {
-        platform && !control
-    } else {
-        control && !platform
-    };
-    if !primary {
+    if alt || !matches_primary_modifier(control, platform, is_macos) {
         return None;
     }
 
@@ -87,9 +84,16 @@ impl DesktopLifecycle {
         clamp_zoom_factor(self.settings().zoom_factor)
     }
 
-    #[allow(dead_code)]
     pub fn zoom_percent(&self) -> i32 {
         zoom_tenth(self.zoom_factor()) * 10
+    }
+
+    pub fn can_zoom_in(&self) -> bool {
+        zoom_tenth(self.zoom_factor()) < ZOOM_TENTH_MAX
+    }
+
+    pub fn can_zoom_out(&self) -> bool {
+        zoom_tenth(self.zoom_factor()) > ZOOM_TENTH_MIN
     }
 
     pub fn rem_size_px(&self) -> f32 {

@@ -56,7 +56,7 @@ struct RawCliArgs {
     )]
     disable_dev_mode: bool,
 
-    /// Start the main window in fullscreen mode (ignored on Linux)
+    /// Start the main window in fullscreen mode
     #[arg(short = 'f', long = "fullscreen")]
     fullscreen: bool,
 
@@ -328,6 +328,7 @@ impl DataDir {
         &self.path
     }
 
+    #[cfg(test)]
     pub fn is_custom(&self) -> bool {
         self.is_custom
     }
@@ -349,6 +350,16 @@ impl DataDir {
             Some(hash) => CredentialScope::Profile(hash.clone()),
             None => CredentialScope::Default,
         }
+    }
+}
+
+/// Returns `true` when the platform primary modifier (`Cmd` on macOS, `Ctrl` elsewhere)
+/// is held without the opposite modifier.
+pub const fn matches_primary_modifier(control: bool, platform: bool, is_macos: bool) -> bool {
+    if is_macos {
+        platform && !control
+    } else {
+        control && !platform
     }
 }
 
@@ -497,17 +508,15 @@ impl DesktopLifecycle {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn startup_use_native_title_bar(&self) -> bool {
         self.startup_use_native_title_bar
     }
 
-    #[allow(dead_code)]
     pub fn requires_restart_for_title_bar(&self) -> bool {
         self.settings.use_native_title_bar != self.startup_use_native_title_bar
     }
 
-    #[allow(dead_code)]
     pub fn data_dir(&self) -> Option<&DataDir> {
         self.data_dir.as_ref()
     }
@@ -516,7 +525,6 @@ impl DesktopLifecycle {
         self.data_dir.as_ref().map(DataDir::config_path)
     }
 
-    #[allow(dead_code)]
     pub fn bounds_info_path(&self) -> Option<PathBuf> {
         self.data_dir.as_ref().map(DataDir::bounds_info_path)
     }

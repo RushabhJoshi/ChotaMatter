@@ -80,7 +80,9 @@ pub(crate) fn save_config(
     last_active_server: usize,
     view_limit: usize,
 ) -> Result<(), String> {
-    let desktop = load_desktop_settings(path)?;
+    let desktop = read_app_config(path)?
+        .map(|cfg| cfg.desktop.normalized())
+        .unwrap_or_default();
     let config = AppConfig {
         version: CONFIG_VERSION,
         servers: servers.to_vec(),
