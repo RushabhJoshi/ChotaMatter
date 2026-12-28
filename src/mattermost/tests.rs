@@ -3444,3 +3444,82 @@ fn debug_formatting_redacts_tokens_cookies_preauth_and_bodies() {
     assert!(sess_dbg.contains("https://mm.example.com"));
     assert!(sess_dbg.contains("u1"));
 }
+
+#[test]
+fn client_ping_checks_endpoint_and_preserves_tls_failure_kinds() {
+    let ok_transport = Arc::new(InMemoryTransport::new().on_json(
+        HttpMethod::Get,
+        "/api/v4/system/ping",
+        200,
+        &serde_json::json!({ "status": "OK" }),
+    ));
+    let client = MattermostClient::with_transport(ok_transport.clone());
+    assert_eq!(client.ping("https://mm.example.com/"), Ok(()));
+    let reqs = ok_transport.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, HttpMethod::Get);
+    assert_eq!(reqs[0].url, "https://mm.example.com/api/v4/system/ping");
+    assert_eq!(reqs[0].timeout, Some(Duration::from_secs(5)));
+
+    for kind in [
+        TlsFailureKind::UntrustedCertificate,
+        TlsFailureKind::ClientCertificateRequired,
+        TlsFailureKind::Other,
+    ] {
+        let transport = Arc::new(InMemoryTransport::new().on_error(
+            HttpMethod::Get,
+            "/api/v4/system/ping",
+            TransportError::Tls {
+                kind,
+                message: format!("tls failed: {kind:?}"),
+            },
+        ));
+        let err = MattermostClient::with_transport(transport)
+            .ping("https://mm.example.com")
+            .expect_err("TLS failure must return Err");
+        assert_eq!(err.tls_failure_kind(), Some(kind));
+    }
+
+    let timeout_transport = Arc::new(InMemoryTransport::new().on_error(
+        HttpMethod::Get,
+        "/api/v4/system/ping",
+        TransportError::Timeout("timed out".to_string()),
+    ));
+    let timeout_err = MattermostClient::with_transport(timeout_transport)
+        .ping("https://mm.example.com")
+        .expect_err("timeout must return Err");
+    assert_eq!(timeout_err.tls_failure_kind(), None);
+    assert!(matches!(
+        timeout_err,
+        MattermostError::Transport(TransportError::Timeout(_))
+    ));
+
+    let http_503 = Arc::new(InMemoryTransport::new().on_json(
+        HttpMethod::Get,
+        "/api/v4/system/ping",
+        503,
+        &serde_json::json!({ "message": "Service unavailable" }),
+    ));
+    let status_err = MattermostClient::with_transport(http_503)
+        .ping("https://mm.example.com")
+        .expect_err("503 must return Err");
+    assert_eq!(status_err.tls_failure_kind(), None);
+    assert!(matches!(
+        status_err,
+        MattermostError::HttpStatus { status: 503, .. }
+    ));
+
+    let non_object = Arc::new(InMemoryTransport::new().on_json(
+        HttpMethod::Get,
+        "/api/v4/system/ping",
+        200,
+        &serde_json::json!(["not", "an", "object"]),
+    ));
+    let decode_err = MattermostClient::with_transport(non_object)
+        .ping("https://mm.example.com")
+        .expect_err("non-object ping JSON must return Err");
+    assert!(matches!(decode_err, MattermostError::Decode(_)));
+
+    let empty_url_err = client.ping("   ").expect_err("empty URL must fail");
+    assert!(matches!(empty_url_err, MattermostError::InvalidInput(_)));
+}

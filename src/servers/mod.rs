@@ -10,12 +10,15 @@ pub use credentials::KeyringCredentialStore;
 #[cfg(test)]
 pub use credentials::{CredentialStore, InMemoryCredentialStore};
 pub use runtime::{
-    ActiveSessionContext, NetworkTask, RuntimeConfig, RuntimeEffects, ServerConfirmAction,
-    ServerId, ServerNavigationState, ServerRuntime, ShellSignal, TimerEffect, WebSocketEffect,
-    WorkspaceTransition, WsGeneration,
+    ActiveSessionContext, ConnectionTimerEffect, NetworkTask, RuntimeConfig, RuntimeEffects,
+    ServerConfirmAction, ServerId, ServerNavigationState, ServerRuntime, ShellSignal, TimerEffect,
+    WebSocketEffect, WorkspaceTransition, WsGeneration,
 };
 #[cfg(test)]
-pub use runtime::{RuntimeError, ServerRowBadge, SyncGeneration, format_mention_badge};
+pub use runtime::{
+    ConnectionGeneration, LoadingGeneration, RuntimeError, ServerRowBadge, SyncGeneration,
+    format_mention_badge,
+};
 #[cfg(test)]
 pub use tabs::ViewKind;
 pub use tabs::{TabContext, TabShortcut, TabSnapshot, ViewId, parse_tab_shortcut};
@@ -24,15 +27,18 @@ pub use ui::{
     ServerSwitcherState, parse_global_server_shortcut,
 };
 pub(crate) use ui::{
-    render_add_server_modal, render_add_server_onboarding, render_edit_server_modal,
-    render_incompatible_error_view, render_server_confirm_modal, render_server_switcher_button,
+    render_add_server_modal, render_add_server_onboarding, render_connection_error_view,
+    render_connection_retry_banner, render_edit_server_modal, render_incompatible_error_view,
+    render_loading_screen, render_server_confirm_modal, render_server_switcher_button,
     render_server_switcher_dropdown, render_tab_bar,
 };
 pub use validation::{
     ProbeError, ServerProbe, ServerRemoteInfo, validate_server_url_against_entries,
 };
 #[cfg(test)]
-pub use validation::{UrlValidationResult, UrlValidationStatus, is_server_version_compatible};
+pub use validation::{
+    UrlValidationResult, UrlValidationStatus, is_safe_browser_url, is_server_version_compatible,
+};
 
 #[cfg(test)]
 mod tests {
@@ -43,7 +49,7 @@ mod tests {
 
     use crate::composer::{ComposerDraft, MessagePriorityState};
     use crate::mattermost::{
-        LoginSuccess, MattermostError, MattermostUser, TeamUnread, TransportError,
+        LoginSuccess, MattermostError, MattermostUser, TeamUnread, TlsFailureKind, TransportError,
     };
     use crate::notifications::NotificationClickTarget;
     use crate::websocket::{PostedEvent, WebSocketEvent};
@@ -1359,5 +1365,603 @@ mod tests {
             parse_global_server_shortcut("2", true, false, false, true, true),
             Some(GlobalServerShortcut::SwitchToNumber(2))
         );
+    }
+
+    #[test]
+    fn loading_screen_enforces_4s_ceiling_and_hides_on_workspace_load() {
+        let cfg = temp_config_path("loading-ceiling");
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt, _) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        creds.seed_server_session(id_a.as_str(), "https://a.example.com", "tok-a");
+
+        // Cold boot with stored session shows Loading Screen and schedules a 4s ceiling timer.
+        let (mut rt, boot) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds)).unwrap();
+        assert!(rt.loading_active_view().is_some());
+        let (gen_1, delay_1) = boot
+            .connection_timers
+            .iter()
+            .find_map(|t| match t {
+                ConnectionTimerEffect::LoadingCeiling {
+                    server_id,
+                    generation,
+                    delay,
+                } if server_id == &id_a => Some((*generation, *delay)),
+                _ => None,
+            })
+            .expect("boot must schedule 4s loading ceiling");
+        assert_eq!(delay_1, Duration::from_secs(4));
+
+        // Stale ceiling generation is ignored.
+        let stale_fx =
+            rt.on_loading_ceiling_elapsed(&id_a, LoadingGeneration(gen_1.0.wrapping_sub(1)));
+        assert!(stale_fx.is_empty());
+        assert!(rt.loading_active_view().is_some());
+
+        // Firing the matching 4s ceiling hides the Loading Screen.
+        let ceiling_fx = rt.on_loading_ceiling_elapsed(&id_a, gen_1);
+        assert!(
+            ceiling_fx
+                .shell
+                .contains(&ShellSignal::ActiveServerConnectionChanged)
+        );
+        assert!(rt.loading_active_view().is_none());
+
+        // Workspace load completing on a fresh restore hides Loading Screen before 4s.
+        let auth_gen = boot
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    server_id,
+                    auth_generation,
+                    ..
+                } if server_id == &id_a => Some(*auth_generation),
+                _ => None,
+            })
+            .unwrap();
+        rt.on_session_restored(
+            &id_a,
+            auth_gen,
+            Ok(fake_session("https://a.example.com", "u1", "tok-a")),
+        );
+        let loaded_fx = rt.on_workspace_loaded(&id_a);
+        assert!(rt.loading_active_view().is_none());
+        let _ = loaded_fx;
+
+        // Switching to a live server starts a fresh Loading Screen with a 4s ceiling.
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        rt.sign_in(
+            Some(&id_b),
+            fake_session("https://b.example.com", "u2", "tok-b"),
+        )
+        .unwrap();
+        let sw = rt.switch_to(&id_a, None).unwrap();
+        assert!(rt.loading_active_view().is_some());
+        assert!(sw.connection_timers.iter().any(|t| matches!(
+            t,
+            ConnectionTimerEffect::LoadingCeiling {
+                server_id,
+                delay,
+                ..
+            } if server_id == &id_a && *delay == Duration::from_secs(4)
+        )));
+        let hide_fx = rt.on_workspace_loaded(&id_a);
+        assert!(
+            hide_fx
+                .shell
+                .contains(&ShellSignal::ActiveServerConnectionChanged)
+        );
+        assert!(rt.loading_active_view().is_none());
+    }
+
+    #[test]
+    fn transient_connection_errors_retry_3x_at_fixed_5s_before_connection_error_view() {
+        let cfg = temp_config_path("retry-3x5s");
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt, _) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        creds.seed_server_session(id_a.as_str(), "https://a.example.com", "tok-a");
+
+        let (mut rt, boot) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds.clone()))
+                .unwrap();
+        let mut auth_gen = boot
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    server_id,
+                    auth_generation,
+                    ..
+                } if server_id == &id_a => Some(*auth_generation),
+                _ => None,
+            })
+            .unwrap();
+
+        for expected_attempt in 1..=3u8 {
+            let err_fx = rt.on_session_restored(
+                &id_a,
+                auth_gen,
+                Err(MattermostError::Transport(TransportError::Timeout(
+                    format!("timeout #{expected_attempt}"),
+                ))),
+            );
+            assert!(
+                err_fx.workspace.is_none(),
+                "transient failure must not kick user to sign-in"
+            );
+            assert!(
+                rt.connection_error_active_view().is_none(),
+                "must stay in retry state during attempt {expected_attempt}/3"
+            );
+            let banner = rt
+                .connection_retry_banner()
+                .expect("retry banner must expose attempt");
+            assert_eq!(banner.attempt, expected_attempt);
+            assert_eq!(banner.max_attempts, 3);
+            assert!(
+                banner
+                    .error_detail
+                    .contains(&format!("timeout #{expected_attempt}"))
+            );
+            assert!(creds.load_server_session(id_a.as_str()).unwrap().is_some());
+
+            let (retry_gen, delay) = err_fx
+                .connection_timers
+                .iter()
+                .find_map(|t| match t {
+                    ConnectionTimerEffect::Retry {
+                        server_id,
+                        generation,
+                        delay,
+                    } if server_id == &id_a => Some((*generation, *delay)),
+                    _ => None,
+                })
+                .expect("must schedule fixed 5s retry timer");
+            assert_eq!(delay, Duration::from_secs(5));
+
+            // Stale retry timer is ignored.
+            assert!(
+                rt.on_retry_timer_elapsed(&id_a, ConnectionGeneration(retry_gen.0.wrapping_sub(1)))
+                    .is_empty()
+            );
+
+            // Matching retry timer triggers ValidateStoredSession.
+            let fire_fx = rt.on_retry_timer_elapsed(&id_a, retry_gen);
+            auth_gen = fire_fx
+                .tasks
+                .iter()
+                .find_map(|t| match t {
+                    NetworkTask::ValidateStoredSession {
+                        server_id,
+                        auth_generation,
+                        ..
+                    } if server_id == &id_a => Some(*auth_generation),
+                    _ => None,
+                })
+                .expect("retry timer must re-issue ValidateStoredSession");
+        }
+
+        // 4th failure exhausts retries -> enters ConnectionErrorView and starts 5s ping loop.
+        let final_fx = rt.on_session_restored(
+            &id_a,
+            auth_gen,
+            Err(MattermostError::Transport(TransportError::Network(
+                "connection refused".to_string(),
+            ))),
+        );
+        assert!(rt.loading_active_view().is_none());
+        let err_view = rt
+            .connection_error_active_view()
+            .expect("must enter ConnectionErrorView after 3 retries");
+        assert_eq!(err_view.server_url, "https://a.example.com");
+        assert!(err_view.error_detail.contains("connection refused"));
+        assert!(!err_view.is_tls_error);
+        assert_eq!(err_view.tls_kind, None);
+        assert!(creds.load_server_session(id_a.as_str()).unwrap().is_some());
+        assert!(final_fx.connection_timers.iter().any(|t| matches!(
+            t,
+            ConnectionTimerEffect::PingProbe {
+                server_id,
+                delay,
+                ..
+            } if server_id == &id_a && *delay == Duration::from_secs(5)
+        )));
+    }
+
+    #[test]
+    fn tls_errors_stop_automatic_retries_immediately_and_show_connection_error_view() {
+        for kind in [
+            TlsFailureKind::UntrustedCertificate,
+            TlsFailureKind::ClientCertificateRequired,
+            TlsFailureKind::Other,
+        ] {
+            let cfg = temp_config_path(&format!("tls-{kind:?}"));
+            let creds = InMemoryCredentialStore::default();
+            let (mut rt, _) = ServerRuntime::open(
+                RuntimeConfig::with_path(Some(cfg.clone())),
+                Box::new(creds.clone()),
+            )
+            .unwrap();
+            let (id_a, _) = rt
+                .add_server("Alpha".into(), "https://tls.example.com".into(), None, None)
+                .unwrap();
+            creds.seed_server_session(id_a.as_str(), "https://tls.example.com", "tok-a");
+
+            let (mut rt, boot) =
+                ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds.clone()))
+                    .unwrap();
+            let auth_gen = boot
+                .tasks
+                .iter()
+                .find_map(|t| match t {
+                    NetworkTask::ValidateStoredSession {
+                        server_id,
+                        auth_generation,
+                        ..
+                    } if server_id == &id_a => Some(*auth_generation),
+                    _ => None,
+                })
+                .unwrap();
+
+            let fx = rt.on_session_restored(
+                &id_a,
+                auth_gen,
+                Err(MattermostError::Transport(TransportError::Tls {
+                    kind,
+                    message: format!("cert failure {kind:?}"),
+                })),
+            );
+            assert!(
+                fx.connection_timers.is_empty(),
+                "TLS error ({kind:?}) must NOT schedule any retry or ping timer"
+            );
+            assert!(rt.loading_active_view().is_none());
+            assert!(creds.load_server_session(id_a.as_str()).unwrap().is_some());
+            let err_view = rt
+                .connection_error_active_view()
+                .expect("TLS error must show ConnectionErrorView immediately");
+            assert!(err_view.is_tls_error);
+            assert_eq!(err_view.tls_kind, Some(kind));
+            assert!(
+                err_view
+                    .error_detail
+                    .contains(&format!("cert failure {kind:?}"))
+            );
+        }
+    }
+
+    #[test]
+    fn background_ping_recovery_repeats_on_transient_stops_on_tls_and_recovers_on_ok() {
+        let cfg = temp_config_path("ping-recovery");
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt, _) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        creds.seed_server_session(id_a.as_str(), "https://a.example.com", "tok-a");
+
+        // Exhaust 3 retries to enter ConnectionErrorView.
+        let (mut rt, boot) = ServerRuntime::open(
+            RuntimeConfig::with_path(Some(cfg.clone())),
+            Box::new(creds.clone()),
+        )
+        .unwrap();
+        let mut auth_gen = boot
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    server_id,
+                    auth_generation,
+                    ..
+                } if server_id == &id_a => Some(*auth_generation),
+                _ => None,
+            })
+            .unwrap();
+        let mut ping_gen = None;
+        for i in 0..4 {
+            let fx = rt.on_session_restored(
+                &id_a,
+                auth_gen,
+                Err(MattermostError::Transport(TransportError::Network(
+                    format!("down {i}"),
+                ))),
+            );
+            if i < 3 {
+                let r_gen = fx
+                    .connection_timers
+                    .iter()
+                    .find_map(|t| match t {
+                        ConnectionTimerEffect::Retry { generation, .. } => Some(*generation),
+                        _ => None,
+                    })
+                    .unwrap();
+                let fire = rt.on_retry_timer_elapsed(&id_a, r_gen);
+                auth_gen = fire
+                    .tasks
+                    .iter()
+                    .find_map(|t| match t {
+                        NetworkTask::ValidateStoredSession {
+                            auth_generation, ..
+                        } => Some(*auth_generation),
+                        _ => None,
+                    })
+                    .unwrap();
+            } else {
+                ping_gen = fx.connection_timers.iter().find_map(|t| match t {
+                    ConnectionTimerEffect::PingProbe { generation, .. } => Some(*generation),
+                    _ => None,
+                });
+            }
+        }
+        let ping_gen = ping_gen.expect("must schedule PingProbe after retries exhausted");
+
+        // Stale ping timer is ignored.
+        assert!(
+            rt.on_ping_timer_elapsed(&id_a, ConnectionGeneration(ping_gen.0.wrapping_sub(1)))
+                .is_empty()
+        );
+
+        // Matching ping timer emits PingServer task.
+        let probe_fx = rt.on_ping_timer_elapsed(&id_a, ping_gen);
+        assert!(probe_fx.tasks.iter().any(|t| matches!(
+            t,
+            NetworkTask::PingServer {
+                server_id,
+                generation,
+                server_url,
+            } if server_id == &id_a && *generation == ping_gen && server_url == "https://a.example.com"
+        )));
+
+        // Transient ping failure updates detail and re-schedules another 5s PingProbe.
+        let fail_fx = rt.on_ping_result(
+            &id_a,
+            ping_gen,
+            Err(MattermostError::HttpStatus {
+                status: 502,
+                message: "Bad Gateway".into(),
+            }),
+        );
+        assert!(
+            rt.connection_error_active_view()
+                .unwrap()
+                .error_detail
+                .contains("Bad Gateway")
+        );
+        let ping_gen_2 = fail_fx
+            .connection_timers
+            .iter()
+            .find_map(|t| match t {
+                ConnectionTimerEffect::PingProbe {
+                    server_id,
+                    generation,
+                    delay,
+                } if server_id == &id_a && *delay == Duration::from_secs(5) => Some(*generation),
+                _ => None,
+            })
+            .expect("must reschedule 5s ping probe on transient failure");
+
+        // Ok ping recovers automatically: clears error, starts loading, validates stored session.
+        let recover_fx = rt.on_ping_result(&id_a, ping_gen_2, Ok(()));
+        assert!(rt.connection_error_active_view().is_none());
+        assert!(rt.loading_active_view().is_some());
+        assert!(recover_fx.connection_timers.iter().any(|t| matches!(
+            t,
+            ConnectionTimerEffect::LoadingCeiling {
+                server_id,
+                delay,
+                ..
+            } if server_id == &id_a && *delay == Duration::from_secs(4)
+        )));
+        let recovered_auth_gen = recover_fx
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    server_id,
+                    auth_generation,
+                    ..
+                } if server_id == &id_a => Some(*auth_generation),
+                _ => None,
+            })
+            .expect("recovery must re-validate stored session");
+        rt.on_session_restored(
+            &id_a,
+            recovered_auth_gen,
+            Ok(fake_session("https://a.example.com", "u1", "tok-a")),
+        );
+        rt.on_workspace_loaded(&id_a);
+        assert!(rt.loading_active_view().is_none());
+        assert!(rt.connection_error_active_view().is_none());
+
+        // TLS failure during ping probe immediately stops automatic probes.
+        let (mut rt2, boot2) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds)).unwrap();
+        let mut ag = boot2
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    auth_generation, ..
+                } => Some(*auth_generation),
+                _ => None,
+            })
+            .unwrap();
+        let mut pg = None;
+        for i in 0..4 {
+            let fx = rt2.on_session_restored(
+                &id_a,
+                ag,
+                Err(MattermostError::Transport(TransportError::Network(
+                    format!("down {i}"),
+                ))),
+            );
+            if i < 3 {
+                let rg = fx
+                    .connection_timers
+                    .iter()
+                    .find_map(|t| match t {
+                        ConnectionTimerEffect::Retry { generation, .. } => Some(*generation),
+                        _ => None,
+                    })
+                    .unwrap();
+                ag = rt2
+                    .on_retry_timer_elapsed(&id_a, rg)
+                    .tasks
+                    .iter()
+                    .find_map(|t| match t {
+                        NetworkTask::ValidateStoredSession {
+                            auth_generation, ..
+                        } => Some(*auth_generation),
+                        _ => None,
+                    })
+                    .unwrap();
+            } else {
+                pg = fx.connection_timers.iter().find_map(|t| match t {
+                    ConnectionTimerEffect::PingProbe { generation, .. } => Some(*generation),
+                    _ => None,
+                });
+            }
+        }
+        let tls_stop = rt2.on_ping_result(
+            &id_a,
+            pg.unwrap(),
+            Err(MattermostError::Transport(TransportError::Tls {
+                kind: TlsFailureKind::UntrustedCertificate,
+                message: "cert expired".into(),
+            })),
+        );
+        assert!(tls_stop.connection_timers.is_empty());
+        let ev = rt2.connection_error_active_view().unwrap();
+        assert!(ev.is_tls_error);
+        assert_eq!(ev.tls_kind, Some(TlsFailureKind::UntrustedCertificate));
+    }
+
+    #[test]
+    fn manual_retry_clear_cache_isolation_and_safe_browser_url_allowlist() {
+        let cfg = temp_config_path("manual-retry-clear-cache");
+        let creds = InMemoryCredentialStore::default();
+        let (mut rt, _) =
+            ServerRuntime::open(RuntimeConfig::with_path(Some(cfg)), Box::new(creds.clone()))
+                .unwrap();
+        let (id_a, _) = rt
+            .add_server("Alpha".into(), "https://a.example.com".into(), None, None)
+            .unwrap();
+        let (id_b, _) = rt
+            .add_server("Beta".into(), "https://b.example.com".into(), None, None)
+            .unwrap();
+        creds.seed_server_session(id_a.as_str(), "https://a.example.com", "tok-a");
+        rt.sign_in(
+            Some(&id_b),
+            fake_session("https://b.example.com", "u2", "tok-b"),
+        )
+        .unwrap();
+        rt.on_workspace_loaded(&id_b);
+
+        // Switch to A and hit a TLS error immediately.
+        let sw_a = rt.switch_to(&id_a, None).unwrap();
+        let ag_a = sw_a
+            .tasks
+            .iter()
+            .find_map(|t| match t {
+                NetworkTask::ValidateStoredSession {
+                    server_id,
+                    auth_generation,
+                    ..
+                } if server_id == &id_a => Some(*auth_generation),
+                _ => None,
+            })
+            .unwrap();
+        rt.on_session_restored(
+            &id_a,
+            ag_a,
+            Err(MattermostError::Transport(TransportError::Tls {
+                kind: TlsFailureKind::UntrustedCertificate,
+                message: "self-signed".into(),
+            })),
+        );
+        assert!(rt.connection_error_active_view().is_some());
+
+        // Switching to healthy B immediately hides A's error screen and keeps B usable.
+        rt.switch_to(&id_b, None).unwrap();
+        assert!(rt.connection_error_active_view().is_none());
+        rt.on_workspace_loaded(&id_b);
+
+        // Switching back to A preserves A's ConnectionErrorView.
+        rt.switch_to(&id_a, None).unwrap();
+        assert!(rt.connection_error_active_view().is_some());
+
+        // Retry Now clears error, preserves token, starts 4s loading, re-validates session.
+        let retry_fx = rt.retry_connection(&id_a).unwrap();
+        assert!(rt.connection_error_active_view().is_none());
+        assert!(rt.loading_active_view().is_some());
+        assert!(creds.load_server_session(id_a.as_str()).unwrap().is_some());
+        assert!(retry_fx.tasks.iter().any(|t| matches!(
+            t,
+            NetworkTask::ValidateStoredSession { server_id, .. } if server_id == &id_a
+        )));
+        assert!(retry_fx.connection_timers.iter().any(|t| matches!(
+            t,
+            ConnectionTimerEffect::LoadingCeiling {
+                server_id,
+                delay,
+                ..
+            } if server_id == &id_a && *delay == Duration::from_secs(4)
+        )));
+
+        // Clear Cache & Reload on live server B keeps token and emits ReloadActive { clear_caches: true }.
+        rt.switch_to(&id_b, None).unwrap();
+        let clr_fx = rt.clear_cache_and_reload(&id_b).unwrap();
+        assert!(creds.load_server_session(id_b.as_str()).unwrap().is_some());
+        assert!(matches!(
+            clr_fx.workspace,
+            Some(WorkspaceTransition::ReloadActive {
+                ref server_id,
+                clear_caches: true,
+            }) if server_id == &id_b
+        ));
+        assert!(rt.loading_active_view().is_some());
+
+        // Workspace load failure drives the same retry/TLS state machine.
+        let ws_tls = rt.on_workspace_load_failed(
+            &id_b,
+            MattermostError::Transport(TransportError::Tls {
+                kind: TlsFailureKind::Other,
+                message: "handshake failed".into(),
+            }),
+        );
+        assert!(ws_tls.connection_timers.is_empty());
+        assert!(rt.connection_error_active_view().unwrap().is_tls_error);
+
+        // Open in Browser allowlist: http/https only.
+        assert!(is_safe_browser_url("https://mm.example.com"));
+        assert!(is_safe_browser_url("http://localhost:8065/team"));
+        assert!(is_safe_browser_url("HTTPS://MM.EXAMPLE.COM"));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("file:///etc/passwd"));
+        assert!(!is_safe_browser_url("mailto:admin@example.com"));
+        assert!(!is_safe_browser_url(""));
+        assert!(!is_safe_browser_url("not a url"));
     }
 }

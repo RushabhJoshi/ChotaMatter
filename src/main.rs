@@ -656,6 +656,12 @@ impl LoginApp {
                         self.add_server_syncing_name = false;
                     }
                 }
+                servers::WorkspaceTransition::ReloadActive { clear_caches, .. } => {
+                    if clear_caches {
+                        self.clear_active_workspace_caches(cx);
+                    }
+                    self.load_initial_workspace(cx);
+                }
                 servers::WorkspaceTransition::NavigateActive {
                     team_id,
                     channel_id,
@@ -689,6 +695,10 @@ impl LoginApp {
 
         for timer in effects.timers {
             self.spawn_unread_timer(timer, cx);
+        }
+
+        for conn_timer in effects.connection_timers {
+            self.spawn_connection_timer(conn_timer, cx);
         }
 
         for notif in effects.notifications {
@@ -733,7 +743,8 @@ impl LoginApp {
                 | servers::ShellSignal::BadgesChanged(_)
                 | servers::ShellSignal::ServerSessionExpired { .. }
                 | servers::ShellSignal::ActiveServerCompatibilityChanged
-                | servers::ShellSignal::TabsChanged => cx.notify(),
+                | servers::ShellSignal::TabsChanged
+                | servers::ShellSignal::ActiveServerConnectionChanged => cx.notify(),
             }
         }
     }
@@ -851,6 +862,26 @@ impl LoginApp {
                 })
                 .detach();
             }
+            servers::NetworkTask::PingServer {
+                server_id,
+                generation,
+                server_url,
+            } => {
+                let client = self.http_client.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client.ping(&server_url) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let fx = this
+                            .server_runtime
+                            .on_ping_result(&server_id, generation, result);
+                        this.apply_runtime_effects(fx, None, cx);
+                    });
+                })
+                .detach();
+            }
             servers::NetworkTask::LogoutRemote { session } => {
                 let client = self.http_client.clone();
                 cx.background_executor()
@@ -862,6 +893,105 @@ impl LoginApp {
                         }
                     })
                     .detach();
+            }
+        }
+    }
+
+    fn spawn_connection_timer(
+        &mut self,
+        timer: servers::ConnectionTimerEffect,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = match &timer {
+            servers::ConnectionTimerEffect::LoadingCeiling { delay, .. }
+            | servers::ConnectionTimerEffect::Retry { delay, .. }
+            | servers::ConnectionTimerEffect::PingProbe { delay, .. } => *delay,
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                let fx = match timer {
+                    servers::ConnectionTimerEffect::LoadingCeiling {
+                        server_id,
+                        generation,
+                        ..
+                    } => this
+                        .server_runtime
+                        .on_loading_ceiling_elapsed(&server_id, generation),
+                    servers::ConnectionTimerEffect::Retry {
+                        server_id,
+                        generation,
+                        ..
+                    } => this
+                        .server_runtime
+                        .on_retry_timer_elapsed(&server_id, generation),
+                    servers::ConnectionTimerEffect::PingProbe {
+                        server_id,
+                        generation,
+                        ..
+                    } => this
+                        .server_runtime
+                        .on_ping_timer_elapsed(&server_id, generation),
+                };
+                this.apply_runtime_effects(fx, None, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_active_workspace_caches(&mut self, cx: &mut Context<Self>) {
+        self.chat_caches.clear();
+        self.channels_by_id.clear();
+        self.in_flight_channel_fetches.clear();
+        self.users_by_id.clear();
+        self.avatars.clear();
+        self.file_previews.clear();
+        self.image_preview_overrides.clear();
+        self.in_flight_status_fetches.clear();
+        self.active_timeline = Arc::new(Vec::new());
+        self.expanded_post_ids.clear();
+        self.message_scroller.update(cx, |s, cx| s.reset(0, cx));
+    }
+
+    pub(crate) fn retry_active_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        match self.server_runtime.retry_connection(&server_id) {
+            Ok(effects) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn clear_cache_and_reload_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        match self.server_runtime.clear_cache_and_reload(&server_id) {
+            Ok(effects) => {
+                if !matches!(
+                    effects.workspace,
+                    Some(servers::WorkspaceTransition::ReloadActive {
+                        clear_caches: true,
+                        ..
+                    })
+                ) {
+                    self.clear_active_workspace_caches(cx);
+                }
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
             }
         }
     }
@@ -2383,6 +2513,10 @@ impl LoginApp {
                 this.sidebar_loading = false;
                 match result {
                     Ok(workspace) => {
+                        if let Some(active_id) = request_server_id.as_ref() {
+                            let loaded_fx = this.server_runtime.on_workspace_loaded(active_id);
+                            this.apply_runtime_effects(loaded_fx, None, cx);
+                        }
                         this.teams = workspace.teams;
                         this.active_team_id = workspace.active_team_id;
                         this.preferences = workspace.preferences;
@@ -2473,6 +2607,10 @@ impl LoginApp {
                     }
                     Err(err) => {
                         this.sidebar_error = Some(err.to_string().into());
+                        if let Some(active_id) = request_server_id.as_ref() {
+                            let fx = this.server_runtime.on_workspace_load_failed(active_id, err);
+                            this.apply_runtime_effects(fx, None, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -7938,7 +8076,16 @@ impl Render for LoginApp {
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
+                } else if let Some(conn_err) = self.server_runtime.connection_error_active_view() {
+                    this.child(servers::render_connection_error_view(self, &conn_err, cx))
+                } else if let Some(loading) = self.server_runtime.loading_active_view() {
+                    this.child(servers::render_loading_screen(self, &loading, cx))
                 } else {
+                    let this = if let Some(banner) = self.server_runtime.connection_retry_banner() {
+                        this.child(servers::render_connection_retry_banner(self, &banner, cx))
+                    } else {
+                        this
+                    };
                     match &self.session {
                         Some(session) => {
                             let session = session.clone();
