@@ -2,6 +2,7 @@ mod account;
 mod chat;
 mod composer;
 mod custom_status;
+mod desktop;
 mod icons;
 mod keywords;
 mod links;
@@ -106,6 +107,7 @@ impl ServerWorkspaceCache {
 }
 
 pub(crate) struct LoginApp {
+    pub(crate) desktop: desktop::DesktopLifecycle,
     server_input: Entity<InputState>,
     login_id_input: Entity<InputState>,
     password_input: Entity<InputState>,
@@ -209,14 +211,21 @@ pub(crate) struct LoginApp {
 }
 
 impl LoginApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        desktop: desktop::DesktopLifecycle,
+    ) -> Self {
+        let config_path = desktop.config_path();
+        let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
         let mut app = Self::new_with_runtime(
             window,
             cx,
+            desktop,
             mattermost::MattermostClient::new(),
             servers::ServerRuntime::empty(
-                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
-                Box::new(servers::KeyringCredentialStore),
+                servers::RuntimeConfig::with_path(config_path),
+                Box::new(cred_store),
             ),
         );
         app.restore_saved_session(window, cx);
@@ -226,6 +235,7 @@ impl LoginApp {
     fn new_with_runtime(
         window: &mut Window,
         cx: &mut Context<Self>,
+        desktop: desktop::DesktopLifecycle,
         http_client: mattermost::MattermostClient,
         server_runtime: servers::ServerRuntime,
     ) -> Self {
@@ -490,6 +500,7 @@ impl LoginApp {
         });
 
         let app = Self {
+            desktop,
             server_input,
             login_id_input,
             password_input,
@@ -2554,7 +2565,8 @@ impl LoginApp {
     }
 
     fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config_path = servers::default_config_path().ok();
+        let config_path = self.desktop.config_path();
+        let credential_scope = self.desktop.credential_scope();
         let entity = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -2563,7 +2575,7 @@ impl LoginApp {
                     .spawn(async move {
                         servers::ServerRuntime::open(
                             servers::RuntimeConfig::with_path(config_path),
-                            Box::new(servers::KeyringCredentialStore),
+                            Box::new(servers::KeyringCredentialStore::new(credential_scope)),
                         )
                     })
                     .await;
@@ -10391,7 +10403,32 @@ impl Render for LoginApp {
 }
 
 fn main() {
-    application().with_assets(assets::AllAssets).run(|cx| {
+    let cli = match desktop::parse_cli_args(std::env::args_os()) {
+        desktop::CliOutcome::Run(cli) => cli,
+        desktop::CliOutcome::Exit { output, code } => {
+            if code == 0 {
+                print!("{output}");
+            } else {
+                eprint!("{output}");
+            }
+            std::process::exit(code);
+        }
+    };
+
+    let data_dir = match desktop::DataDir::resolve(cli.data_dir.as_deref()) {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            eprintln!("Warning: failed to resolve data directory: {err}");
+            None
+        }
+    };
+    let (desktop_lifecycle, desktop_warning) =
+        desktop::DesktopLifecycle::load_or_default(data_dir, &cli);
+    if let Some(warning) = desktop_warning {
+        eprintln!("Warning: failed to load desktop settings: {warning}");
+    }
+
+    application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
 
         let bounds = Bounds::centered(
@@ -10399,13 +10436,14 @@ fn main() {
             size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
             cx,
         );
+        let desktop_lifecycle = desktop_lifecycle.clone();
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..TitleBar::window_options()
             },
             cx,
-            |window, cx| cx.new(|cx| LoginApp::new(window, cx)),
+            |window, cx| cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle)),
         )
         .detach_and_log_err(cx);
     });
@@ -10818,7 +10856,13 @@ mod tests {
         let mut app_entity: Option<Entity<LoginApp>> = None;
         let window_handle = cx.add_window(|window, cx| {
             let entity = cx.new(|cx| {
-                let mut app = LoginApp::new_with_runtime(window, cx, client, runtime);
+                let mut app = LoginApp::new_with_runtime(
+                    window,
+                    cx,
+                    crate::desktop::DesktopLifecycle::empty(None),
+                    client,
+                    runtime,
+                );
                 app.is_restoring_session = false;
                 let session = LoginSuccess {
                     user: mattermost::MattermostUser {
