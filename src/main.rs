@@ -10009,12 +10009,12 @@ impl LoginApp {
             .map(|(_, id)| id.to_string())
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let main_for_close = cx.entity().downgrade();
-
-        TitleBar::new()
-            .on_close_window(move |_, window, cx| {
-                let should_close = main_for_close
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main_for_close_left = cx.entity().downgrade();
+        let main_for_close_right = cx.entity().downgrade();
+        let close_action = |weak: WeakEntity<Self>| {
+            move |window: &mut Window, cx: &mut App| {
+                let should_close = weak
                     .update(cx, |this, cx| {
                         this.request_main_window_close(Some(window), cx)
                     })
@@ -10022,19 +10022,44 @@ impl LoginApp {
                 if should_close {
                     window.remove_window();
                 }
-            })
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .h_full()
-                    .items_center()
-                    .child(servers::render_server_switcher_button(self, cx))
-                    .when(self.session.is_some(), |this| {
-                        this.child(servers::render_tab_bar(self, cx))
-                    }),
-            )
+            }
+        };
+
+        TitleBar::new().window_controls(false).child(
+            div()
+                .h_flex()
+                .w_full()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .child(icons::render_window_controls(
+                            icons::WindowControlSide::Left,
+                            "main-win-ctrl-left",
+                            window,
+                            cx,
+                            close_action(main_for_close_left),
+                        ))
+                        .child(servers::render_server_switcher_button(self, cx))
+                        .when(self.session.is_some(), |this| {
+                            this.child(servers::render_tab_bar(self, cx))
+                        }),
+                )
+                .child(icons::render_window_controls(
+                    icons::WindowControlSide::Right,
+                    "main-win-ctrl-right",
+                    window,
+                    cx,
+                    close_action(main_for_close_right),
+                )),
+        )
     }
 
     fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10587,7 +10612,7 @@ impl Render for LoginApp {
                     }
                 }
             }))
-            .child(zoom::fixed_rem_size(self.render_title_bar(cx)))
+            .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))

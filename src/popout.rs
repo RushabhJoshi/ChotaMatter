@@ -20,7 +20,7 @@ use crate::chat::{
 use crate::close_lifecycle;
 use crate::composer::ComposerDraft;
 use crate::desktop_settings;
-use crate::icons::{icon, render_avatar_image};
+use crate::icons::{WindowControlSide, icon, icon_px, render_avatar_image, render_window_controls};
 use crate::links;
 use crate::mattermost::{
     ChannelPostsQuery, CreatePostRequest, Post, PostSearchRequest, Preference,
@@ -1423,64 +1423,89 @@ impl PopoutWindowApp {
         });
     }
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let hover_bg = cx.theme().secondary_hover;
-        let self_for_close = cx.entity().downgrade();
+        let self_for_close_left = cx.entity().downgrade();
+        let self_for_close_right = cx.entity().downgrade();
 
-        TitleBar::new()
-            .on_close_window(move |_, window, cx| {
-                let _ = self_for_close.update(cx, |this, cx| {
-                    this.close_this_window(window, cx);
-                });
-            })
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .h_full()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Label::new(self.title.clone())
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(fg)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("popout-menu-btn")
-                            .flex()
-                            .flex_shrink_0()
-                            .w(TITLE_BAR_HEIGHT)
-                            .h_full()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.menu_open = !this.menu_open;
-                                cx.notify();
-                            }))
-                            .child(icon(AssetIconName::Ellipsis, 15., muted, cx)),
-                    ),
-            )
+        TitleBar::new().window_controls(false).child(
+            div()
+                .h_flex()
+                .w_full()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_center()
+                        .gap_2()
+                        .child(render_window_controls(
+                            WindowControlSide::Left,
+                            "popout-win-ctrl-left",
+                            window,
+                            cx,
+                            move |window, cx| {
+                                let _ = self_for_close_left.update(cx, |this, cx| {
+                                    this.close_this_window(window, cx);
+                                });
+                            },
+                        ))
+                        .child(
+                            Label::new(self.title.clone())
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(fg)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .flex_shrink_0()
+                        .h_full()
+                        .items_center()
+                        .child(
+                            div()
+                                .id("popout-menu-btn")
+                                .flex()
+                                .flex_shrink_0()
+                                .w(TITLE_BAR_HEIGHT)
+                                .h_full()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu_open = !this.menu_open;
+                                    cx.notify();
+                                }))
+                                .child(icon_px(AssetIconName::Ellipsis, 15., muted, cx)),
+                        )
+                        .child(render_window_controls(
+                            WindowControlSide::Right,
+                            "popout-win-ctrl-right",
+                            window,
+                            cx,
+                            move |window, cx| {
+                                let _ = self_for_close_right.update(cx, |this, cx| {
+                                    this.close_this_window(window, cx);
+                                });
+                            },
+                        )),
+                ),
+        )
     }
 
     fn render_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2649,7 +2674,7 @@ impl Render for PopoutWindowApp {
                     this.close_this_window(window, cx);
                 }
             }))
-            .child(zoom::fixed_rem_size(self.render_title_bar(cx)))
+            .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
             .map(|this| match self.target {
                 PopoutTarget::Channel { .. } => this.child(self.render_channel_body(cx)),
                 PopoutTarget::Thread { .. } => this.child(self.render_thread_body(cx)),

@@ -1,11 +1,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::{AllAssets, IconName as AssetIconName};
+use gpui_kit::component::{ActiveTheme as _, TITLE_BAR_HEIGHT};
 use gpui_kit::{
-    AnyElement, App, AssetSource as _, Hsla, Image, IntoElement as _, ObjectFit,
-    ParentElement as _, RenderImage, Rgba, Styled as _, StyledImage as _, SvgRenderer, div, img,
+    AnyElement, App, AssetSource as _, Decorations, Hsla, Image, InteractiveElement as _,
+    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, RenderImage, Rgba,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, SvgRenderer, Window,
+    WindowButton, WindowButtonLayout, WindowControlArea, div, img, px,
 };
 
 use crate::zoom::rem;
@@ -34,7 +38,12 @@ pub(crate) fn tint_svg_xml(svg_xml: &str, color: Rgba, filled: bool) -> String {
         channel_u8(color.g),
         channel_u8(color.b)
     );
-    let mut out = svg_xml.replace("currentColor", &hex);
+    let mut out = svg_xml
+        .replace("currentColor", &hex)
+        .replace(r##"fill="#000000""##, &format!(r#"fill="{hex}""#))
+        .replace(r##"fill="#000""##, &format!(r#"fill="{hex}""#))
+        .replace(r##"stroke="#000000""##, &format!(r#"stroke="{hex}""#))
+        .replace(r##"stroke="#000""##, &format!(r#"stroke="{hex}""#));
     if filled {
         out = out.replace("fill=\"none\"", &format!("fill=\"{hex}\""));
     }
@@ -90,6 +99,186 @@ pub fn icon_filled(
             .into_any_element(),
         None => div().size(rem(size_px)).flex_shrink_0().into_any_element(),
     }
+}
+
+pub fn icon_px(name: AssetIconName, size_px: f32, color: impl Into<Hsla>, cx: &App) -> AnyElement {
+    let renderer = cx.svg_renderer();
+    match render_icon_image(name, color.into(), false, &renderer) {
+        Some(image) => img(image)
+            .size(px(size_px))
+            .object_fit(ObjectFit::Contain)
+            .flex_shrink_0()
+            .into_any_element(),
+        None => div().size(px(size_px)).flex_shrink_0().into_any_element(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowControlSide {
+    Left,
+    Right,
+}
+
+fn window_control_asset(button: WindowButton, is_maximized: bool) -> AssetIconName {
+    match button {
+        WindowButton::Minimize => AssetIconName::WindowMinimize,
+        WindowButton::Maximize if is_maximized => AssetIconName::WindowRestore,
+        WindowButton::Maximize => AssetIconName::WindowMaximize,
+        WindowButton::Close => AssetIconName::WindowClose,
+    }
+}
+
+fn window_control_area(button: WindowButton) -> WindowControlArea {
+    match button {
+        WindowButton::Minimize => WindowControlArea::Min,
+        WindowButton::Maximize => WindowControlArea::Max,
+        WindowButton::Close => WindowControlArea::Close,
+    }
+}
+
+/// Renders rasterized OS-aware window controls for the fixed-`px` title bar.
+///
+/// `gpui_component::TitleBar`'s built-in `WindowControls` draws `gpui::svg()`
+/// icons directly, which render as solid black boxes on `gpui-fast 0.1.23`
+/// Linux and do not re-tint `window-*.svg`'s hardcoded `fill="#000000"`.
+pub fn render_window_controls(
+    side: WindowControlSide,
+    id_prefix: &'static str,
+    window: &Window,
+    cx: &App,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
+        let _ = (side, id_prefix, window, cx, on_close);
+        return div().into_any_element();
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_buttons = {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            let _ = (side, id_prefix, cx, on_close);
+            return div().into_any_element();
+        }
+        let layout = cx
+            .button_layout()
+            .unwrap_or_else(WindowButtonLayout::linux_default);
+        match side {
+            WindowControlSide::Left => layout.left,
+            WindowControlSide::Right => layout.right,
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let raw_buttons = {
+        let _ = Decorations::Client {
+            corner_radii: Default::default(),
+        };
+        let _ = WindowButtonLayout::linux_default;
+        match side {
+            WindowControlSide::Left => {
+                let _ = (id_prefix, window, cx, on_close);
+                return div().into_any_element();
+            }
+            WindowControlSide::Right => [
+                Some(WindowButton::Minimize),
+                Some(WindowButton::Maximize),
+                Some(WindowButton::Close),
+            ],
+        }
+    };
+
+    let supported = window.window_controls();
+    let buttons: Vec<WindowButton> = raw_buttons
+        .into_iter()
+        .flatten()
+        .filter(|button| match button {
+            WindowButton::Minimize => supported.minimize,
+            WindowButton::Maximize => supported.maximize,
+            WindowButton::Close => true,
+        })
+        .collect();
+
+    if buttons.is_empty() {
+        let _ = on_close;
+        return div().into_any_element();
+    }
+
+    let is_windows = cfg!(target_os = "windows");
+    let is_linux = cfg!(target_os = "linux");
+    let is_maximized = window.is_maximized();
+    let fg = cx.theme().foreground;
+    let secondary_hover = cx.theme().secondary_hover;
+    let secondary_active = cx.theme().secondary_active;
+    let close_hover = if cx.theme().is_dark() {
+        cx.theme().danger
+    } else {
+        cx.theme().danger.opacity(0.18)
+    };
+    let close_active = if cx.theme().is_dark() {
+        cx.theme().danger_active
+    } else {
+        cx.theme().danger.opacity(0.28)
+    };
+    let on_close = Rc::new(on_close);
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .h_full()
+        .items_center();
+    for (ix, button) in buttons.into_iter().enumerate() {
+        let asset_name = window_control_asset(button, is_maximized);
+        let is_close = matches!(button, WindowButton::Close);
+        let hover_bg = if is_close {
+            close_hover
+        } else {
+            secondary_hover
+        };
+        let active_bg = if is_close {
+            close_active
+        } else {
+            secondary_active
+        };
+        let on_close = on_close.clone();
+
+        let mut btn = div()
+            .id((id_prefix, ix))
+            .flex()
+            .flex_shrink_0()
+            .w(TITLE_BAR_HEIGHT)
+            .h_full()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .active(move |style| style.bg(active_bg))
+            .child(icon_px(asset_name, 12., fg, cx));
+
+        if is_windows {
+            btn = btn.window_control_area(window_control_area(button));
+        }
+
+        if is_linux {
+            btn = btn
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    match button {
+                        WindowButton::Minimize => window.minimize_window(),
+                        WindowButton::Maximize => window.zoom_window(),
+                        WindowButton::Close => on_close(window, cx),
+                    }
+                });
+        }
+
+        row = row.child(btn);
+    }
+
+    row.into_any_element()
 }
 
 pub(crate) fn render_avatar_image(image: Arc<Image>) -> AnyElement {
@@ -166,6 +355,56 @@ mod tests {
             assert!(
                 bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
                 "{name:?} must contain opaque stroke pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn tint_svg_xml_replaces_hardcoded_black_fills() {
+        let sample = r##"<svg width="24" height="24"><g fill="#000000"><path d="M0 0"/></g><g fill="#000"><path d="M1 1"/></g></svg>"##;
+        let tinted = tint_svg_xml(
+            sample,
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            },
+            false,
+        );
+        assert!(!tinted.contains(r##"fill="#000000""##));
+        assert!(!tinted.contains(r##"fill="#000""##));
+        assert_eq!(tinted.matches(r##"fill="#ffffff""##).count(), 2);
+    }
+
+    #[test]
+    fn rasterized_window_control_icons_have_transparent_corners_and_tinted_pixels() {
+        let renderer = SvgRenderer::new(Arc::new(AllAssets));
+        let icons = [
+            AssetIconName::WindowMinimize,
+            AssetIconName::WindowMaximize,
+            AssetIconName::WindowRestore,
+            AssetIconName::WindowClose,
+        ];
+        for name in icons {
+            let image = render_icon_image(name, rgb(0xffffff).into(), false, &renderer)
+                .unwrap_or_else(|| panic!("{name:?} should rasterize"));
+            let bytes = image.as_bytes(0).expect("frame 0 bytes");
+            assert!(bytes.len() >= 4, "{name:?} frame 0 should be non-empty");
+            assert_eq!(bytes[3], 0, "{name:?} corner pixel must be transparent");
+            let opaque: Vec<&[u8]> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .map(|px| px.as_slice())
+                .collect();
+            assert!(!opaque.is_empty(), "{name:?} must contain opaque pixels");
+            assert!(
+                opaque
+                    .iter()
+                    .any(|px| px[0] > 200 && px[1] > 200 && px[2] > 200),
+                "{name:?} opaque pixels should be tinted bright when requested white"
             );
         }
     }
