@@ -5,6 +5,7 @@ mod close_lifecycle;
 mod composer;
 mod custom_status;
 mod desktop;
+mod desktop_settings;
 mod icons;
 mod keywords;
 mod links;
@@ -211,6 +212,7 @@ pub(crate) struct LoginApp {
     main_window_handle: AnyWindowHandle,
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
     pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
+    pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
@@ -665,6 +667,7 @@ impl LoginApp {
                 )
             },
             close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
+            desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
             closing_all_popouts: false,
@@ -10250,6 +10253,32 @@ impl Render for LoginApp {
                     this.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
                     return;
                 }
+                if this.desktop_settings_modal.is_open {
+                    if ks.key == "escape"
+                        || desktop_settings::is_desktop_settings_shortcut(
+                            &ks.key,
+                            ks.modifiers.control,
+                            ks.modifiers.shift,
+                            ks.modifiers.alt,
+                            ks.modifiers.platform,
+                            cfg!(target_os = "macos"),
+                        )
+                    {
+                        this.close_desktop_settings(cx);
+                    }
+                    return;
+                }
+                if desktop_settings::is_desktop_settings_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    this.open_desktop_settings(cx);
+                    return;
+                }
                 if this.server_confirm_action.is_some() {
                     if ks.key == "escape" {
                         this.close_server_confirm_modal(cx);
@@ -10646,6 +10675,9 @@ impl Render for LoginApp {
             })
             .when_some(self.server_confirm_action.as_ref(), |this, action| {
                 this.child(servers::render_server_confirm_modal(self, action, cx))
+            })
+            .when(self.desktop_settings_modal.is_open, |this| {
+                this.child(desktop_settings::render_desktop_settings_modal(self, cx))
             })
             .when_some(self.close_lifecycle.dialog().copied(), |this, dialog| {
                 this.child(close_lifecycle::render_close_dialog_modal(&dialog, cx))
