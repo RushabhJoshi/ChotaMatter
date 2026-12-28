@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use clap::{ArgAction, Parser, error::ErrorKind};
+use gpui_kit::WindowDecorations;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::servers::{
@@ -426,6 +427,7 @@ impl DesktopSettings {
 pub struct DesktopLifecycle {
     data_dir: Option<DataDir>,
     settings: DesktopSettings,
+    startup_use_native_title_bar: bool,
     disable_dev_mode: bool,
     cli_fullscreen: bool,
     pending_deep_link: Option<String>,
@@ -437,9 +439,11 @@ impl DesktopLifecycle {
             Some(dir) => load_desktop_settings(&dir.config_path())?,
             None => DesktopSettings::default(),
         };
+        let startup_use_native_title_bar = settings.use_native_title_bar;
         Ok(Self {
             data_dir,
             settings,
+            startup_use_native_title_bar,
             disable_dev_mode: cli.disable_dev_mode,
             cli_fullscreen: cli.fullscreen,
             pending_deep_link: cli.deep_link_url.clone(),
@@ -453,6 +457,7 @@ impl DesktopLifecycle {
                 let lifecycle = Self {
                     data_dir,
                     settings: DesktopSettings::default(),
+                    startup_use_native_title_bar: false,
                     disable_dev_mode: cli.disable_dev_mode,
                     cli_fullscreen: cli.fullscreen,
                     pending_deep_link: cli.deep_link_url.clone(),
@@ -467,10 +472,39 @@ impl DesktopLifecycle {
         Self {
             data_dir,
             settings: DesktopSettings::default(),
+            startup_use_native_title_bar: false,
             disable_dev_mode: false,
             cli_fullscreen: false,
             pending_deep_link: None,
         }
+    }
+
+    pub fn window_decorations_for_linux(use_native_title_bar: bool) -> WindowDecorations {
+        if use_native_title_bar {
+            WindowDecorations::Server
+        } else {
+            WindowDecorations::Client
+        }
+    }
+
+    pub fn window_decorations(&self) -> Option<WindowDecorations> {
+        if cfg!(target_os = "linux") {
+            Some(Self::window_decorations_for_linux(
+                self.startup_use_native_title_bar,
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn startup_use_native_title_bar(&self) -> bool {
+        self.startup_use_native_title_bar
+    }
+
+    #[allow(dead_code)]
+    pub fn requires_restart_for_title_bar(&self) -> bool {
+        self.settings.use_native_title_bar != self.startup_use_native_title_bar
     }
 
     #[allow(dead_code)]
@@ -828,6 +862,78 @@ mod tests {
         assert_eq!(low.zoom_factor, 0.5);
         assert_eq!(clamp_zoom_factor(f64::NAN), 1.0);
         assert_eq!(clamp_zoom_factor(f64::INFINITY), 1.0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_window_decorations_and_title_bar_restart_tracking() {
+        assert_eq!(
+            DesktopLifecycle::window_decorations_for_linux(false),
+            WindowDecorations::Client
+        );
+        assert_eq!(
+            DesktopLifecycle::window_decorations_for_linux(true),
+            WindowDecorations::Server
+        );
+
+        let root = temp_dir("title-bar-restart");
+        let cfg_path = root.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"version": 4, "use_native_title_bar": false}"#,
+        )
+        .expect("write config");
+
+        let mut lifecycle =
+            DesktopLifecycle::load(Some(DataDir::from_custom(&root)), &CliArgs::default())
+                .expect("load lifecycle");
+        assert!(!lifecycle.startup_use_native_title_bar());
+        assert!(!lifecycle.requires_restart_for_title_bar());
+        let expected_startup = if cfg!(target_os = "linux") {
+            Some(WindowDecorations::Client)
+        } else {
+            None
+        };
+        assert_eq!(lifecycle.window_decorations(), expected_startup);
+
+        let mut next = lifecycle.settings().clone();
+        next.use_native_title_bar = true;
+        lifecycle.update_settings(next.clone());
+        assert!(lifecycle.requires_restart_for_title_bar());
+        assert_eq!(
+            lifecycle.window_decorations(),
+            expected_startup,
+            "new windows opened before restart must keep startup decoration mode"
+        );
+
+        // Reverting back to the startup value clears restart-required state.
+        next.use_native_title_bar = false;
+        lifecycle.update_settings(next.clone());
+        assert!(!lifecycle.requires_restart_for_title_bar());
+
+        // Persist true and reload: startup snapshot flips to true.
+        next.use_native_title_bar = true;
+        lifecycle.update_settings(next);
+        lifecycle.save_settings().expect("save settings");
+
+        let mut reloaded =
+            DesktopLifecycle::load(Some(DataDir::from_custom(&root)), &CliArgs::default())
+                .expect("reload lifecycle");
+        assert!(reloaded.startup_use_native_title_bar());
+        assert!(!reloaded.requires_restart_for_title_bar());
+        let expected_reloaded = if cfg!(target_os = "linux") {
+            Some(WindowDecorations::Server)
+        } else {
+            None
+        };
+        assert_eq!(reloaded.window_decorations(), expected_reloaded);
+
+        let mut revert = reloaded.settings().clone();
+        revert.use_native_title_bar = false;
+        reloaded.update_settings(revert);
+        assert!(reloaded.requires_restart_for_title_bar());
+        assert_eq!(reloaded.window_decorations(), expected_reloaded);
 
         let _ = std::fs::remove_dir_all(&root);
     }
