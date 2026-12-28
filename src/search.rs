@@ -17,6 +17,7 @@ use crate::icons::{icon, render_avatar_image};
 use crate::mattermost::{
     Channel, LoginSuccess, MattermostUser, Post, get_user_id_from_channel_name,
 };
+use crate::zoom::rem;
 
 pub const SEARCH_PAGE_SIZE: usize = 20;
 const MAX_RECENT_QUERIES: usize = 6;
@@ -1128,7 +1129,7 @@ fn render_autocomplete_dropdown(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1182,7 +1183,7 @@ fn render_autocomplete_dropdown(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1254,7 +1255,7 @@ fn render_autocomplete_dropdown(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .rounded(px(5.))
+                        .rounded(rem(5.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1348,7 +1349,7 @@ fn render_search_help(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoEl
                                     .py_1p5()
                                     .items_center()
                                     .gap_2()
-                                    .rounded(px(6.))
+                                    .rounded(rem(6.))
                                     .cursor_pointer()
                                     .bg(cx.theme().secondary)
                                     .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -1396,7 +1397,7 @@ fn render_search_help(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoEl
                             div()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(px(4.))
+                                .rounded(rem(4.))
                                 .bg(cx.theme().background)
                                 .border_1()
                                 .border_color(cx.theme().border)
@@ -1510,7 +1511,7 @@ fn render_search_result_card(
                                 .gap_1()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(px(4.))
+                                .rounded(rem(4.))
                                 .bg(cx.theme().secondary)
                                 .child(icon(
                                     if is_private {
@@ -1559,7 +1560,7 @@ fn render_search_result_card(
                         .child(
                             div()
                                 .flex()
-                                .size(px(22.))
+                                .size(rem(22.))
                                 .rounded_full()
                                 .bg(cx.theme().primary)
                                 .items_center()
@@ -1600,8 +1601,8 @@ fn render_search_result_card(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(24.))
-                                .rounded(px(4.))
+                                .size(rem(24.))
+                                .rounded(rem(4.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .tooltip(move |window, cx| {
@@ -1696,7 +1697,7 @@ fn render_search_result_card(
                                     .gap_1()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded(px(4.))
+                                    .rounded(rem(4.))
                                     .bg(cx.theme().secondary)
                                     .child(icon(
                                         AssetIconName::CornerDownRight,
@@ -1719,7 +1720,7 @@ fn render_search_result_card(
                                     .gap_1()
                                     .px_1p5()
                                     .py_0p5()
-                                    .rounded(px(4.))
+                                    .rounded(rem(4.))
                                     .bg(cx.theme().secondary)
                                     .child(icon(
                                         AssetIconName::FileText,
@@ -1753,8 +1754,8 @@ fn render_top_nav_rhs_toggle_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.))
-        .rounded(px(6.))
+        .size(rem(26.))
+        .rounded(rem(6.))
         .cursor_pointer()
         .when(active, |s| s.bg(cx.theme().accent))
         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -1795,7 +1796,7 @@ pub fn render_top_nav_bar(
     div()
         .h_flex()
         .w_full()
-        .h(px(44.))
+        .h(rem(44.))
         .px_3()
         .items_center()
         .justify_between()
@@ -1807,7 +1808,7 @@ pub fn render_top_nav_bar(
         .child(
             div()
                 .h_flex()
-                .w(px(220.))
+                .w(rem(220.))
                 .items_center()
                 .gap_2()
                 .min_w_0()
@@ -1818,7 +1819,7 @@ pub fn render_top_nav_bar(
                         .gap_1p5()
                         .px_2()
                         .py_1()
-                        .rounded(px(6.))
+                        .rounded(rem(6.))
                         .bg(cx.theme().background)
                         .border_1()
                         .border_color(cx.theme().border)
@@ -1840,13 +1841,13 @@ pub fn render_top_nav_bar(
             div()
                 .id("topnav-search-box")
                 .h_flex()
-                .w(px(480.))
-                .max_w(px(540.))
+                .w(rem(480.))
+                .max_w(rem(540.))
                 .items_center()
                 .gap_1p5()
                 .px_2()
                 .py_0p5()
-                .rounded(px(8.))
+                .rounded(rem(8.))
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(if app.search.dropdown_open {
@@ -1879,8 +1880,8 @@ pub fn render_top_nav_bar(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(22.))
-                            .rounded(px(4.))
+                            .size(rem(22.))
+                            .rounded(rem(4.))
                             .cursor_pointer()
                             .hover(|s| s.bg(cx.theme().secondary_hover))
                             .child(icon(AssetIconName::X, 12., cx.theme().muted_foreground, cx))
@@ -1895,7 +1896,7 @@ pub fn render_top_nav_bar(
                         .id("topnav-search-or-toggle")
                         .px_1p5()
                         .py_0p5()
-                        .rounded(px(4.))
+                        .rounded(rem(4.))
                         .border_1()
                         .border_color(if app.search.is_or_search {
                             cx.theme().primary
@@ -1932,7 +1933,7 @@ pub fn render_top_nav_bar(
         .child(
             div()
                 .h_flex()
-                .min_w(px(220.))
+                .min_w(rem(220.))
                 .items_center()
                 .justify_end()
                 .gap_2()
@@ -1970,8 +1971,8 @@ pub fn render_top_nav_bar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(26.))
-                        .rounded(px(6.))
+                        .size(rem(26.))
+                        .rounded(rem(6.))
                         .cursor_pointer()
                         .when(app.user_settings_modal.is_some(), |s| {
                             s.bg(cx.theme().accent)
@@ -2031,13 +2032,14 @@ pub fn render_search_popover(
                 .v_flex()
                 .w_full()
                 .items_center()
-                .pt(TITLE_BAR_HEIGHT + px(42.))
+                .pt(TITLE_BAR_HEIGHT)
+                .child(div().h(rem(42.)).flex_shrink_0())
                 .child(
                     div()
                         .id("search-popover-card")
                         .v_flex()
-                        .w(px(520.))
-                        .max_h(px(460.))
+                        .w(rem(520.))
+                        .max_h(rem(460.))
                         .p_3()
                         .gap_2p5()
                         .rounded(cx.theme().radius_lg)
@@ -2062,7 +2064,7 @@ pub fn render_search_popover(
                                                 .id(("popover-mod-chip", idx))
                                                 .px_1p5()
                                                 .py_0p5()
-                                                .rounded(px(4.))
+                                                .rounded(rem(4.))
                                                 .bg(cx.theme().secondary)
                                                 .border_1()
                                                 .border_color(cx.theme().border)
@@ -2103,7 +2105,7 @@ pub fn render_search_popover(
                                         .gap_1()
                                         .px_2()
                                         .py_0p5()
-                                        .rounded(px(12.))
+                                        .rounded(rem(12.))
                                         .bg(cx.theme().primary)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -2169,7 +2171,7 @@ pub fn render_search_panel(
 
     div()
         .v_flex()
-        .w(px(390.))
+        .w(rem(390.))
         .h_full()
         .flex_shrink_0()
         .bg(cx.theme().background)
@@ -2179,7 +2181,7 @@ pub fn render_search_panel(
             div()
                 .h_flex()
                 .w_full()
-                .h(px(56.))
+                .h(rem(56.))
                 .px_4()
                 .items_center()
                 .justify_between()
@@ -2248,8 +2250,8 @@ pub fn render_search_panel(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(28.))
-                                .rounded(px(6.))
+                                .size(rem(28.))
+                                .rounded(rem(6.))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary_hover))
                                 .child(icon(
@@ -2302,7 +2304,7 @@ pub fn render_search_panel(
                                                 .gap_1()
                                                 .px_2()
                                                 .py_0p5()
-                                                .rounded(px(12.))
+                                                .rounded(rem(12.))
                                                 .bg(cx.theme().primary)
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(

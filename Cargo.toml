@@ -7,6 +7,7 @@ edition = "2024"
 auto-launch = "0.6"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage"] }
 gpui-kit = { version = "1.0.0", features = ["gpui-fast"] }
+interprocess = "2"
 jiff = "1.1.1"
 keyring = "4.2.0"
 notify-rust = "4.19.0"

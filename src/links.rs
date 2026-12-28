@@ -7,6 +7,7 @@ use gpui_kit::*;
 
 use crate::LoginApp;
 use crate::servers::is_safe_browser_url;
+use crate::zoom::rem;
 
 pub const URL_PREVIEW_HEIGHT: f32 = 20.0;
 pub const URL_PREVIEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -453,12 +454,12 @@ pub fn render_url_preview_overlay(url: &str, cx: &App) -> AnyElement {
         .absolute()
         .bottom_0()
         .left_0()
-        .h(px(URL_PREVIEW_HEIGHT))
+        .h(rem(URL_PREVIEW_HEIGHT))
         .max_w(relative(0.6))
         .px_2()
         .flex()
         .items_center()
-        .rounded_tr(px(4.))
+        .rounded_tr(rem(4.))
         .border_t_1()
         .border_r_1()
         .border_color(cx.theme().border)

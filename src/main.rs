@@ -16,10 +16,12 @@ mod search;
 mod servers;
 mod settings;
 mod sidebar;
+mod single_instance;
 mod sound;
 mod wake_channel;
 mod websocket;
 mod window_bounds;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -221,6 +223,7 @@ impl LoginApp {
         cx: &mut Context<Self>,
         desktop: desktop::DesktopLifecycle,
         bounds_tracker: window_bounds::MainWindowBoundsTracker,
+        single_instance_rx: Option<wake_channel::Receiver<single_instance::InstanceMessage>>,
     ) -> Self {
         let config_path = desktop.config_path();
         let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
@@ -235,6 +238,33 @@ impl LoginApp {
             ),
         );
         app.bounds_tracker = bounds_tracker;
+        if let Some(rx) = single_instance_rx {
+            let window_handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                while let Some(batch) = rx.recv_batch().await {
+                    for message in batch {
+                        let entity = this.clone();
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = window_handle.update(cx, |_, window, cx| {
+                                window.activate_window();
+                                let _ = entity.update(cx, |app, cx| {
+                                    if let single_instance::InstanceMessage::OpenDeepLink(url) =
+                                        message
+                                    {
+                                        app.handle_deep_link(&url, Some(window), cx);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        if let Some(url) = app.desktop.take_pending_deep_link() {
+            app.handle_deep_link(&url, Some(window), cx);
+        }
         app.restore_saved_session(window, cx);
         app
     }
@@ -246,6 +276,7 @@ impl LoginApp {
         http_client: mattermost::MattermostClient,
         server_runtime: servers::ServerRuntime,
     ) -> Self {
+        window.set_rem_size(px(desktop.rem_size_px()));
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://mm.indianic.com")
@@ -1274,6 +1305,17 @@ impl LoginApp {
         }
     }
 
+    fn handle_deep_link(
+        &mut self,
+        _url: &str,
+        _window: Option<&mut Window>,
+        _cx: &mut Context<Self>,
+    ) {
+        // Section 3.12 will wire full mattermost:// navigation into the primary tab.
+        #[cfg(debug_assertions)]
+        eprintln!("Debug: received deep link (navigation pending Section 3.12)");
+    }
+
     fn activate_main_window(&self, cx: &mut Context<Self>) {
         let main_win = self.main_window_handle;
         cx.defer(move |cx| {
@@ -1282,6 +1324,50 @@ impl LoginApp {
                 window.activate_window();
             });
         });
+    }
+
+    pub(crate) fn apply_zoom_shortcut(
+        &mut self,
+        shortcut: zoom::ZoomShortcut,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.desktop.apply_zoom_shortcut(shortcut) {
+            return;
+        }
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to persist zoom setting: {err}");
+        }
+        self.sync_zoom_to_all_windows(active_window, active_handle, cx);
+    }
+
+    fn sync_zoom_to_all_windows(
+        &self,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let rem_size = px(self.desktop.rem_size_px());
+        if let Some(window) = active_window {
+            window.set_rem_size(rem_size);
+            window.refresh();
+        }
+        let other_handles: Vec<AnyWindowHandle> = std::iter::once(self.main_window_handle)
+            .chain(self.popout_handles.values().map(|(h, _)| *h))
+            .filter(|h| *h != active_handle)
+            .collect();
+        if !other_handles.is_empty() {
+            cx.defer(move |cx| {
+                for handle in other_handles {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.set_rem_size(rem_size);
+                        window.refresh();
+                    });
+                }
+            });
+        }
+        cx.notify();
     }
 
     fn record_window_bounds_and_schedule_save(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1488,6 +1574,7 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_WIDTH),
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
+                            app_id: Some(single_instance::APP_ID.to_string()),
                             window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
@@ -10151,6 +10238,18 @@ impl Render for LoginApp {
                     }
                     return;
                 }
+                if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    let active_handle = window.window_handle();
+                    this.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+                    return;
+                }
                 if this.server_confirm_action.is_some() {
                     if ks.key == "escape" {
                         this.close_server_confirm_modal(cx);
@@ -10459,7 +10558,7 @@ impl Render for LoginApp {
                     }
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(zoom::fixed_rem_size(self.render_title_bar(cx)))
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
@@ -10626,6 +10725,29 @@ fn main() {
         }
     }
 
+    let mut instance_rx = None;
+    let instance_guard = if let Some(dir) = desktop_lifecycle.data_dir() {
+        let message = single_instance::message_for_deep_link(desktop_lifecycle.pending_deep_link());
+        match single_instance::acquire(dir, message) {
+            Ok(single_instance::AcquireOutcome::Primary { guard, rx }) => {
+                instance_rx = Some(rx);
+                Some(guard)
+            }
+            Ok(single_instance::AcquireOutcome::SecondaryNotified) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to initialize single-instance lock: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
+    let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
+
     let main_window_slot: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let app = application().with_assets(assets::AllAssets);
@@ -10643,6 +10765,14 @@ fn main() {
     let main_window_slot_for_run = std::rc::Rc::clone(&main_window_slot);
     app.run(move |cx| {
         init(cx);
+
+        let guard_for_quit = std::sync::Arc::clone(&guard_for_quit);
+        cx.on_app_quit(move |_| {
+            let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+            drop(guard);
+            async {}
+        })
+        .detach();
 
         let displays = display_rects(cx);
         let saved_bounds = desktop_lifecycle.bounds_info_path().and_then(|path| {
@@ -10712,6 +10842,7 @@ fn main() {
                     px(window_bounds::MIN_WINDOW_WIDTH as f32),
                     px(window_bounds::MIN_WINDOW_HEIGHT as f32),
                 )),
+                app_id: Some(single_instance::APP_ID.to_string()),
                 window_decorations: desktop_lifecycle.window_decorations(),
                 ..TitleBar::window_options()
             },
@@ -10738,7 +10869,7 @@ fn main() {
                         });
                     });
                 }
-                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker))
+                cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx))
             },
         )
         .detach_and_log_err(cx);

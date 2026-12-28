@@ -29,6 +29,7 @@ use crate::search::{
 };
 use crate::servers::{PopoutTarget, ServerId, ViewId, parse_popout_shortcut};
 use crate::websocket::WebSocketEvent;
+use crate::zoom::{self, rem};
 
 const POPOUT_RHS_WIDTH: f32 = 360.0;
 
@@ -81,6 +82,8 @@ impl PopoutWindowApp {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title(&title);
+        let initial_rem_size = main_app.read(cx).desktop.rem_size_px();
+        window.set_rem_size(px(initial_rem_size));
 
         let mut subscriptions = vec![cx.observe(&main_app, |_, _, cx| cx.notify())];
 
@@ -1496,9 +1499,9 @@ impl PopoutWindowApp {
                     .absolute()
                     .top(TITLE_BAR_HEIGHT + px(2.))
                     .right(right_offset)
-                    .w(px(210.))
+                    .w(rem(210.))
                     .py_1()
-                    .rounded(px(8.))
+                    .rounded(rem(8.))
                     .bg(cx.theme().popover)
                     .border_1()
                     .border_color(cx.theme().border)
@@ -1724,7 +1727,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(rem(48.))
                     .px_4()
                     .items_center()
                     .justify_between()
@@ -1917,7 +1920,7 @@ impl PopoutWindowApp {
         };
         div()
             .v_flex()
-            .w(px(POPOUT_RHS_WIDTH))
+            .w(rem(POPOUT_RHS_WIDTH))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -1927,7 +1930,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(48.))
+                    .h(rem(48.))
                     .px_3()
                     .items_center()
                     .justify_between()
@@ -2340,7 +2343,7 @@ impl PopoutWindowApp {
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(44.))
+                    .h(rem(44.))
                     .px_4()
                     .items_center()
                     .justify_between()
@@ -2490,7 +2493,7 @@ fn render_popout_avatar(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(size_px))
+        .size(rem(size_px))
         .rounded_full()
         .overflow_hidden()
         .bg(cx.theme().secondary)
@@ -2566,6 +2569,20 @@ impl Render for PopoutWindowApp {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    let active_handle = window.window_handle();
+                    let _ = this.main_app.update(cx, |app, cx| {
+                        app.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+                    });
+                    return;
+                }
                 if ks.key == "escape" && this.menu_open {
                     this.menu_open = false;
                     cx.notify();
@@ -2584,7 +2601,7 @@ impl Render for PopoutWindowApp {
                     this.close_this_window(window, cx);
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(zoom::fixed_rem_size(self.render_title_bar(cx)))
             .map(|this| match self.target {
                 PopoutTarget::Channel { .. } => this.child(self.render_channel_body(cx)),
                 PopoutTarget::Thread { .. } => this.child(self.render_thread_body(cx)),
