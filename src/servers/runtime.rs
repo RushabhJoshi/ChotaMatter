@@ -14,9 +14,13 @@ use super::config::{
     save_config,
 };
 use super::credentials::CredentialStore;
+use super::popouts::{
+    POPOUT_CREATION_COOLDOWN_MS, PopoutEffect, PopoutSnapshot, PopoutTarget, PopoutWindowState,
+    format_popout_title,
+};
 use super::tabs::{
     TabBarSnapshot, TabContext, TabSnapshot, TabState, ViewId, disambiguate_tab_title,
-    format_view_limit_message,
+    format_view_limit_message, generate_view_id,
 };
 use super::validation::{
     ProbeError, ServerRemoteInfo, derive_server_name_from_url, find_duplicate_url,
@@ -114,6 +118,7 @@ pub enum RuntimeError {
     UnknownServer(ServerId),
     UnknownView(ViewId),
     ViewLimitReached { limit: usize },
+    PopoutCooldownActive { remaining_ms: u64 },
     ConfigIo(String),
     CredentialStore(String),
     InvalidOperation(String),
@@ -125,6 +130,12 @@ impl std::fmt::Display for RuntimeError {
             Self::UnknownServer(id) => write!(f, "Unknown server id: {id}"),
             Self::UnknownView(id) => write!(f, "Unknown view id: {id}"),
             Self::ViewLimitReached { limit } => f.write_str(&format_view_limit_message(*limit)),
+            Self::PopoutCooldownActive { remaining_ms } => {
+                write!(
+                    f,
+                    "Please wait {remaining_ms}ms before opening another window."
+                )
+            }
             Self::ConfigIo(msg) | Self::CredentialStore(msg) | Self::InvalidOperation(msg) => {
                 f.write_str(msg)
             }
@@ -448,6 +459,7 @@ pub struct RuntimeEffects {
     pub notifications: Vec<BackgroundNotification>,
     pub visible_ws_events: Vec<VisibleWsEvent>,
     pub evict_caches: Vec<ServerId>,
+    pub popouts: Vec<PopoutEffect>,
     pub shell: Vec<ShellSignal>,
     pub warnings: Vec<String>,
 }
@@ -462,6 +474,7 @@ impl RuntimeEffects {
             && self.notifications.is_empty()
             && self.visible_ws_events.is_empty()
             && self.evict_caches.is_empty()
+            && self.popouts.is_empty()
             && self.shell.is_empty()
             && self.warnings.is_empty()
     }
@@ -568,6 +581,8 @@ pub struct ServerRuntime {
     last_active_server: usize,
     view_limit: usize,
     views: HashMap<ViewId, TabState>,
+    popouts: HashMap<ViewId, PopoutWindowState>,
+    last_popout_created_ms: Option<u64>,
     tab_order: HashMap<ServerId, Vec<ViewId>>,
     active_tabs: HashMap<ServerId, ViewId>,
     composer_drafts: HashMap<(ServerId, String), ComposerDraft>,
@@ -605,6 +620,8 @@ impl ServerRuntime {
             last_active_server: last_active,
             view_limit,
             views: HashMap::new(),
+            popouts: HashMap::new(),
+            last_popout_created_ms: None,
             tab_order: HashMap::new(),
             active_tabs: HashMap::new(),
             composer_drafts: HashMap::new(),
@@ -658,6 +675,8 @@ impl ServerRuntime {
             last_active_server: 0,
             view_limit: DEFAULT_VIEW_LIMIT,
             views: HashMap::new(),
+            popouts: HashMap::new(),
+            last_popout_created_ms: None,
             tab_order: HashMap::new(),
             active_tabs: HashMap::new(),
             composer_drafts: HashMap::new(),
@@ -768,6 +787,10 @@ impl ServerRuntime {
         self.servers.iter().find(|s| s.id == server_id.0)
     }
 
+    pub fn session_for_server(&self, server_id: &ServerId) -> Option<&LoginSuccess> {
+        self.slots.get(server_id).and_then(|s| s.session.as_ref())
+    }
+
     pub fn server_id_at_index(&self, index: usize) -> Option<ServerId> {
         self.servers.get(index).map(|s| ServerId(s.id.clone()))
     }
@@ -851,7 +874,274 @@ impl ServerRuntime {
     }
 
     pub fn total_view_count(&self) -> usize {
-        self.views.len()
+        self.views.len() + self.popouts.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_popout_count(&self) -> usize {
+        self.popouts.len()
+    }
+
+    pub fn popout_snapshot(&self, view_id: &ViewId) -> Option<PopoutSnapshot> {
+        self.popouts.get(view_id).map(PopoutSnapshot::from)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn popouts_for_server(&self, server_id: &ServerId) -> Vec<PopoutSnapshot> {
+        self.popouts
+            .values()
+            .filter(|p| &p.server_id == server_id)
+            .map(PopoutSnapshot::from)
+            .collect()
+    }
+
+    pub fn open_popout(
+        &mut self,
+        server_id: &ServerId,
+        target: PopoutTarget,
+        channel_name: Option<String>,
+        team_name: Option<String>,
+        is_dm_or_gm: bool,
+        now_ms: u64,
+    ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+
+        // Deduplicate by (server_id, target) before cooldown and view_limit checks.
+        if let Some(existing) = self
+            .popouts
+            .values()
+            .find(|p| &p.server_id == server_id && p.target == target)
+        {
+            let mut effects = RuntimeEffects::default();
+            effects.popouts.push(PopoutEffect::Focus {
+                view_id: existing.view_id.clone(),
+                server_id: server_id.clone(),
+            });
+            return Ok((existing.view_id.clone(), effects));
+        }
+
+        // Enforce 1000ms global creation cooldown.
+        if let Some(prev_ms) = self.last_popout_created_ms {
+            let elapsed = now_ms.saturating_sub(prev_ms);
+            if elapsed < POPOUT_CREATION_COOLDOWN_MS {
+                return Err(RuntimeError::PopoutCooldownActive {
+                    remaining_ms: POPOUT_CREATION_COOLDOWN_MS - elapsed,
+                });
+            }
+        }
+
+        // Enforce global view_limit shared across Tabs and Popout Windows.
+        let limit = self.view_limit();
+        if self.total_view_count() >= limit {
+            return Err(RuntimeError::ViewLimitReached { limit });
+        }
+
+        let server_name = if entry.name.trim().is_empty() {
+            entry.url.as_str()
+        } else {
+            entry.name.as_str()
+        };
+        let title = format_popout_title(
+            &target,
+            channel_name.as_deref(),
+            team_name.as_deref(),
+            server_name,
+            is_dm_or_gm,
+        );
+        let is_rhs = target.is_rhs();
+        let view_id = generate_view_id();
+        let parent_view_id = self.active_tabs.get(server_id).cloned();
+
+        self.popouts.insert(
+            view_id.clone(),
+            PopoutWindowState {
+                view_id: view_id.clone(),
+                server_id: server_id.clone(),
+                parent_view_id,
+                target: target.clone(),
+                title: title.clone(),
+                channel_name,
+                team_name,
+                is_dm_or_gm,
+                is_rhs,
+            },
+        );
+        self.last_popout_created_ms = Some(now_ms);
+
+        let mut effects = self.retain_server_visibility(server_id)?;
+        effects.popouts.push(PopoutEffect::Open {
+            view_id: view_id.clone(),
+            server_id: server_id.clone(),
+            target,
+            title,
+            is_rhs,
+        });
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok((view_id, effects))
+    }
+
+    pub fn close_popout(&mut self, view_id: &ViewId) -> RuntimeEffects {
+        let Some(removed) = self.popouts.remove(view_id) else {
+            return RuntimeEffects::default();
+        };
+        let mut effects = self.release_server_visibility(&removed.server_id);
+        effects.popouts.push(PopoutEffect::Close {
+            view_id: removed.view_id,
+            server_id: removed.server_id,
+        });
+        effects.shell.push(ShellSignal::TabsChanged);
+        effects
+    }
+
+    pub fn close_all_popouts(&mut self) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let ids: Vec<ViewId> = self.popouts.keys().cloned().collect();
+        if ids.is_empty() {
+            return effects;
+        }
+        for id in ids {
+            let fx = self.close_popout(&id);
+            merge_effects(&mut effects, fx);
+        }
+        effects
+    }
+
+    pub fn on_popout_focused(&self, view_id: &ViewId) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(popout) = self.popouts.get(view_id) else {
+            return effects;
+        };
+        if let PopoutTarget::Thread {
+            channel_id,
+            root_post_id,
+            ..
+        } = &popout.target
+        {
+            effects.popouts.push(PopoutEffect::MarkRead {
+                server_id: popout.server_id.clone(),
+                channel_id: channel_id.clone(),
+                thread_root_id: Some(root_post_id.clone()),
+            });
+        }
+        effects
+    }
+
+    pub fn focus_reply_post_from_popout(
+        &self,
+        view_id: &ViewId,
+        post_id: String,
+        channel_id: Option<String>,
+        root_post_id: Option<String>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(popout) = self.popouts.get(view_id) else {
+            return Err(RuntimeError::UnknownView(view_id.clone()));
+        };
+        let mut effects = RuntimeEffects::default();
+        effects.popouts.push(PopoutEffect::FocusReplyPost {
+            server_id: popout.server_id.clone(),
+            team_id: popout.target.team_id().map(str::to_string),
+            channel_id: channel_id.or_else(|| popout.target.channel_id().map(str::to_string)),
+            post_id,
+            root_post_id: root_post_id
+                .or_else(|| popout.target.thread_root_id().map(str::to_string)),
+        });
+        Ok(effects)
+    }
+
+    pub fn dock_popout_to_main_window(
+        &mut self,
+        view_id: &ViewId,
+        leaving: Option<ActiveSessionContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(popout) = self.popouts.remove(view_id) else {
+            return Err(RuntimeError::UnknownView(view_id.clone()));
+        };
+        let mut effects = RuntimeEffects::default();
+
+        // Switch active Server BEFORE releasing visibility ref so caches are retained on dock.
+        if self.active_server_id().as_ref() != Some(&popout.server_id) {
+            let sw = self.switch_to(&popout.server_id, leaving)?;
+            merge_effects(&mut effects, sw);
+        }
+
+        let rel = self.release_server_visibility(&popout.server_id);
+        merge_effects(&mut effects, rel);
+
+        effects.popouts.push(PopoutEffect::DockToMainWindow {
+            server_id: popout.server_id.clone(),
+            target: popout.target,
+        });
+        effects.popouts.push(PopoutEffect::Close {
+            view_id: popout.view_id,
+            server_id: popout.server_id,
+        });
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok(effects)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_popout_title(
+        &mut self,
+        view_id: &ViewId,
+        channel_name: Option<String>,
+        team_name: Option<String>,
+        is_dm_or_gm: bool,
+    ) -> RuntimeEffects {
+        let mut effects = RuntimeEffects::default();
+        let Some(server_id) = self.popouts.get(view_id).map(|p| p.server_id.clone()) else {
+            return effects;
+        };
+        let Some(entry) = self.server_by_id(&server_id) else {
+            return effects;
+        };
+        let server_name = if entry.name.trim().is_empty() {
+            entry.url.clone()
+        } else {
+            entry.name.clone()
+        };
+        let Some(popout) = self.popouts.get_mut(view_id) else {
+            return effects;
+        };
+        let next_title = format_popout_title(
+            &popout.target,
+            channel_name.as_deref(),
+            team_name.as_deref(),
+            &server_name,
+            is_dm_or_gm,
+        );
+        popout.channel_name = channel_name;
+        popout.team_name = team_name;
+        popout.is_dm_or_gm = is_dm_or_gm;
+        if popout.title != next_title {
+            popout.title = next_title.clone();
+            effects.popouts.push(PopoutEffect::UpdateTitle {
+                view_id: view_id.clone(),
+                title: next_title,
+            });
+        }
+        effects
+    }
+
+    fn close_popouts_for_server(&mut self, server_id: &ServerId, effects: &mut RuntimeEffects) {
+        let ids: Vec<ViewId> = self
+            .popouts
+            .values()
+            .filter(|p| &p.server_id == server_id)
+            .map(|p| p.view_id.clone())
+            .collect();
+        for id in ids {
+            if let Some(removed) = self.popouts.remove(&id) {
+                if let Some(slot) = self.slots.get_mut(server_id) {
+                    slot.popout_visibility_refs = slot.popout_visibility_refs.saturating_sub(1);
+                }
+                effects.popouts.push(PopoutEffect::Close {
+                    view_id: removed.view_id,
+                    server_id: removed.server_id,
+                });
+            }
+        }
     }
 
     pub fn is_view_limit_reached(&self) -> bool {
@@ -1226,7 +1516,6 @@ impl ServerRuntime {
             .remove(&(server_id.clone(), key.to_string()));
     }
 
-    #[cfg(test)]
     pub fn draft(&self, server_id: &ServerId, key: &str) -> Option<&ComposerDraft> {
         self.composer_drafts
             .get(&(server_id.clone(), key.to_string()))
@@ -1589,6 +1878,7 @@ impl ServerRuntime {
             }
             slot.reset_live_state(true);
         }
+        self.close_popouts_for_server(&active_id, &mut effects);
         self.force_evict_server(&active_id, &mut effects);
 
         effects.ws.push(WebSocketEffect::Disconnect {
@@ -1704,6 +1994,7 @@ impl ServerRuntime {
             if let Some(slot) = self.slots.get_mut(server_id) {
                 slot.reset_live_state(true);
             }
+            self.close_popouts_for_server(server_id, &mut effects);
             self.force_evict_server(server_id, &mut effects);
             effects.ws.push(WebSocketEffect::Disconnect {
                 server_id: server_id.clone(),
@@ -1834,6 +2125,7 @@ impl ServerRuntime {
         self.slots.remove(server_id);
 
         let mut effects = RuntimeEffects::default();
+        self.close_popouts_for_server(server_id, &mut effects);
         effects.evict_caches.push(server_id.clone());
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
@@ -1869,6 +2161,7 @@ impl ServerRuntime {
         }
 
         let mut effects = RuntimeEffects::default();
+        self.close_popouts_for_server(server_id, &mut effects);
         self.force_evict_server(server_id, &mut effects);
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
@@ -1907,6 +2200,7 @@ impl ServerRuntime {
             .collect();
         for sid in server_ids {
             self.collapse_to_primary_tab(&sid);
+            self.close_popouts_for_server(&sid, &mut effects);
             self.force_evict_server(&sid, &mut effects);
         }
         self.composer_drafts.clear();
@@ -2811,6 +3105,7 @@ impl ServerRuntime {
         if let Some(slot) = self.slots.get_mut(server_id) {
             slot.mark_expired();
         }
+        self.close_popouts_for_server(server_id, effects);
         self.force_evict_server(server_id, effects);
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
@@ -3183,6 +3478,7 @@ fn merge_effects(dst: &mut RuntimeEffects, src: RuntimeEffects) {
             dst.evict_caches.push(id);
         }
     }
+    dst.popouts.extend(src.popouts);
     dst.shell.extend(src.shell);
     dst.warnings.extend(src.warnings);
 }

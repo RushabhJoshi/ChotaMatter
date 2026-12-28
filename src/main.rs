@@ -7,6 +7,7 @@ mod keywords;
 mod links;
 mod mattermost;
 mod notifications;
+mod popout;
 mod profile;
 mod search;
 mod servers;
@@ -193,6 +194,10 @@ pub(crate) struct LoginApp {
     pending_server_nav: Option<servers::ServerNavigationState>,
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
+    main_window_handle: AnyWindowHandle,
+    popout_epoch: std::time::Instant,
+    popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
+    closing_all_popouts: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -450,6 +455,14 @@ impl LoginApp {
         })
         .detach();
 
+        let self_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = self_for_close.update(cx, |app, cx| {
+                app.close_all_popouts_and_quit(cx);
+            });
+            true
+        });
+
         let mut app = Self {
             server_input,
             login_id_input,
@@ -548,6 +561,10 @@ impl LoginApp {
             pending_server_nav: None,
             url_preview: links::UrlPreviewState::default(),
             url_hover_bridge: links::UrlHoverBridge::default(),
+            main_window_handle: window_handle,
+            popout_epoch: std::time::Instant::now(),
+            popout_handles: HashMap::new(),
+            closing_all_popouts: false,
             _subscriptions: subscriptions,
         };
         app.restore_saved_session(window, cx);
@@ -556,6 +573,625 @@ impl LoginApp {
 
     fn server_session(&self) -> Option<mattermost::ServerSession> {
         self.active_session.clone()
+    }
+
+    pub(crate) fn server_session_for(
+        &self,
+        server_id: &servers::ServerId,
+    ) -> Option<mattermost::ServerSession> {
+        if self.server_runtime.active_server_id().as_ref() == Some(server_id)
+            && self.active_session.is_some()
+        {
+            return self.active_session.clone();
+        }
+        let session = self.server_runtime.session_for_server(server_id)?;
+        self.http_client.session(session).ok()
+    }
+
+    pub(crate) fn avatar_image_for_server(
+        &self,
+        server_id: &servers::ServerId,
+        user_id: &str,
+    ) -> Option<Arc<gpui_kit::Image>> {
+        match self
+            .workspace_caches
+            .get(server_id)
+            .and_then(|c| c.avatars.get(user_id))
+        {
+            Some(AvatarState::Ready(img)) => Some(img.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn find_post_in_server(
+        &self,
+        server_id: &servers::ServerId,
+        post_id: &str,
+    ) -> Option<mattermost::Post> {
+        let cache = self.workspace_caches.get(server_id)?;
+        if let Some(thread) = cache.active_thread.as_ref()
+            && let Some(post) = thread.posts_by_id.get(post_id)
+        {
+            return Some(post.clone());
+        }
+        for ch_cache in cache.chat_caches.values() {
+            if let Some(post) = ch_cache.posts_by_id.get(post_id) {
+                return Some(post.clone());
+            }
+        }
+        None
+    }
+
+    fn popout_now_ms(&self) -> u64 {
+        self.popout_epoch.elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn save_shared_draft(
+        &mut self,
+        server_id: &servers::ServerId,
+        key: String,
+        draft: composer::ComposerDraft,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_runtime
+            .save_draft(server_id, key.clone(), draft.clone());
+        if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
+            self.composer_drafts.insert(key.clone(), draft.clone());
+            if self.thread_composer_key.as_deref() == Some(key.as_str()) {
+                let main_win = self.main_window_handle;
+                let main_ent = cx.entity().downgrade();
+                let next_text = draft.text.clone();
+                cx.defer(move |cx| {
+                    let _ = main_win.update(cx, |_, window, cx| {
+                        let _ = main_ent.update(cx, |app, cx| {
+                            let cur = app.thread_composer.input.read(cx).value().to_string();
+                            if cur != next_text {
+                                app.thread_composer.input.update(cx, |state, cx| {
+                                    state.set_value(next_text, window, cx);
+                                });
+                            }
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    pub(crate) fn remove_shared_draft(
+        &mut self,
+        server_id: &servers::ServerId,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_runtime.remove_draft(server_id, key);
+        if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
+            self.composer_drafts.remove(key);
+            if self.thread_composer_key.as_deref() == Some(key) {
+                let main_win = self.main_window_handle;
+                let main_ent = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let _ = main_win.update(cx, |_, window, cx| {
+                        let _ = main_ent.update(cx, |app, cx| {
+                            app.thread_composer.clear_after_send(window, cx);
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    fn channel_title_and_kind(
+        &self,
+        server_id: &servers::ServerId,
+        channel_id: &str,
+    ) -> (
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let ch = self
+            .workspace_caches
+            .get(server_id)
+            .and_then(|c| c.channels_by_id.get(channel_id))
+            .or_else(|| {
+                if self.server_runtime.active_server_id().as_ref() == Some(server_id) {
+                    self.resolve_channel(channel_id)
+                } else {
+                    None
+                }
+            });
+        let Some(ch) = ch else {
+            return (None, false, None, None, None);
+        };
+        let is_dm_or_gm = ch.channel_type == "D" || ch.channel_type == "G";
+        let display_name = if !ch.display_name.trim().is_empty() {
+            Some(ch.display_name.clone())
+        } else if !ch.name.trim().is_empty() {
+            Some(ch.name.clone())
+        } else {
+            None
+        };
+        let dm_username = if ch.channel_type == "D" {
+            self.server_runtime
+                .session_for_server(server_id)
+                .and_then(|s| mattermost::get_user_id_from_channel_name(&ch.name, &s.user.id))
+                .and_then(|other_id| {
+                    self.workspace_caches
+                        .get(server_id)
+                        .and_then(|c| c.users_by_id.get(&other_id))
+                        .map(|u| u.username.clone())
+                })
+        } else {
+            None
+        };
+        (
+            display_name,
+            is_dm_or_gm,
+            Some(ch.name.clone()),
+            Some(ch.channel_type.clone()),
+            dm_username,
+        )
+    }
+
+    fn team_display_and_slug(&self, team_id: Option<&str>) -> (Option<String>, Option<String>) {
+        let Some(tid) = team_id else {
+            return (None, None);
+        };
+        let team = self.teams.iter().find(|t| t.id == tid);
+        match team {
+            Some(t) => {
+                let display = if !t.display_name.trim().is_empty() {
+                    Some(t.display_name.clone())
+                } else {
+                    Some(t.name.clone())
+                };
+                (display, Some(t.name.clone()))
+            }
+            None => (None, None),
+        }
+    }
+
+    pub(crate) fn pop_out_active_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let Some(thread) = self.active_cache().and_then(|c| c.active_thread.as_ref()) else {
+            return;
+        };
+        let channel_id = thread.channel_id.clone();
+        let root_post_id = thread.root_post_id.clone();
+        let team_id = self
+            .resolve_channel(&channel_id)
+            .map(|c| c.team_id.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.active_team_id.clone());
+        let (channel_name, is_dm_or_gm, _, _, _) =
+            self.channel_title_and_kind(&server_id, &channel_id);
+        let (team_name, _) = self.team_display_and_slug(team_id.as_deref());
+
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let target = servers::PopoutTarget::Thread {
+            team_id,
+            channel_id,
+            root_post_id,
+        };
+        let now_ms = self.popout_now_ms();
+        match self.server_runtime.open_popout(
+            &server_id,
+            target,
+            channel_name,
+            team_name,
+            is_dm_or_gm,
+            now_ms,
+        ) {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn pop_out_active_rhs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let team_id = self.active_team_id.clone();
+        let target = match self.search.mode {
+            search::RhsMode::RecentMentions => servers::PopoutTarget::RecentMentions {
+                team_id: team_id.clone(),
+                is_cross_team: true,
+            },
+            search::RhsMode::SavedMessages => servers::PopoutTarget::SavedMessages {
+                team_id: team_id.clone(),
+                is_cross_team: true,
+            },
+            search::RhsMode::SearchResults => {
+                let query = self
+                    .search
+                    .last_submitted_query
+                    .clone()
+                    .unwrap_or_else(|| self.search.query.clone());
+                servers::PopoutTarget::Search {
+                    team_id: team_id.clone(),
+                    query,
+                    search_team_id: team_id.clone(),
+                    is_cross_team: false,
+                }
+            }
+            search::RhsMode::Thread => {
+                self.pop_out_active_thread(window, cx);
+                return;
+            }
+            search::RhsMode::Closed => return,
+        };
+        let (team_name, _) = self.team_display_and_slug(team_id.as_deref());
+        let now_ms = self.popout_now_ms();
+        match self
+            .server_runtime
+            .open_popout(&server_id, target, None, team_name, false, now_ms)
+        {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn handle_popout_focused(
+        &mut self,
+        view_id: &servers::ViewId,
+        cx: &mut Context<Self>,
+    ) {
+        let fx = self.server_runtime.on_popout_focused(view_id);
+        self.apply_runtime_effects(fx, None, cx);
+    }
+
+    pub(crate) fn handle_popout_window_closed(
+        &mut self,
+        view_id: &servers::ViewId,
+        cx: &mut Context<Self>,
+    ) {
+        self.popout_handles.remove(view_id);
+        if self.closing_all_popouts {
+            return;
+        }
+        let fx = self.server_runtime.close_popout(view_id);
+        self.apply_runtime_effects(fx, None, cx);
+    }
+
+    pub(crate) fn dock_popout_to_main(
+        &mut self,
+        view_id: &servers::ViewId,
+        cx: &mut Context<Self>,
+    ) {
+        self.popout_handles.remove(view_id);
+        let leaving = self
+            .session
+            .as_ref()
+            .map(|_| servers::ActiveSessionContext {
+                crt_enabled: self.display_settings().collapsed_reply_threads,
+                own_status: self.own_status.clone(),
+                navigation: servers::ServerNavigationState {
+                    active_team_id: self.active_team_id.clone(),
+                    selected_channel_id: self.selected_channel_id.clone(),
+                    active_thread_root_id: self.active_thread_root_id(),
+                    composer_drafts: self.composer_drafts.clone(),
+                },
+            });
+        match self
+            .server_runtime
+            .dock_popout_to_main_window(view_id, leaving)
+        {
+            Ok(fx) => {
+                self.apply_runtime_effects(fx, None, cx);
+                self.activate_main_window(cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn copy_popout_link(&mut self, view_id: &servers::ViewId, cx: &mut Context<Self>) {
+        let Some(snap) = self.server_runtime.popout_snapshot(view_id) else {
+            return;
+        };
+        let Some(entry) = self.server_runtime.server_by_id(&snap.server_id) else {
+            return;
+        };
+        let (_, team_slug) = self.team_display_and_slug(snap.target.team_id());
+        let (_, _, ch_slug, ch_type, dm_user) = match snap.target.channel_id() {
+            Some(ch_id) => self.channel_title_and_kind(&snap.server_id, ch_id),
+            None => (None, false, None, None, None),
+        };
+        let link = servers::format_popout_link(
+            &entry.url,
+            &snap.target,
+            team_slug.as_deref(),
+            ch_slug.as_deref(),
+            ch_type.as_deref(),
+            dm_user.as_deref(),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.show_toast("Link copied to clipboard", false, cx);
+    }
+
+    pub(crate) fn focus_reply_post_in_main(
+        &mut self,
+        view_id: &servers::ViewId,
+        post_id: String,
+        channel_id: Option<String>,
+        root_post_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.server_runtime.focus_reply_post_from_popout(
+            view_id,
+            post_id,
+            channel_id,
+            root_post_id,
+        ) {
+            Ok(fx) => {
+                self.apply_runtime_effects(fx, None, cx);
+                self.activate_main_window(cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    fn activate_main_window(&self, cx: &mut Context<Self>) {
+        let main_win = self.main_window_handle;
+        cx.defer(move |cx| {
+            cx.activate(true);
+            let _ = main_win.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        });
+    }
+
+    fn close_all_popouts_and_quit(&mut self, cx: &mut Context<Self>) {
+        if self.closing_all_popouts {
+            return;
+        }
+        self.closing_all_popouts = true;
+        let handles: Vec<AnyWindowHandle> =
+            self.popout_handles.drain().map(|(_, (h, _))| h).collect();
+        let _ = self.server_runtime.close_all_popouts();
+        for handle in handles {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        cx.quit();
+    }
+
+    fn apply_popout_effects(
+        &mut self,
+        popout_effects: Vec<servers::PopoutEffect>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let main_rect = window
+            .map(|w| {
+                let b = w.bounds();
+                servers::WindowRect {
+                    x: f32::from(b.origin.x),
+                    y: f32::from(b.origin.y),
+                    width: f32::from(b.size.width),
+                    height: f32::from(b.size.height),
+                }
+            })
+            .unwrap_or(servers::WindowRect {
+                x: 80.0,
+                y: 80.0,
+                width: DEFAULT_WINDOW_WIDTH,
+                height: DEFAULT_WINDOW_HEIGHT,
+            });
+
+        for effect in popout_effects {
+            match effect {
+                servers::PopoutEffect::Open {
+                    view_id,
+                    server_id,
+                    target,
+                    title,
+                    is_rhs,
+                } => {
+                    let rect = if is_rhs {
+                        servers::rhs_popout_bounds(main_rect, f32::from(TITLE_BAR_HEIGHT))
+                    } else {
+                        servers::rhs_popout_bounds(main_rect, f32::from(TITLE_BAR_HEIGHT))
+                    };
+                    let bounds = Bounds::new(
+                        point(px(rect.x), px(rect.y)),
+                        size(px(rect.width), px(rect.height)),
+                    );
+                    let main_app = cx.entity();
+                    let vid = view_id.clone();
+                    let sid = server_id.clone();
+                    let tgt = target.clone();
+                    let ttl = title.clone();
+                    let task = open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            window_min_size: Some(size(
+                                px(servers::MIN_POPOUT_WIDTH),
+                                px(servers::MIN_POPOUT_HEIGHT),
+                            )),
+                            ..TitleBar::window_options()
+                        },
+                        cx,
+                        move |window, cx| {
+                            cx.new(|cx| {
+                                popout::PopoutWindowApp::new(
+                                    main_app, vid, sid, tgt, ttl, window, cx,
+                                )
+                            })
+                        },
+                    );
+                    let main_weak = cx.entity().downgrade();
+                    cx.spawn(async move |_, cx| {
+                        if let Ok((handle, entity)) = task.await {
+                            let _ = main_weak.update(cx, |app, _cx| {
+                                app.popout_handles.insert(view_id, (handle, entity));
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                servers::PopoutEffect::Focus { view_id, .. } => {
+                    if let Some((handle, _)) = self.popout_handles.get(&view_id) {
+                        let handle = *handle;
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.activate_window();
+                            });
+                        });
+                    }
+                }
+                servers::PopoutEffect::Close { view_id, .. } => {
+                    if let Some((handle, _)) = self.popout_handles.remove(&view_id) {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.remove_window();
+                            });
+                        });
+                    }
+                }
+                servers::PopoutEffect::UpdateTitle { view_id, title } => {
+                    if let Some((handle, entity)) = self.popout_handles.get(&view_id).cloned() {
+                        cx.defer(move |cx| {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = entity.update(cx, |p, cx| {
+                                    p.set_title(title, Some(window), cx);
+                                });
+                            });
+                        });
+                    }
+                }
+                servers::PopoutEffect::MarkRead {
+                    server_id,
+                    channel_id,
+                    ..
+                } => {
+                    let is_active =
+                        self.server_runtime.active_server_id().as_ref() == Some(&server_id);
+                    if is_active && let Some(data) = self.sidebar_data.as_mut() {
+                        mattermost::mark_channels_read_optimistically(
+                            data,
+                            std::slice::from_ref(&channel_id),
+                        );
+                        self.sync_tab_unreads_from_sidebar();
+                        cx.notify();
+                    }
+                    if let Some(mm) = self.server_session_for(&server_id) {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = mm.channels().mark_viewed(&channel_id, None);
+                            })
+                            .detach();
+                    }
+                }
+                servers::PopoutEffect::FocusReplyPost {
+                    server_id,
+                    team_id,
+                    channel_id,
+                    post_id: _,
+                    root_post_id,
+                } => {
+                    let resolved_team_id = channel_id
+                        .as_deref()
+                        .and_then(|cid| {
+                            self.workspace_caches
+                                .get(&server_id)
+                                .and_then(|c| c.channels_by_id.get(cid))
+                                .map(|ch| ch.team_id.clone())
+                                .filter(|t| !t.is_empty())
+                        })
+                        .or(team_id);
+                    let target = servers::NavigationTarget {
+                        server_id,
+                        team_id: resolved_team_id,
+                        channel_id,
+                        root_post_id,
+                    };
+                    let leaving = self
+                        .session
+                        .as_ref()
+                        .map(|_| servers::ActiveSessionContext {
+                            crt_enabled: self.display_settings().collapsed_reply_threads,
+                            own_status: self.own_status.clone(),
+                            navigation: servers::ServerNavigationState {
+                                active_team_id: self.active_team_id.clone(),
+                                selected_channel_id: self.selected_channel_id.clone(),
+                                active_thread_root_id: self.active_thread_root_id(),
+                                composer_drafts: self.composer_drafts.clone(),
+                            },
+                        });
+                    if let Ok(fx) = self.server_runtime.navigate_to(target, leaving) {
+                        self.apply_runtime_effects(fx, None, cx);
+                    }
+                    self.activate_main_window(cx);
+                }
+                servers::PopoutEffect::DockToMainWindow { server_id, target } => {
+                    if self.server_runtime.active_server_id().as_ref() != Some(&server_id) {
+                        return;
+                    }
+                    match target {
+                        servers::PopoutTarget::Thread {
+                            channel_id,
+                            root_post_id,
+                            ..
+                        } => {
+                            self.open_thread_in_channel(channel_id, root_post_id, None, cx);
+                        }
+                        servers::PopoutTarget::RecentMentions { .. } => {
+                            if self.search.mode != search::RhsMode::RecentMentions {
+                                self.apply_rhs_transition(
+                                    search::RhsAction::ToggleRecentMentions,
+                                    None,
+                                    cx,
+                                );
+                            }
+                            self.fetch_recent_mentions(0, cx);
+                        }
+                        servers::PopoutTarget::SavedMessages { .. } => {
+                            if self.search.mode != search::RhsMode::SavedMessages {
+                                self.apply_rhs_transition(
+                                    search::RhsAction::ToggleSavedMessages,
+                                    None,
+                                    cx,
+                                );
+                            }
+                            self.fetch_saved_messages(cx);
+                        }
+                        servers::PopoutTarget::Search { query, .. } => {
+                            self.search.query = query.clone();
+                            let main_win = self.main_window_handle;
+                            let main_ent = cx.entity().downgrade();
+                            cx.defer(move |cx| {
+                                let _ = main_win.update(cx, |_, window, cx| {
+                                    let _ = main_ent.update(cx, |app, cx| {
+                                        app.search.input.update(cx, |state, cx| {
+                                            state.set_value(query, window, cx);
+                                        });
+                                    });
+                                });
+                            });
+                            self.submit_search(0, None, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub(crate) fn active_cache(&self) -> Option<&ServerWorkspaceCache> {
@@ -613,6 +1249,10 @@ impl LoginApp {
 
         for server_id in effects.evict_caches {
             self.evict_server_caches(&server_id);
+        }
+
+        if !effects.popouts.is_empty() {
+            self.apply_popout_effects(effects.popouts, window.as_deref_mut(), cx);
         }
 
         if let Some(transition) = effects.workspace {
@@ -773,9 +1413,35 @@ impl LoginApp {
         }
 
         let mut visible_dirty = false;
+        let has_popouts = !self.popout_handles.is_empty();
         for vis in effects.visible_ws_events {
+            let event_for_popouts = has_popouts.then(|| vis.event.clone());
             if self.handle_websocket_event_for_server(&vis.server_id, vis.event, cx) {
                 visible_dirty = true;
+            }
+            if let Some(event_for_popouts) = event_for_popouts {
+                let sid = vis.server_id.clone();
+                let main_ent = cx.entity().downgrade();
+                cx.defer(move |cx| {
+                    let matching: Vec<Entity<popout::PopoutWindowApp>> = main_ent
+                        .read_with(cx, |app, _| {
+                            app.popout_handles
+                                .iter()
+                                .filter_map(|(vid, (_, ent))| {
+                                    app.server_runtime
+                                        .popout_snapshot(vid)
+                                        .filter(|s| s.server_id == sid)
+                                        .map(|_| ent.clone())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for ent in matching {
+                        let _ = ent.update(cx, |p, cx| {
+                            p.apply_ws_event(&event_for_popouts, cx);
+                        });
+                    }
+                });
             }
         }
         if visible_dirty {
@@ -4025,7 +4691,41 @@ impl LoginApp {
                 channel_id: thread.channel_id.clone(),
                 root_id: thread.root_post_id.clone(),
             };
-            self.handle_composer_input_event(target, event, window, cx);
+            self.handle_composer_input_event(target.clone(), event, window, cx);
+            if matches!(event, InputEvent::Change)
+                && let Some(server_id) = self.server_runtime.active_server_id()
+            {
+                let key = target.draft_key();
+                let draft = self.thread_composer.to_draft(cx);
+                self.server_runtime
+                    .save_draft(&server_id, key.clone(), draft.clone());
+                self.composer_drafts.insert(key, draft.clone());
+                let root_id = target.root_id().map(str::to_string);
+                if let Some(root_id) = root_id {
+                    let matching: Vec<(AnyWindowHandle, Entity<popout::PopoutWindowApp>)> = self
+                        .popout_handles
+                        .iter()
+                        .filter_map(|(vid, pair)| {
+                            let snap = self.server_runtime.popout_snapshot(vid)?;
+                            (snap.server_id == server_id
+                                && snap.target.thread_root_id() == Some(root_id.as_str()))
+                            .then_some(pair.clone())
+                        })
+                        .collect();
+                    if !matching.is_empty() {
+                        cx.defer(move |cx| {
+                            for (handle, ent) in matching {
+                                let d = draft.clone();
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    let _ = ent.update(cx, |p, cx| {
+                                        p.apply_shared_draft(Some(d), window, cx);
+                                    });
+                                });
+                            }
+                        });
+                    }
+                }
+            }
         } else if matches!(event, InputEvent::Change) {
             cx.notify();
         }
@@ -8596,10 +9296,11 @@ impl LoginApp {
                                     window.prevent_default();
                                     cx.stop_propagation();
                                 })
-                                .on_click(|_, window, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    this.close_all_popouts_and_quit(cx);
                                     window.remove_window();
-                                })
+                                }))
                                 .child(Label::new("×").text_base().font_medium()),
                         ),
                 ),
