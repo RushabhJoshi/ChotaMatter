@@ -5,8 +5,8 @@
 
 **Local Repository Baseline**
 - **Repository**: `RushabhJoshi/ChotaMatter` (`/home/indianic/Projects/matter_most`)
-- **Cargo manifest**: `Cargo.toml#L1-L19` (`gpui-kit`, `jiff`, `keyring`, `notify-rust`, `regex`, `rodio`, `serde`, `serde_json`, `tungstenite`, `ureq`)
-- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`) covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security), and Issues `#37`–`#43` (all `CLOSED`, implemented on `feat/multi-server-management`) covering `mattermost/desktop` Section 3.1 (Multi-Server & Workspace Management).
+- **Cargo manifest**: `Cargo.toml#L1-L25` (`auto-launch`, `clap`, `gpui-kit`, `interprocess`, `jiff`, `keyring`, `notify-rust`, `regex`, `rodio`, `serde`, `serde_json`, `tungstenite`, `ureq`)
+- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`) covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security), Issues `#37`–`#43` (all `CLOSED`) covering `mattermost/desktop` Section 3.1 (Multi-Server & Workspace Management), Issues `#44`–`#51` (all `CLOSED`, merged in `251bc29`) covering Section 3.2 (Tabs, Views, Popout Windows & Navigation), and Issues `#52`–`#61` (all `CLOSED`, merged in `11180c6`) covering Section 3.3 (Window Management & App Lifecycle), minimal Desktop Settings, and content zoom.
 
 ---
 
@@ -28,32 +28,32 @@
 
 | Metric | Implemented | Partial | Pending | N/A | Total |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **All catalogued `mattermost/desktop` features** | **9** (12.9%) | **6** (8.6%) | **48** (68.6%) | **7** (10.0%) | **70** |
-| **Applicable features (excluding N/A)** | **9** (14.3%) | **6** (9.5%) | **48** (76.2%) | — | **63** |
+| **All catalogued `mattermost/desktop` features** | **23** (32.9%) | **8** (11.4%) | **32** (45.7%) | **7** (10.0%) | **70** |
+| **Applicable features (excluding N/A)** | **23** (36.5%) | **8** (12.7%) | **32** (50.8%) | — | **63** |
 
-- **Strict Implemented Parity (excluding N/A)**: **9 / 63 (14.3%)**
-- **Implemented + Partial Coverage (excluding N/A)**: **15 / 63 (23.8%)**
-- **Pending Applicable Features**: **48 / 63 (76.2%)**
+- **Strict Implemented Parity (excluding N/A)**: **23 / 63 (36.5%)**
+- **Implemented + Partial Coverage (excluding N/A)**: **31 / 63 (49.2%)**
+- **Pending Applicable Features**: **32 / 63 (50.8%)**
 
 ### Breakdown by Domain / Subsystem
 
 | # | Domain / Subsystem | Implemented | Partial | Pending | N/A | Applicable Total |
 | :-: | :--- | :---: | :---: | :---: | :---: | :---: |
 | 1 | Multi-Server & Workspace Management | 5 | 0 | 0 | 0 | 5 |
-| 2 | Tabs, Views, Popout Windows & Navigation | 0 | 1 | 4 | 2 | 5 |
-| 3 | Window Management & App Lifecycle | 0 | 1 | 8 | 0 | 9 |
+| 2 | Tabs, Views, Popout Windows & Navigation | 4 | 1 | 0 | 2 | 5 |
+| 3 | Window Management & App Lifecycle | 7 | 2 | 0 | 0 | 9 |
 | 4 | System Tray, Dock, Badges & Menu Bar | 0 | 0 | 4 | 0 | 4 |
-| 5 | Native Desktop Settings & Local Config | 0 | 1 | 2 | 0 | 3 |
+| 5 | Native Desktop Settings & Local Config | 1 | 2 | 0 | 0 | 3 |
 | 6 | Enterprise / MDM / Pre-configured Deployments | 0 | 0 | 3 | 1 | 3 |
 | 7 | Notifications, Mentions, DND & Sounds | 3 | 1 | 2 | 0 | 6 |
 | 8 | Authentication, Certificates, Proxy, SSO & Permissions | 1 | 0 | 5 | 2 | 6 |
 | 9 | Downloads Manager | 0 | 0 | 3 | 0 | 3 |
 | 10 | Calls Widget & Media/Screen-Share | 0 | 0 | 3 | 0 | 3 |
 | 11 | Spellchecker & Context Menus | 0 | 0 | 2 | 0 | 2 |
-| 12 | Deep Linking & External URLs | 0 | 0 | 3 | 0 | 3 |
+| 12 | Deep Linking & External URLs | 1 | 1 | 1 | 0 | 3 |
 | 13 | Auto-Updater & Release Channels | 0 | 0 | 2 | 0 | 2 |
 | 14 | Diagnostics, Logging, Sentry, Metrics & Session Attributes | 0 | 0 | 6 | 0 | 6 |
-| 15 | Developer Tools & Keyboard Shortcuts | 0 | 1 | 0 | 1 | 1 |
+| 15 | Developer Tools & Keyboard Shortcuts | 1 | 0 | 0 | 1 | 1 |
 | 16 | Accessibility, Localization & Theming | 0 | 1 | 1 | 1 | 2 |
 
 ---
@@ -68,33 +68,33 @@
 | Welcome Screen & Server Hub URL validation onboarding | `src/app/serverHub.ts#L45-L66`, `src/renderer/components/WelcomeScreen/WelcomeScreen.tsx`, `src/renderer/components/NewServerModal/NewServerModal.tsx` | **Implemented** | Direct *"Add a Server"* 0-server onboarding, Add/Edit/Remove Server modals (`src/servers/ui.rs`), and full `validate_server_url_against_entries` pipeline (`src/servers/validation.rs`, `UreqServerProbe` in `src/mattermost.rs`) with scheme defaulting, duplicate check, HTTPS→HTTP fallback, path backtracking, `SiteName` auto-fill, `SiteURL` reconciliation, and `401`/`403`/client-cert errors (4-slide marketing carousel intentionally omitted per `#37`). |
 | Server switcher dropdown & shortcuts (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`) | `src/app/mainWindow/serverDropdownView.ts`, `src/app/menus/appMenu/window.ts#L31-L58` | **Implemented** | Left `TitleBar` **Server Switcher** button & dropdown (`src/servers/ui.rs`, `src/main.rs`) with active + aggregate other-server unread/mention & `Session Expired` badges via background `fetch_teams_unread` (`src/mattermost.rs`), vertical drag-and-drop reordering, dropdown keyboard navigation, and `parse_global_server_shortcut` (`src/servers/ui.rs`, `src/main.rs`). |
 | Server remote info & version compatibility check (`IncompatibleErrorView`) | `src/main/server/serverInfo.ts`, `src/renderer/components/IncompatibleErrorView.tsx` | **Implemented** | `ServerClientConfig::to_remote_info` (`src/mattermost.rs`), `UreqServerProbe` (`src/mattermost.rs`), `is_server_version_compatible` (`>= 9.4.0`, `src/servers/validation.rs`), Add/Edit `< 9.4.0` warnings, single-hop `on_remote_info` `SiteURL` reconciliation (`src/servers/runtime.rs`), and `render_incompatible_error_view` (`src/servers/ui.rs`). |
-| Per-server session isolation & clear-data/logout | `src/app/menus/appMenu/view.ts#L12`, `src/main/app/utils.ts` (`clearDataForServer`) | **Implemented** | Per-server OS keyring accounts `server:<id>` behind `CredentialStore` (`src/servers/credentials.rs`) with legacy `"default_session"` migration, per-server `sign_out` / `LogoutRemote`, `ClearServerData`, `ClearAllData` (preserving `config.json`), confirmation dialogs (`src/servers/ui.rs`), and continuous zero-reconnect per-server WebSockets/runtime/navigation state (`ADR-0001`, `ADR-0002`). |
+| Per-server session isolation & clear-data/logout | `src/app/menus/appMenu/view.ts#L12`, `src/main/app/utils.ts` (`clearDataForServer`) | **Implemented** | Per-server OS keyring accounts `server:<id>` behind `CredentialStore` (`src/servers/credentials.rs`) with legacy `"default_session"` migration, per-server `sign_out` / `LogoutRemote`, `ClearServerData`, `ClearAllData` (preserving `config.json`), confirmation dialogs (`src/servers/ui.rs`), and continuous zero-reconnect per-server WebSockets/runtime/navigation state (`ADR-0002`, `ADR-0004`). |
 
 ### 3.2 Tabs, Views, Popout Windows & Navigation
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Multi-tab workspace per server (`TabManager`, `TabBar`, `Ctrl+Tab`, `CmdOrCtrl+1..9`) | `src/app/tabs/tabManager.ts#L53-L90`, `src/app/menus/appMenu/window.ts#L48-L77` | **Pending** | Single window (`src/main.rs#L6600-L6607`), no tab bar or multi-tab state. |
-| View types (`TAB`, `WINDOW`, `CALLS_WIDGET`) & configurable `viewLimit` | `src/common/views/MattermostView.ts`, `src/common/views/viewManager.ts`, `src/common/config/defaultPreferences.ts#L57` | **Pending** | Not present. |
-| Popout windows (`PopoutManager`, RHS popout window, parent↔popout messaging) | `src/app/windows/popoutManager.ts#L56-L148` | **Pending** | Only one `open_window` call in `src/main.rs#L6600-L6607`; RHS is inline only. |
+| Multi-tab workspace per server (`TabManager`, `TabBar`, `Ctrl+Tab`, `CmdOrCtrl+1..9`) | `src/app/tabs/tabManager.ts#L53-L90`, `src/app/menus/appMenu/window.ts#L48-L77` | **Implemented** | Inline `TabBar` (`src/servers/ui.rs`), per-server `ViewTab` model (`src/servers/tabs.rs`, `src/servers/runtime.rs`), drag-and-drop reordering, tab context menu, sidebar *Open in New Tab*, and `Ctrl+Tab`/`Ctrl+Shift+Tab`/`CmdOrCtrl+1..9`/`CmdOrCtrl+T`/`CmdOrCtrl+W` shortcuts (`src/shortcuts.rs`) (`#44`, `#45`, `#48`). |
+| View types (`TAB`, `WINDOW`, `CALLS_WIDGET`) & configurable `viewLimit` | `src/common/views/MattermostView.ts`, `src/common/views/viewManager.ts`, `src/common/config/defaultPreferences.ts#L57` | **Partial** | `TAB` and `WINDOW` (popout) views plus global `view_limit` persistence (`src/servers/config.rs`, `src/servers/runtime.rs`, `src/desktop_settings.rs`) are implemented (`#45`, `#50`, `#51`, `#61`); `CALLS_WIDGET` view type remains pending (Section 3.10). |
+| Popout windows (`PopoutManager`, RHS popout window, parent↔popout messaging) | `src/app/windows/popoutManager.ts#L56-L148` | **Implemented** | Native GPUI popout windows for Channels/DMs, Threads, and Right-Hand Sidebar views (`src/popout.rs`, `src/servers/popouts.rs`), `CmdOrCtrl+N`, bidirectional Tab↔Window reparenting, and shared visible-server live caches (`ADR-0004`) (`#49`, `#50`, `#51`). |
 | In-app browser history navigation (`Back` / `Forward`) | `src/app/menus/appMenu/history.ts#L8-L26`, `src/app/navigationManager.ts` | **N/A** | Electron WebView browser-history stack; native GPUI client manages channel/thread navigation directly. |
-| Hover URL preview overlay (`UrlView`) | `src/app/views/urlView.ts`, `src/renderer/components/UrlView/UrlView.tsx` | **Pending** | Not present in `src/chat.rs` or `src/main.rs`. |
-| Loading screen & connection error retry view | `src/app/views/loadingScreen.ts`, `src/renderer/components/ConnectionErrorView.tsx` | **Partial** | Inline `is_loading`, `is_restoring_session`, and `error_message` fields (`src/main.rs#L76-L78`); no dedicated connection-retry screen. |
+| Hover URL preview overlay (`UrlView`) | `src/app/views/urlView.ts`, `src/renderer/components/UrlView/UrlView.tsx` | **Implemented** | Bottom-left hover URL preview overlay (`URL_PREVIEW_HEIGHT`, `URL_PREVIEW_TIMEOUT`) and in-message Markdown link classification & routing (`src/links.rs`, `src/chat.rs`, `src/main.rs`) (`#47`). |
+| Loading screen & connection error retry view | `src/app/views/loadingScreen.ts`, `src/renderer/components/ConnectionErrorView.tsx` | **Implemented** | Viewport-scoped Loading Screen and `ConnectionErrorView` with automatic backoff retry, manual retry, and server ping recovery (`src/servers/runtime.rs`, `src/servers/ui.rs`, `src/main.rs`) (`#46`). |
 | Embedded `WebContentsView` lifecycle, reload & clear-cache | `src/app/views/MattermostWebContentsView.ts`, `src/app/views/webContentsManager.ts` | **N/A** | Electron `WebContentsView`-specific wrapper. |
 
 ### 3.3 Window Management & App Lifecycle
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Single-instance lock & second-instance window activation | `src/main/app/app.ts#L29-L40` (`handleAppSecondInstance`) | **Pending** | Not present in `src/main.rs#L6591-L6609`. |
-| Window bounds, position & maximized state persistence | `src/app/mainWindow/mainWindow.ts#L80-L108` (`savedWindowState`, `boundsInfoPath`) | **Pending** | Always opens centered at `DEFAULT_WINDOW_WIDTH` × `DEFAULT_WINDOW_HEIGHT` (`src/main.rs#L6595-L6607`). |
-| Custom vs native title bar toggle (`useNativeTitleBar` on Linux) | `src/common/config/defaultPreferences.ts#L59`, `src/renderer/components/SettingsModal/definition.tsx#L221-L246` | **Partial** | Always uses GPUI `TitleBar::new()` (`src/main.rs#L6120`, `#L6603`); not user-configurable. |
-| Start in fullscreen (`startInFullscreen`, `-f`/`--fullscreen`) | `src/common/config/defaultPreferences.ts#L52`, `src/main/ParseArgs.ts#L45-L47` | **Pending** | Not present. |
-| Start app on login (`autostart`, `AutoLauncher`) | `src/main/AutoLauncher.ts`, `src/common/config/defaultPreferences.ts#L46` | **Pending** | Not present. |
-| Launch app minimized (`hideOnStart`) | `src/common/config/defaultPreferences.ts#L47`, `src/app/mainWindow/mainWindow.ts#L101-L106` | **Pending** | Window is always shown immediately on launch (`src/main.rs#L6600-L6607`). |
-| Minimize / close to tray (`minimizeToTray`, close confirmation modal) | `src/common/config/defaultPreferences.ts#L37`, `src/common/communication.ts#L179-L180` | **Pending** | Not present. |
-| CLI arguments (`--dataDir`, `--disableDevMode`, `--version`, `--fullscreen`, `--help`) | `src/main/ParseArgs.ts#L31-L55` | **Pending** | `fn main()` (`src/main.rs#L6591`) does not parse CLI flags. |
-| Window zoom controls (`Actual Size`, `Zoom In`, `Zoom Out`) | `src/app/menus/appMenu/view.ts#L120+` | **Pending** | Not present. |
+| Single-instance lock & second-instance window activation | `src/main/app/app.ts#L29-L40` (`handleAppSecondInstance`) | **Implemented** | Per-Data-Directory `File::try_lock()` single-instance lock + OS-native local IPC (`interprocess`, `src/single_instance.rs`), second-instance window activation & deep-link payload forwarding, and Wayland `app_id` (`#56`). |
+| Window bounds, position & maximized state persistence | `src/app/mainWindow/mainWindow.ts#L80-L108` (`savedWindowState`, `boundsInfoPath`) | **Implemented** | `bounds-info.json` persistence (`src/window_bounds.rs`) with debounced writes, synchronous quit flush, multi-monitor validation, and preservation of last windowed bounds across maximize/fullscreen (`#55`). |
+| Custom vs native title bar toggle (`useNativeTitleBar` on Linux) | `src/common/config/defaultPreferences.ts#L59`, `src/renderer/components/SettingsModal/definition.tsx#L221-L246` | **Implemented** | Linux `use_native_title_bar` decoration policy (`WindowDecorations::Server` vs `Client`, `src/desktop.rs`, `src/main.rs`, `src/popout.rs`), OS-aware `TitleBar` controls (`src/icons.rs`), and Desktop Settings toggle (`src/desktop_settings.rs`) (`#57`, `#61`). |
+| Start in fullscreen (`startInFullscreen`, `-f`/`--fullscreen`) | `src/common/config/defaultPreferences.ts#L52`, `src/main/ParseArgs.ts#L45-L47` | **Implemented** | `start_in_fullscreen` config setting (`src/desktop.rs`), `-f`/`--fullscreen` CLI override, startup precedence & post-open fullscreen guard (`src/window_bounds.rs`), and `F11` / `Ctrl+Cmd+F` toggle (`src/shortcuts.rs`) (`#53`, `#55`). |
+| Start app on login (`autostart`, `AutoLauncher`) | `src/main/AutoLauncher.ts`, `src/common/config/defaultPreferences.ts#L46` | **Implemented** | OS-native login autostart behind `AutoLaunchPort` using `auto-launch` (`src/autostart.rs`), dev-mode guard (`--disableDevMode`), rollback on config save failure, and Desktop Settings toggle (`src/desktop_settings.rs`) (`#54`, `#61`). |
+| Launch app minimized (`hideOnStart`) | `src/common/config/defaultPreferences.ts#L47`, `src/app/mainWindow/mainWindow.ts#L101-L106` | **Partial** | `hide_on_start` persisted in `config.json` (`src/desktop.rs`) and tray-gated startup logic implemented (`should_hide_on_start` in `src/close_lifecycle.rs`, `#58`); active headless startup hiding awaits System Tray icon support (Section 3.4). |
+| Minimize / close to tray (`minimizeToTray`, close confirmation modal) | `src/common/config/defaultPreferences.ts#L37`, `src/common/communication.ts#L179-L180` | **Partial** | Close/quit lifecycle, macOS hide-to-dock, **Close Application** confirmation modal with *"Don't ask again"* (`always_close`), and tray-gated `minimize_to_tray` state machine implemented (`src/close_lifecycle.rs`, `#58`); active tray hiding awaits System Tray (Section 3.4). |
+| CLI arguments (`--dataDir`, `--disableDevMode`, `--version`, `--fullscreen`, `--help`) | `src/main/ParseArgs.ts#L31-L55` | **Implemented** | `clap`-based CLI parser (`src/desktop.rs`, `#53`) supporting `-d`/`--dataDir` (`--data-dir`), `-p`/`--disableDevMode` (`--disable-dev-mode`), `-f`/`--fullscreen`, `-v`/`--version`, `-h`/`--help`, and optional `mattermost://` / `mattermost-dev://` positional deep-link URL. |
+| Window zoom controls (`Actual Size`, `Zoom In`, `Zoom Out`) | `src/app/menus/appMenu/view.ts#L120+` | **Implemented** | Shared `rem`-based content zoom engine (`0.5×`–`2.0×`, `ADR-0006`, `src/zoom.rs`), persisted `zoom_factor`, full UI `rems` migration across workspace/popouts/modals, and `CmdOrCtrl+=`/`-`/`0` shortcuts (`src/shortcuts.rs`) (`#59`, `#60`). |
 
 ### 3.4 System Tray, Dock, Badges & Menu Bar
 
@@ -109,9 +109,9 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Partial** | `config.json` persists `version`, ordered `servers`, and `last_active_server` (`src/servers/config.rs`) with legacy `"default_session"` migration; local Desktop Settings preferences and V0–V3 migrations remain pending. |
-| Native Desktop Settings modal (`General`, `Notifications`, `Language`, `Servers`, `Advanced`) | `src/renderer/components/SettingsModal/index.tsx`, `src/renderer/components/SettingsModal/definition.tsx#L38-L577` | **Pending** | ChotaMatter implements server-synced `UserSettingsModal` (`src/settings.rs`), not local Desktop Settings. |
-| Custom user data directory (`--dataDir`) | `src/main/app/initialize.ts#L140-L143`, `src/main/ParseArgs.ts#L33-L35` | **Pending** | Not present. |
+| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Partial** | `config.json` persists `version`, ordered `servers`, `last_active_server`, `view_limit`, and local `DesktopSettings` (`autostart`, `hide_on_start`, `minimize_to_tray`, `always_close`, `always_minimize`, `start_in_fullscreen`, `use_native_title_bar`, `zoom_factor`, `src/desktop.rs`, `src/servers/config.rs`, `#53`) alongside legacy `"default_session"` migration; Electron V0–V3 migration chain and remaining preference categories remain pending. |
+| Native Desktop Settings modal (`General`, `Notifications`, `Language`, `Servers`, `Advanced`) | `src/renderer/components/SettingsModal/index.tsx`, `src/renderer/components/SettingsModal/definition.tsx#L38-L577` | **Partial** | Minimal **Desktop Settings** modal accessible via the Server Switcher footer and `CmdOrCtrl+,` (`src/desktop_settings.rs`, `#61`) exposing implemented lifecycle, title-bar, zoom, and view-limit settings; remaining sections (tray/notifications, language, spellchecker, downloads, diagnostics) remain pending. |
+| Custom user data directory (`--dataDir`) | `src/main/app/initialize.ts#L140-L143`, `src/main/ParseArgs.ts#L33-L35` | **Implemented** | `-d`/`--dataDir` (`--data-dir`) isolates `config.json`, `bounds-info.json`, single-instance lock/IPC socket, and FNV-1a-scoped OS keyring credentials (`CredentialScope`, `ADR-0005`, `src/desktop.rs`, `src/servers/credentials.rs`, `#53`). |
 
 ### 3.6 Enterprise / MDM / Pre-configured Deployments
 
@@ -173,9 +173,9 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Custom protocol handler (`mattermost://` registration, `open-url`, second-instance routing) | `src/main/app/app.ts#L31-L78`, `src/main/app/initialize.ts#L41` | **Pending** | Not present. |
+| Custom protocol handler (`mattermost://` registration, `open-url`, second-instance routing) | `src/main/app/app.ts#L31-L78`, `src/main/app/initialize.ts#L41` | **Partial** | CLI parsing (`is_supported_deep_link_url` in `src/desktop.rs`) and second-instance IPC forwarding (`InstanceMessage::OpenDeepLink` in `src/single_instance.rs`, `#53`, `#56`) are implemented; OS protocol registration and `handle_deep_link` route dispatch (`src/main.rs`) remain pending. |
 | External protocol confirmation dialog (`allowProtocolDialog.ts`) | `src/main/security/allowProtocolDialog.ts`, `src/common/config/buildConfig.ts#L44-L49` | **Pending** | Not present. |
-| Safe external URL opening (`openExternalSafely` / OS browser launch) | `src/main/utils.ts`, `src/app/menus/appMenu/help.ts#L37` | **Pending** | No `xdg-open` / `open` browser launcher in `src/`; `copy_post_link` (`src/main.rs#L4557`) only copies to clipboard. |
+| Safe external URL opening (`openExternalSafely` / OS browser launch) | `src/main/utils.ts`, `src/app/menus/appMenu/help.ts#L37` | **Implemented** | External and non-routable links validated via `is_safe_browser_url` (`http://`/`https://` only, `src/links.rs`) and launched in the OS browser via `cx.open_url(&url)` (`src/main.rs`, `#47`). |
 
 ### 3.13 Auto-Updater & Release Channels
 
@@ -200,7 +200,7 @@
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | Electron DevTools & Developer Mode toggles (`browserOnly`, `disableNotificationStorage`, etc.) | `src/app/menus/appMenu/view.ts#L21-L108`, `src/main/developerMode.ts` | **N/A** | Electron/Chromium DevTools specific. |
-| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Partial** | In-app shortcuts (`Ctrl/Cmd+K`, `Ctrl/Cmd+F`, `Ctrl/Cmd+Shift+M`, `Ctrl+Alt+T`, `Escape`) and server-switching shortcuts (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+...`) are implemented (`src/servers/ui.rs`, `src/main.rs`); tab/reload/quit shortcuts are not. |
+| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Implemented** | Consolidated pure dispatcher (`src/shortcuts.rs`) wired across main and popout windows (`src/main.rs`, `src/popout.rs`) covering app-wide (`CmdOrCtrl+Q`, zoom, `F11`/`Ctrl+Cmd+F`, `CmdOrCtrl+,`), server (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`), tab/popout (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+T`, `CmdOrCtrl+W`, `CmdOrCtrl+N`, `CmdOrCtrl+R`), and in-app shortcuts (`CmdOrCtrl+K`, `CmdOrCtrl+F`, `CmdOrCtrl+Shift+M`, `Ctrl+Alt+T`, `Escape`, post shortcuts); `Alt+Left/Right` browser history is N/A (Section 3.2) and native OS app-menu accelerators are tracked under Section 3.4. |
 
 ### 3.16 Accessibility, Localization & Theming
 
@@ -218,7 +218,7 @@ Because ChotaMatter implements both the desktop shell and the Mattermost messagi
 
 **Already implemented in ChotaMatter's webapp layer** (verified in `src/*.rs`):
 - Channel timeline, threads/CRT, message composer with Markdown formatting toolbar, `Ctrl/Cmd+Enter` send modes, emoji/GIF picker, message priority badges, drafts (`src/chat.rs`, `src/composer.rs`)
-- File uploads (`pick_and_upload_files` in `src/main.rs#L3252`, `upload_file` in `src/mattermost.rs#L2466`) and inline image previews
+- File uploads (`pick_and_upload_files` in `src/main.rs#L3252`, `upload_file` in `src/mattermost.rs#L2466`), inline Markdown & attachment image previews (`src/http_bridge.rs`, `src/chat.rs`), and clickable Markdown links (`src/links.rs`)
 - Post actions: Reply, Emoji Reactions, Forward, Save/Bookmark, Pin/Unpin (`toggle_pin_post` in `src/main.rs#L4410`), Mark Unread, Set Reminder, Copy Link/Text (`src/chat.rs#L4195-L4260`, `src/mattermost.rs#L2384-L2432`)
 - Search, Recent Mentions (`Ctrl+Shift+M`), and Saved Messages in the Right-Hand Sidebar (`src/search.rs`)
 - User Settings (Display, Sidebar, Advanced, Notifications), Account Menu, Presence Status, Timed DND, Custom Status, and Profile modal (Profile & Security tabs) (`src/settings.rs`, `src/account.rs`, `src/custom_status.rs`, `src/profile.rs`)
@@ -228,7 +228,7 @@ Because ChotaMatter implements both the desktop shell and the Mattermost messagi
 1. **Post Editing & Deletion UI**: `apply_post_edited_to_cache` and `apply_post_deleted_to_cache` handle incoming WebSocket events (`src/chat.rs#L319-L343`), but there are no user-facing Edit/Delete post actions or `PATCH`/`DELETE /api/v4/posts/{id}` client methods.
 2. **Channel & DM/GM Management**: Creating public/private channels, starting new DMs/GMs, editing channel header/purpose, viewing/managing channel members, joining/browsing channels, and leaving/archiving channels.
 3. **Slash Commands & Composer Autocomplete**: `/` slash command execution and inline `@user`, `#channel`, `:emoji:` autocomplete popups in `src/composer.rs`.
-4. **Full Markdown / GFM Rendering**: Rich block-level Markdown rendering (tables, syntax-highlighted code blocks, clickable hyperlinks, nested lists) in `src/chat.rs`.
+4. **Full Markdown / GFM Rendering**: Rich block-level Markdown rendering (tables, syntax-highlighted code blocks, nested lists) in `src/chat.rs`.
 5. **SSO / OAuth / SAML / MFA Login Flows**: `render_login` (`src/main.rs#L6209+`) only supports `login_id` + `password` authentication; no MFA token prompt or OAuth/SAML browser sign-in flow.
 6. **Calls Plugin UI**: Joining/leaving audio/video calls, participant list, mute/unmute, and screen-share viewing.
 7. **Per-Channel Notification Preferences UI**: `src/notifications.rs` evaluates channel `notify_props`, but there is no UI modal to edit per-channel mute or notification overrides.
