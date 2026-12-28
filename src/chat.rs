@@ -1569,6 +1569,7 @@ fn render_non_image_file_chip(file: &FileInfo, cx: &App) -> AnyElement {
 
 fn render_image_attachment(
     file: &FileInfo,
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
@@ -1584,16 +1585,23 @@ fn render_image_attachment(
         file.name.clone()
     };
 
-    let (is_expanded, preview_state) = app_weak
-        .and_then(|w| w.upgrade())
-        .map(|entity| {
-            let app = entity.read(cx);
-            (
-                app.is_image_preview_expanded(&file.id),
-                app.file_preview_state(&file.id).cloned(),
-            )
-        })
-        .unwrap_or((true, None));
+    let (is_expanded, preview_state) = if let Some(app) = app_ref {
+        (
+            app.is_image_preview_expanded(&file.id),
+            app.file_preview_state(&file.id).cloned(),
+        )
+    } else {
+        app_weak
+            .and_then(|w| w.upgrade())
+            .map(|entity| {
+                let app = entity.read(cx);
+                (
+                    app.is_image_preview_expanded(&file.id),
+                    app.file_preview_state(&file.id).cloned(),
+                )
+            })
+            .unwrap_or((true, None))
+    };
 
     let toggle_icon = if is_expanded {
         AssetIconName::ChevronDown
@@ -1726,6 +1734,7 @@ fn render_image_attachment(
 
 fn render_file_chips(
     files: &[FileInfo],
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> impl IntoElement {
@@ -1741,7 +1750,7 @@ fn render_file_chips(
                 div().v_flex().gap_2().children(
                     images
                         .into_iter()
-                        .map(|file| render_image_attachment(file, app_weak, cx)),
+                        .map(|file| render_image_attachment(file, app_ref, app_weak, cx)),
                 ),
             )
         })
@@ -1768,15 +1777,18 @@ fn parse_hex_color(raw: &str) -> Option<Rgba> {
 
 fn attach_message_link_handlers(
     text_view: TextView,
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> TextView {
     let Some(app_weak) = app_weak else {
         return text_view;
     };
-    let bridge = app_weak
-        .upgrade()
-        .map(|entity| entity.read(cx).url_hover_bridge.clone());
+    let bridge = app_ref.map(|app| app.url_hover_bridge.clone()).or_else(|| {
+        app_weak
+            .upgrade()
+            .map(|entity| entity.read(cx).url_hover_bridge.clone())
+    });
     let click_app = app_weak.clone();
     let text_view = text_view.on_link_click(move |url, event, window, cx| {
         let is_middle = matches!(
@@ -1812,6 +1824,7 @@ fn attach_message_link_handlers(
 
 fn render_message_attachments(
     attachments: &[MessageAttachment],
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> impl IntoElement {
@@ -1885,6 +1898,7 @@ fn render_message_attachments(
                                                     body,
                                                 )
                                                 .selectable(true),
+                                                app_ref,
                                                 app_weak,
                                                 cx,
                                             )),
@@ -2316,6 +2330,7 @@ fn render_post_message_body(
     enable_formatting: bool,
     render_emoticons_as_emoji: bool,
     highlight_keys: &[crate::keywords::KeywordPattern],
+    app_ref: Option<&LoginApp>,
     app_weak: Option<&WeakEntity<LoginApp>>,
     cx: &App,
 ) -> AnyElement {
@@ -2337,6 +2352,7 @@ fn render_post_message_body(
                 projection.text,
             )
             .selectable(true),
+            app_ref,
             app_weak,
             cx,
         )
@@ -3130,6 +3146,7 @@ fn render_post_row_element(
                                 enable_formatting,
                                 render_emoticons_as_emoji,
                                 &highlight_keys,
+                                app_ref,
                                 app_weak.as_ref(),
                                 cx,
                             ))
@@ -3142,11 +3159,12 @@ fn render_post_row_element(
                             )
                         })
                         .when(!files.is_empty(), |this| {
-                            this.child(render_file_chips(files, app_weak.as_ref(), cx))
+                            this.child(render_file_chips(files, app_ref, app_weak.as_ref(), cx))
                         })
                         .when(!attachments.is_empty(), |this| {
                             this.child(render_message_attachments(
                                 attachments,
+                                app_ref,
                                 app_weak.as_ref(),
                                 cx,
                             ))

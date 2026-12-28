@@ -210,6 +210,25 @@ pub(crate) struct LoginApp {
 
 impl LoginApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut app = Self::new_with_runtime(
+            window,
+            cx,
+            mattermost::MattermostClient::new(),
+            servers::ServerRuntime::empty(
+                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
+                Box::new(servers::KeyringCredentialStore),
+            ),
+        );
+        app.restore_saved_session(window, cx);
+        app
+    }
+
+    fn new_with_runtime(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        http_client: mattermost::MattermostClient,
+        server_runtime: servers::ServerRuntime,
+    ) -> Self {
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://mm.indianic.com")
@@ -470,7 +489,7 @@ impl LoginApp {
             true
         });
 
-        let mut app = Self {
+        let app = Self {
             server_input,
             login_id_input,
             password_input,
@@ -479,7 +498,7 @@ impl LoginApp {
             is_restoring_session: true,
             error_message: None,
             login_notice: None,
-            http_client: mattermost::MattermostClient::new(),
+            http_client,
             active_session: None,
             session: None,
             teams: Vec::new(),
@@ -549,10 +568,7 @@ impl LoginApp {
             own_dnd_end_time: None,
             window_is_active: window.is_window_active(),
             notification_click_tx,
-            server_runtime: servers::ServerRuntime::empty(
-                servers::RuntimeConfig::with_path(servers::default_config_path().ok()),
-                Box::new(servers::KeyringCredentialStore),
-            ),
+            server_runtime,
             ws_handles: HashMap::new(),
             server_switcher: servers::ServerSwitcherState::default(),
             tab_drag: None,
@@ -579,7 +595,6 @@ impl LoginApp {
             closing_all_popouts: false,
             _subscriptions: subscriptions,
         };
-        app.restore_saved_session(window, cx);
         app
     }
 
@@ -10719,5 +10734,234 @@ mod tests {
             |id| cache.get(id).cloned(),
         ));
         assert_eq!(rhs_results.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_channel_message_opens_thread(cx: &mut gpui_kit::TestAppContext) {
+        use super::{
+            LoginApp, LoginSuccess, ServerWorkspaceCache, Team, TeamSidebarData, chat, mattermost,
+            servers,
+        };
+        use gpui_kit::{AppContext as _, Entity, SharedString, test::TestWindowExt as _};
+        use std::collections::HashMap;
+
+        cx.update(gpui_kit::init);
+
+        let transport = std::sync::Arc::new(
+            mattermost::InMemoryTransport::new()
+                .on_response(
+                    mattermost::HttpMethod::Get,
+                    "/api/v4/files/f1/preview",
+                    mattermost::HttpResponse {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                )
+                .on_response(
+                    mattermost::HttpMethod::Get,
+                    "/api/v4/files/f1",
+                    mattermost::HttpResponse {
+                        status: 404,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                )
+                .on_json(
+                    mattermost::HttpMethod::Post,
+                    "/api/v4/users/ids",
+                    200,
+                    &serde_json::json!([]),
+                )
+                .on_json(
+                    mattermost::HttpMethod::Post,
+                    "/api/v4/users/status/ids",
+                    200,
+                    &serde_json::json!([]),
+                )
+                .on_json(
+                    mattermost::HttpMethod::Get,
+                    "/api/v4/posts/p1/thread?perPage=100",
+                    200,
+                    &serde_json::json!({
+                        "order": ["p1"],
+                        "posts": {
+                            "p1": {
+                                "id": "p1",
+                                "create_at": 1700000000000_i64,
+                                "user_id": "u1",
+                                "channel_id": "c1",
+                                "message": "Hello [example](https://example.com)",
+                                "metadata": {
+                                    "files": [{
+                                        "id": "f1",
+                                        "name": "pic.png",
+                                        "extension": "png",
+                                        "size": 1024,
+                                        "mime_type": "image/png",
+                                        "width": 100,
+                                        "height": 100,
+                                        "has_preview_image": true
+                                    }]
+                                }
+                            }
+                        }
+                    }),
+                ),
+        );
+        let client = mattermost::MattermostClient::with_transport(transport);
+        let runtime = servers::ServerRuntime::empty(
+            servers::RuntimeConfig::with_path(None),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        );
+
+        let mut app_entity: Option<Entity<LoginApp>> = None;
+        let window_handle = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| {
+                let mut app = LoginApp::new_with_runtime(window, cx, client, runtime);
+                app.is_restoring_session = false;
+                let session = LoginSuccess {
+                    user: mattermost::MattermostUser {
+                        id: "u1".to_string(),
+                        username: "alice".to_string(),
+                        ..Default::default()
+                    },
+                    token: Some("tok-1".to_string()),
+                    server_url: "https://mm.example.com".to_string(),
+                };
+                let (server_id, _) = app
+                    .server_runtime
+                    .add_server(
+                        "Example".to_string(),
+                        "https://mm.example.com".to_string(),
+                        None,
+                        None,
+                    )
+                    .expect("add server");
+                app.active_session = app.http_client.session(&session).ok();
+                let _ = app
+                    .server_runtime
+                    .sign_in(Some(&server_id), session.clone());
+                app.session = Some(session);
+
+                let team = Team {
+                    id: "t1".to_string(),
+                    display_name: "Engineering".to_string(),
+                    name: "eng".to_string(),
+                    description: String::new(),
+                    delete_at: 0,
+                };
+                let channel = mattermost::Channel {
+                    id: "c1".to_string(),
+                    team_id: "t1".to_string(),
+                    channel_type: "O".to_string(),
+                    display_name: "Town Square".to_string(),
+                    name: "town-square".to_string(),
+                    ..Default::default()
+                };
+                app.teams = vec![team];
+                app.active_team_id = Some("t1".to_string());
+                app.selected_channel_id = Some("c1".to_string());
+                app.sidebar_data = Some(TeamSidebarData {
+                    team_id: "t1".to_string(),
+                    channels: vec![channel.clone()],
+                    members_by_channel: HashMap::new(),
+                    categories: mattermost::OrderedSidebarCategories::default(),
+                    users_by_id: HashMap::new(),
+                    statuses_by_user_id: HashMap::new(),
+                    preferences: Vec::new(),
+                });
+
+                let mut posts_by_id = HashMap::new();
+                posts_by_id.insert(
+                    "p1".to_string(),
+                    mattermost::Post {
+                        id: "p1".to_string(),
+                        create_at: 1_700_000_000_000,
+                        user_id: "u1".to_string(),
+                        channel_id: "c1".to_string(),
+                        message: "Hello [example](https://example.com)".to_string(),
+                        metadata: Some(mattermost::PostMetadata {
+                            files: vec![mattermost::FileInfo {
+                                id: "f1".to_string(),
+                                name: "pic.png".to_string(),
+                                extension: "png".to_string(),
+                                size: 1024,
+                                mime_type: "image/png".to_string(),
+                                width: 100,
+                                height: 100,
+                                has_preview_image: true,
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                let mut chat_cache = chat::ChannelChatCache::default();
+                chat_cache.posts_by_id = posts_by_id;
+                chat_cache.chronological_ids = vec!["p1".to_string()];
+                chat_cache.has_loaded_once = true;
+                let mut server_cache = ServerWorkspaceCache::default();
+                server_cache
+                    .channels_by_id
+                    .insert("c1".to_string(), channel);
+                server_cache
+                    .chat_caches
+                    .insert("c1".to_string(), chat_cache);
+                app.workspace_caches.insert(server_id, server_cache);
+                app.rebuild_active_timeline(false, cx);
+                app
+            });
+            app_entity = Some(entity.clone());
+            gpui_kit::base::Root::new(entity, window, cx)
+        });
+
+        let app_entity = app_entity.expect("app entity created");
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+
+            window.render_frame(cx);
+            let target = window
+                .within(SharedString::from("chat-scroller-c1"))
+                .elements()
+                .into_iter()
+                .find(|el| {
+                    el.path()
+                        .iter()
+                        .any(|id| format!("{id:?}").contains("chat-post-chat:p1"))
+                })
+                .expect("post row descendant should be rendered");
+            let pos = target.bounds().center();
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: pos,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("window update succeeded");
+
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            let thread = app
+                .active_cache()
+                .and_then(|c| c.active_thread.as_ref())
+                .expect("clicking channel message should open thread");
+            assert_eq!(thread.root_post_id, "p1");
+        });
     }
 }

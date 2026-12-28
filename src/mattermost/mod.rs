@@ -27,4 +27,7 @@ pub use transport::{
 };
 
 #[cfg(test)]
+pub(crate) use transport::test_support::InMemoryTransport;
+
+#[cfg(test)]
 mod tests;
