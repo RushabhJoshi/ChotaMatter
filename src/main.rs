@@ -1,4 +1,5 @@
 mod account;
+mod autostart;
 mod chat;
 mod composer;
 mod custom_status;
@@ -1384,6 +1385,7 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_WIDTH),
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
+                            window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
                         cx,
@@ -9815,106 +9817,30 @@ impl LoginApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let fg = cx.theme().foreground;
-        let hover_bg = cx.theme().secondary_hover;
-        let danger_bg = cx.theme().danger;
-        let danger_fg = cx.theme().danger_foreground;
+        let main_for_close = cx.entity().downgrade();
 
-        TitleBar::new().window_controls(false).child(
-            div()
-                .h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .items_center()
-                        .child(servers::render_server_switcher_button(self, cx))
-                        .when(self.session.is_some(), |this| {
-                            this.child(servers::render_tab_bar(self, cx))
-                        }),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .h_full()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("win-minimize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                })
-                                .child(div().w(px(10.)).h(px(1.5)).bg(fg)),
-                        )
-                        .child(
-                            div()
-                                .id("win-maximize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                })
-                                .child(
-                                    div()
-                                        .w(px(10.))
-                                        .h(px(10.))
-                                        .border_1()
-                                        .border_color(fg)
-                                        .rounded(px(1.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("win-close")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.record_and_flush_window_bounds(Some(window));
-                                    this.close_all_popouts_and_quit(cx);
-                                    window.remove_window();
-                                }))
-                                .child(Label::new("×").text_base().font_medium()),
-                        ),
-                ),
-        )
+        TitleBar::new()
+            .on_close_window(move |_, window, cx| {
+                let snap = snapshot_window_bounds(window);
+                let _ = main_for_close.update(cx, |this, cx| {
+                    this.bounds_tracker.observe(snap);
+                    this.record_and_flush_window_bounds(None);
+                    this.close_all_popouts_and_quit(cx);
+                });
+                window.remove_window();
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .child(servers::render_server_switcher_button(self, cx))
+                    .when(self.session.is_some(), |this| {
+                        this.child(servers::render_tab_bar(self, cx))
+                    }),
+            )
     }
 
     fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10531,10 +10457,20 @@ fn main() {
             None
         }
     };
-    let (desktop_lifecycle, desktop_warning) =
+    let (mut desktop_lifecycle, desktop_warning) =
         desktop::DesktopLifecycle::load_or_default(data_dir, &cli);
     if let Some(warning) = desktop_warning {
         eprintln!("Warning: failed to load desktop settings: {warning}");
+    }
+    match autostart::SystemAutoLaunch::for_current_exe() {
+        Ok(auto_launch) => {
+            if let Err(warning) = desktop_lifecycle.sync_autostart_from_os(&auto_launch) {
+                eprintln!("Warning: failed to query autostart status: {warning}");
+            }
+        }
+        Err(warning) => {
+            eprintln!("Warning: failed to initialize autostart adapter: {warning}");
+        }
     }
 
     application().with_assets(assets::AllAssets).run(move |cx| {
@@ -10607,6 +10543,7 @@ fn main() {
                     px(window_bounds::MIN_WINDOW_WIDTH as f32),
                     px(window_bounds::MIN_WINDOW_HEIGHT as f32),
                 )),
+                window_decorations: desktop_lifecycle.window_decorations(),
                 ..TitleBar::window_options()
             },
             cx,

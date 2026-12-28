@@ -1421,130 +1421,64 @@ impl PopoutWindowApp {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let hover_bg = cx.theme().secondary_hover;
-        let danger_bg = cx.theme().danger;
-        let danger_fg = cx.theme().danger_foreground;
+        let self_for_close = cx.entity().downgrade();
 
-        TitleBar::new().window_controls(false).child(
-            div()
-                .h_flex()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_between()
-                .pl_3()
-                .child(
-                    div()
-                        .h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Label::new(self.title.clone())
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(fg)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .h_full()
-                        .items_center()
-                        .child(
-                            div()
-                                .id("popout-menu-btn")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.menu_open = !this.menu_open;
-                                    cx.notify();
-                                }))
-                                .child(icon(AssetIconName::Ellipsis, 15., muted, cx)),
-                        )
-                        .child(
-                            div()
-                                .id("popout-minimize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                })
-                                .child(div().w(px(10.)).h(px(1.5)).bg(fg)),
-                        )
-                        .child(
-                            div()
-                                .id("popout-maximize")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(|_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                })
-                                .child(
-                                    div()
-                                        .w(px(10.))
-                                        .h(px(10.))
-                                        .border_1()
-                                        .border_color(fg)
-                                        .rounded(px(1.5)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("popout-close")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(danger_bg).text_color(danger_fg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_this_window(window, cx);
-                                }))
-                                .child(Label::new("×").text_base().font_medium()),
-                        ),
-                ),
-        )
+        TitleBar::new()
+            .on_close_window(move |_, window, cx| {
+                let _ = self_for_close.update(cx, |this, cx| {
+                    this.close_this_window(window, cx);
+                });
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(self.title.clone())
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("popout-menu-btn")
+                            .flex()
+                            .flex_shrink_0()
+                            .w(TITLE_BAR_HEIGHT)
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.menu_open = !this.menu_open;
+                                cx.notify();
+                            }))
+                            .child(icon(AssetIconName::Ellipsis, 15., muted, cx)),
+                    ),
+            )
     }
 
-    fn render_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let right_offset = popout_menu_right_offset(window, cx);
         div()
             .id("popout-menu-backdrop")
             .absolute()
@@ -1561,7 +1495,7 @@ impl PopoutWindowApp {
                     .v_flex()
                     .absolute()
                     .top(TITLE_BAR_HEIGHT + px(2.))
-                    .right(TITLE_BAR_HEIGHT * 3. + px(4.))
+                    .right(right_offset)
                     .w(px(210.))
                     .py_1()
                     .rounded(px(8.))
@@ -2584,8 +2518,44 @@ fn target_rhs_mode(target: &PopoutTarget) -> RhsMode {
     }
 }
 
+fn popout_menu_right_offset(window: &Window, cx: &App) -> Pixels {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (window, cx);
+        TITLE_BAR_HEIGHT * 3. + px(4.)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+            return px(4.);
+        }
+        let layout = cx
+            .button_layout()
+            .unwrap_or_else(WindowButtonLayout::linux_default);
+        let supported = window.window_controls();
+        let count = layout
+            .right
+            .into_iter()
+            .flatten()
+            .filter(|button| match button {
+                WindowButton::Minimize => supported.minimize,
+                WindowButton::Maximize => supported.maximize,
+                WindowButton::Close => true,
+            })
+            .count();
+        TITLE_BAR_HEIGHT * count as f32 + px(4.)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window, cx);
+        px(4.)
+    }
+}
+
 impl Render for PopoutWindowApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .v_flex()
             .relative()
@@ -2626,7 +2596,7 @@ impl Render for PopoutWindowApp {
                 this.child(links::render_url_preview_overlay(url, cx))
             })
             .when(self.menu_open, |this| {
-                this.child(self.render_menu_overlay(cx))
+                this.child(self.render_menu_overlay(window, cx))
             })
     }
 }
