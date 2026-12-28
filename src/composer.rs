@@ -8,13 +8,14 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, rgb,
 };
 
 use crate::LoginApp;
 use crate::chat::{format_file_size, render_emoji_glyph};
 use crate::icons::icon;
 use crate::mattermost::{CustomEmoji, FileInfo, PostPriorityMetadata};
+use crate::zoom::rem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerTarget {
@@ -909,8 +910,8 @@ fn format_toolbar_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(26.))
-        .rounded(px(5.))
+        .size(rem(26.))
+        .rounded(rem(5.))
         .cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary_hover))
         .child(icon_el)
@@ -999,7 +1000,7 @@ fn render_priority_popover(
 
     div()
         .v_flex()
-        .w(px(280.))
+        .w(rem(280.))
         .p_3()
         .gap_2()
         .rounded(cx.theme().radius_lg)
@@ -1026,8 +1027,8 @@ fn render_priority_popover(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(20.))
-                        .rounded(px(4.))
+                        .size(rem(20.))
+                        .rounded(rem(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .child(icon(AssetIconName::X, 12., cx.theme().muted_foreground, cx))
@@ -1058,14 +1059,14 @@ fn render_priority_popover(
                 .gap_2()
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(6.))
+                .rounded(rem(6.))
                 .cursor_pointer()
                 .when(selected, |s| s.bg(cx.theme().secondary))
                 .hover(|s| s.bg(cx.theme().secondary_hover))
                 .child(
                     div()
-                        .mt(px(3.))
-                        .size(px(10.))
+                        .mt(rem(3.))
+                        .size(rem(10.))
                         .rounded_full()
                         .border_1()
                         .border_color(if selected { accent } else { cx.theme().border })
@@ -1111,8 +1112,8 @@ fn render_priority_popover(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(15.))
-                            .rounded(px(4.))
+                            .size(rem(15.))
+                            .rounded(rem(4.))
                             .border_1()
                             .border_color(if checked {
                                 cx.theme().primary
@@ -1154,8 +1155,8 @@ fn render_priority_popover(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(15.))
-                            .rounded(px(4.))
+                            .size(rem(15.))
+                            .rounded(rem(4.))
                             .border_1()
                             .border_color(if checked {
                                 cx.theme().primary
@@ -1198,7 +1199,7 @@ fn render_emoji_gif_popover(
 
     div()
         .v_flex()
-        .w(px(330.))
+        .w(rem(330.))
         .p_3()
         .gap_2()
         .rounded(cx.theme().radius_lg)
@@ -1261,8 +1262,8 @@ fn render_emoji_gif_popover(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(22.))
-                        .rounded(px(4.))
+                        .size(rem(22.))
+                        .rounded(rem(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(cx.theme().secondary_hover))
                         .child(icon(AssetIconName::X, 13., cx.theme().muted_foreground, cx))
@@ -1319,7 +1320,7 @@ fn render_emoji_gif_popover(
                             .h_flex()
                             .flex_wrap()
                             .gap_1()
-                            .max_h(px(190.))
+                            .max_h(rem(190.))
                             .overflow_hidden()
                             .when(emojis.is_empty(), |d| {
                                 d.child(
@@ -1347,8 +1348,8 @@ fn render_emoji_gif_popover(
                                         .justify_center()
                                         .px_1p5()
                                         .py_1()
-                                        .min_w(px(30.))
-                                        .rounded(px(5.))
+                                        .min_w(rem(30.))
+                                        .rounded(rem(5.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
                                         .child(render_emoji_glyph(
@@ -1390,7 +1391,7 @@ fn render_emoji_gif_popover(
                         div()
                             .v_flex()
                             .gap_1()
-                            .max_h(px(170.))
+                            .max_h(rem(170.))
                             .overflow_hidden()
                             .when(state.gif_results.is_empty(), |d| {
                                 d.child(
@@ -1414,7 +1415,7 @@ fn render_emoji_gif_popover(
                                         .justify_between()
                                         .px_2p5()
                                         .py_1p5()
-                                        .rounded(px(6.))
+                                        .rounded(rem(6.))
                                         .bg(cx.theme().secondary)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -1503,7 +1504,7 @@ pub fn render_post_priority_badge(priority: &PostPriorityMetadata, cx: &App) -> 
             .gap_1()
             .px_1p5()
             .py_0p5()
-            .rounded(px(4.))
+            .rounded(rem(4.))
             .border_1()
             .border_color(accent)
             .child(icon(AssetIconName::TriangleAlert, 10., accent, cx))
@@ -1600,7 +1601,7 @@ pub fn render_composer(
                                         .self_start()
                                         .px_2()
                                         .py_0p5()
-                                        .rounded(px(999.))
+                                        .rounded(rem(999.))
                                         .border_1()
                                         .border_color(accent)
                                         .child(icon(AssetIconName::TriangleAlert, 11., accent, cx))
@@ -1652,7 +1653,7 @@ pub fn render_composer(
                                             .gap_1p5()
                                             .px_2()
                                             .py_1()
-                                            .rounded(px(6.))
+                                            .rounded(rem(6.))
                                             .bg(cx.theme().background)
                                             .border_1()
                                             .border_color(if is_err {
@@ -1773,8 +1774,8 @@ pub fn render_composer(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(28.))
-                                        .rounded(px(6.))
+                                        .size(rem(28.))
+                                        .rounded(rem(6.))
                                         .cursor_pointer()
                                         .when(state.show_formatting, |s| s.bg(cx.theme().secondary))
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
@@ -1800,8 +1801,8 @@ pub fn render_composer(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(28.))
-                                        .rounded(px(6.))
+                                        .size(rem(28.))
+                                        .rounded(rem(6.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
                                         .child(icon(
@@ -1826,8 +1827,8 @@ pub fn render_composer(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(28.))
-                                        .rounded(px(6.))
+                                        .size(rem(28.))
+                                        .rounded(rem(6.))
                                         .cursor_pointer()
                                         .when(
                                             matches!(
@@ -1859,8 +1860,8 @@ pub fn render_composer(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(28.))
-                                        .rounded(px(6.))
+                                        .size(rem(28.))
+                                        .rounded(rem(6.))
                                         .cursor_pointer()
                                         .when(
                                             matches!(
@@ -1907,9 +1908,9 @@ pub fn render_composer(
                                 .items_center()
                                 .justify_center()
                                 .px_2p5()
-                                .h(px(28.))
+                                .h(rem(28.))
                                 .gap_1()
-                                .rounded(px(6.))
+                                .rounded(rem(6.))
                                 .when(can_send, |s| {
                                     s.bg(cx.theme().primary)
                                         .cursor_pointer()
@@ -1955,7 +1956,7 @@ pub fn render_composer(
                 ),
         )
         .when_some(popover_el, |this, popover| {
-            this.child(div().absolute().left_4().bottom(px(96.)).child(popover))
+            this.child(div().absolute().left_4().bottom(rem(96.)).child(popover))
         })
         .into_any_element()
 }

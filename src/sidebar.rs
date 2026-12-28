@@ -18,6 +18,7 @@ use crate::mattermost::{
     LoginSuccess, SidebarChannelItem, SidebarChannelKind, SidebarSection, SidebarSectionOptions,
     UNREADS_CATEGORY_TYPE, build_sidebar_sections_with_settings,
 };
+use crate::zoom::rem;
 
 // Official Mattermost Denim theme colors
 const TEAM_RAIL_BG: u32 = 0x162545;
@@ -79,7 +80,7 @@ fn render_channel_icon(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(20.))
+                .size(rem(20.))
                 .rounded_full()
                 .bg(rgba(0xffffff22))
                 .flex_shrink_0()
@@ -96,7 +97,7 @@ fn render_channel_icon(
                         .absolute()
                         .right(px(-1.))
                         .bottom(px(-1.))
-                        .size(px(7.))
+                        .size(rem(7.))
                         .rounded_full()
                         .border_1()
                         .border_color(rgb(SIDEBAR_BG))
@@ -108,8 +109,8 @@ fn render_channel_icon(
             .flex()
             .items_center()
             .justify_center()
-            .size(px(18.))
-            .rounded(px(4.))
+            .size(rem(18.))
+            .rounded(rem(4.))
             .bg(rgba(0xffffff22))
             .flex_shrink_0()
             .child(
@@ -125,7 +126,7 @@ fn render_channel_icon(
 fn render_team_rail(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElement {
     div()
         .v_flex()
-        .w(px(56.))
+        .w(rem(56.))
         .h_full()
         .flex_shrink_0()
         .bg(rgb(TEAM_RAIL_BG))
@@ -145,8 +146,8 @@ fn render_team_rail(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElem
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(36.))
-                .rounded(px(8.))
+                .size(rem(36.))
+                .rounded(rem(8.))
                 .cursor_pointer()
                 .bg(if is_active {
                     rgba(0xffffff2e)
@@ -164,10 +165,10 @@ fn render_team_rail(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl IntoElem
                     this.child(
                         div()
                             .absolute()
-                            .left(px(-10.))
-                            .w(px(4.))
-                            .h(px(20.))
-                            .rounded_r(px(3.))
+                            .left(rem(-10.))
+                            .w(rem(4.))
+                            .h(rem(20.))
+                            .rounded_r(rem(3.))
                             .bg(rgb(SIDEBAR_TEXT_BRIGHT)),
                     )
                 })
@@ -236,8 +237,8 @@ fn render_sidebar_header(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(28.))
-                    .rounded(px(6.))
+                    .size(rem(28.))
+                    .rounded(rem(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
                     .child(icon(AssetIconName::RefreshCw, 14., rgba(SIDEBAR_TEXT), cx))
@@ -284,8 +285,8 @@ fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl In
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(18.))
-                                        .rounded(px(4.))
+                                        .size(rem(18.))
+                                        .rounded(rem(4.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(cx.theme().secondary_hover))
                                         .child(icon(AssetIconName::X, 12., clear_color, cx))
@@ -303,9 +304,9 @@ fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl In
                             .h_flex()
                             .items_center()
                             .justify_center()
-                            .h(px(28.))
+                            .h(rem(28.))
                             .px_2()
-                            .rounded(px(6.))
+                            .rounded(rem(6.))
                             .cursor_pointer()
                             .border_1()
                             .border_color(if unread_only {
@@ -369,21 +370,21 @@ fn render_channel_row(
         )))
         .relative()
         .h_flex()
-        .h(px(30.))
+        .h(rem(30.))
         .mx_1p5()
         .px_2()
         .gap_2()
         .items_center()
-        .rounded(px(5.))
+        .rounded(rem(5.))
         .cursor_pointer()
         .when(is_selected, |this| {
             this.bg(rgba(SIDEBAR_ACTIVE_BG)).child(
                 div()
                     .absolute()
-                    .left(px(-6.))
-                    .w(px(3.))
-                    .h(px(18.))
-                    .rounded_r(px(2.))
+                    .left(rem(-6.))
+                    .w(rem(3.))
+                    .h(rem(18.))
+                    .rounded_r(rem(2.))
                     .bg(rgb(SIDEBAR_ACTIVE_BORDER)),
             )
         })
@@ -417,8 +418,8 @@ fn render_channel_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(px(18.))
-                    .h(px(16.))
+                    .min_w(rem(18.))
+                    .h(rem(16.))
                     .px_1()
                     .rounded_full()
                     .bg(if item.has_urgent {
@@ -587,7 +588,7 @@ fn render_section(
                     section.category_id
                 )))
                 .h_flex()
-                .h(px(28.))
+                .h(rem(28.))
                 .px_2p5()
                 .gap_1p5()
                 .items_center()
@@ -655,8 +656,8 @@ fn render_section(
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .min_w(px(18.))
-                                            .h(px(16.))
+                                            .min_w(rem(18.))
+                                            .h(rem(16.))
                                             .px_1()
                                             .rounded_full()
                                             .bg(if projection.hidden_has_urgent {
@@ -699,7 +700,7 @@ fn render_section(
                             .items_center()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(4.))
+                            .rounded(rem(4.))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(SIDEBAR_HOVER_BG)))
                             .child(
@@ -772,7 +773,7 @@ fn render_sidebar(
 
     div()
         .v_flex()
-        .w(px(264.))
+        .w(rem(264.))
         .h_full()
         .flex_shrink_0()
         .bg(rgb(SIDEBAR_BG))
@@ -815,7 +816,7 @@ fn render_sidebar(
                             .m_3()
                             .p_3()
                             .gap_2()
-                            .rounded(px(6.))
+                            .rounded(rem(6.))
                             .bg(rgba(0xd24b4e29))
                             .border_1()
                             .border_color(rgb(URGENT_BG))

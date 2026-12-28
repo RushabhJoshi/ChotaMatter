@@ -6,8 +6,9 @@ use gpui_kit::assets::{AllAssets, IconName as AssetIconName};
 use gpui_kit::{
     AnyElement, App, AssetSource as _, Hsla, Image, IntoElement as _, ObjectFit,
     ParentElement as _, RenderImage, Rgba, Styled as _, StyledImage as _, SvgRenderer, div, img,
-    px,
 };
+
+use crate::zoom::rem;
 
 thread_local! {
     static ICON_CACHE: RefCell<HashMap<(AssetIconName, u32, bool), Arc<RenderImage>>> =
@@ -83,11 +84,11 @@ pub fn icon_filled(
     let renderer = cx.svg_renderer();
     match render_icon_image(name, color.into(), filled, &renderer) {
         Some(image) => img(image)
-            .size(px(size_px))
+            .size(rem(size_px))
             .object_fit(ObjectFit::Contain)
             .flex_shrink_0()
             .into_any_element(),
-        None => div().size(px(size_px)).flex_shrink_0().into_any_element(),
+        None => div().size(rem(size_px)).flex_shrink_0().into_any_element(),
     }
 }
 

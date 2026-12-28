@@ -17,6 +17,7 @@ mod sidebar;
 mod sound;
 mod wake_channel;
 mod websocket;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -239,6 +240,7 @@ impl LoginApp {
         http_client: mattermost::MattermostClient,
         server_runtime: servers::ServerRuntime,
     ) -> Self {
+        window.set_rem_size(px(desktop.rem_size_px()));
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://mm.indianic.com")
@@ -1249,6 +1251,50 @@ impl LoginApp {
                 window.activate_window();
             });
         });
+    }
+
+    pub(crate) fn apply_zoom_shortcut(
+        &mut self,
+        shortcut: zoom::ZoomShortcut,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.desktop.apply_zoom_shortcut(shortcut) {
+            return;
+        }
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to persist zoom setting: {err}");
+        }
+        self.sync_zoom_to_all_windows(active_window, active_handle, cx);
+    }
+
+    fn sync_zoom_to_all_windows(
+        &self,
+        active_window: Option<&mut Window>,
+        active_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let rem_size = px(self.desktop.rem_size_px());
+        if let Some(window) = active_window {
+            window.set_rem_size(rem_size);
+            window.refresh();
+        }
+        let other_handles: Vec<AnyWindowHandle> = std::iter::once(self.main_window_handle)
+            .chain(self.popout_handles.values().map(|(h, _)| *h))
+            .filter(|h| *h != active_handle)
+            .collect();
+        if !other_handles.is_empty() {
+            cx.defer(move |cx| {
+                for handle in other_handles {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.set_rem_size(rem_size);
+                        window.refresh();
+                    });
+                }
+            });
+        }
+        cx.notify();
     }
 
     fn close_all_popouts_and_quit(&mut self, cx: &mut Context<Self>) {
@@ -9962,6 +10008,18 @@ impl Render for LoginApp {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let ks = &event.keystroke;
+                if let Some(zoom_shortcut) = zoom::parse_zoom_shortcut(
+                    &ks.key,
+                    ks.modifiers.control,
+                    ks.modifiers.shift,
+                    ks.modifiers.alt,
+                    ks.modifiers.platform,
+                    cfg!(target_os = "macos"),
+                ) {
+                    let active_handle = window.window_handle();
+                    this.apply_zoom_shortcut(zoom_shortcut, Some(window), active_handle, cx);
+                    return;
+                }
                 if this.server_confirm_action.is_some() {
                     if ks.key == "escape" {
                         this.close_server_confirm_modal(cx);
@@ -10227,7 +10285,7 @@ impl Render for LoginApp {
                     }
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(zoom::fixed_rem_size(self.render_title_bar(cx)))
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
