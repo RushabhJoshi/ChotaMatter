@@ -1173,7 +1173,32 @@ pub(crate) fn render_server_switcher_dropdown(
                                         .text_color(danger),
                                 ),
                         )
-                    }),
+                    })
+                    .child(div().h_px().w_full().my_0p5().bg(border))
+                    .child(
+                        div()
+                            .id("server-switcher-desktop-settings")
+                            .h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(crate::zoom::rem(8.))
+                            .px(crate::zoom::rem(8.))
+                            .py(crate::zoom::rem(6.))
+                            .rounded(cx.theme().radius)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.server_switcher.close();
+                                this.open_desktop_settings(cx);
+                            }))
+                            .child(icon(AssetIconName::Settings, 14., muted, cx))
+                            .child(
+                                Label::new("Desktop Settings…")
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg),
+                            ),
+                    ),
             ),
         )
 }
