@@ -29,7 +29,7 @@ _Avoid_: Server manager, background runtime, workspace manager
 ### Tabs & Popout Windows
 
 **View**:
-A logical display surface belonging to a **Server** — either a **Tab** inside the main window or a **Popout Window** — counted toward the global view limit.
+A logical display surface belonging to a **Server** — either a **Tab** inside the **Main Window** or a **Popout Window** — counted toward the global view limit.
 _Avoid_: WebView, WebContentsView, pane, panel
 
 **Tab**:
@@ -44,8 +44,12 @@ _Avoid_: Main tab, root tab, default view
 The strip inside the top title bar showing the active **Server**'s **Tabs** and the control to open a new **Tab**.
 _Avoid_: Tab strip, workspace tabs
 
+**Main Window**:
+The primary native application window hosting the **Server Switcher**, **Tab Bar**, active **Tab**, and **Right-Hand Sidebar**, as distinct from a **Popout Window**.
+_Avoid_: Primary window, root window, shell window
+
 **Popout Window**:
-A separate native window hosting a focused **View** from a **Server**, kept live-synced with the main window.
+A separate native window hosting a focused **View** from a **Server**, kept live-synced with the **Main Window**.
 _Avoid_: Detached window, secondary window, floating window
 
 ### Settings
@@ -57,6 +61,10 @@ _Avoid_: App settings, desktop settings, preferences dialog
 **Desktop Settings**:
 Local, machine-only client configuration (such as window chrome, system tray behavior, unread badge, and taskbar flashing or Dock bouncing) that is not synchronized to the Mattermost server and lives outside **User Settings**.
 _Avoid_: User settings, server settings
+
+**Data Directory**:
+The local folder on disk that scopes one running client instance's **Desktop Settings**, configured **Servers**, **Main Window** geometry, and isolated session credentials.
+_Avoid_: User data dir, profile folder, config dir
 
 **Display Settings**:
 The section inside **User Settings** that controls visual appearance, message and channel layout, timestamps, and interaction behavior.
@@ -111,7 +119,7 @@ _Avoid_: Unreads category, unread mode
 ### Right-Hand Sidebar
 
 **Right-Hand Sidebar**:
-The collapsible panel on the right side of the main window that shows one contextual view at a time: search results, **Recent Mentions**, **Saved Messages**, or a thread.
+The collapsible panel on the right side of the **Main Window** that shows one contextual view at a time: search results, **Recent Mentions**, **Saved Messages**, or a thread.
 _Avoid_: Search drawer, thread drawer, RHS panel
 
 **Recent Mentions**:
