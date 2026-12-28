@@ -1749,7 +1749,55 @@ fn parse_hex_color(raw: &str) -> Option<Rgba> {
     }
 }
 
-fn render_message_attachments(attachments: &[MessageAttachment], cx: &App) -> impl IntoElement {
+fn attach_message_link_handlers(
+    text_view: TextView,
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> TextView {
+    let Some(app_weak) = app_weak else {
+        return text_view;
+    };
+    let bridge = app_weak
+        .upgrade()
+        .map(|entity| entity.read(cx).url_hover_bridge.clone());
+    let click_app = app_weak.clone();
+    let text_view = text_view.on_link_click(move |url, event, window, cx| {
+        let is_middle = matches!(
+            event,
+            ClickEvent::Mouse(mouse) if mouse.down.button == MouseButton::Middle
+        );
+        let mods = event.modifiers();
+        let open_mode = crate::links::link_open_mode(
+            is_middle,
+            mods.control,
+            mods.platform,
+            cfg!(target_os = "macos"),
+        );
+        let _ = click_app.update(cx, |this, cx| {
+            this.handle_message_link_click(url.as_ref(), open_mode, window, cx);
+        });
+    });
+    if let Some(bridge) = bridge {
+        let hover_app = app_weak.clone();
+        text_view.link_tooltip(move |url, window, cx| {
+            crate::links::create_link_hover_tooltip(
+                url.clone(),
+                hover_app.clone(),
+                bridge.clone(),
+                window,
+                cx,
+            )
+        })
+    } else {
+        text_view
+    }
+}
+
+fn render_message_attachments(
+    attachments: &[MessageAttachment],
+    app_weak: Option<&WeakEntity<LoginApp>>,
+    cx: &App,
+) -> impl IntoElement {
     div()
         .v_flex()
         .w_full()
@@ -1814,13 +1862,15 @@ fn render_message_attachments(attachments: &[MessageAttachment], cx: &App) -> im
                                             .min_w_0()
                                             .text_xs()
                                             .text_color(cx.theme().foreground)
-                                            .child(
+                                            .child(attach_message_link_handlers(
                                                 TextView::markdown(
                                                     SharedString::from(format!("att-md-{idx}")),
                                                     body,
                                                 )
                                                 .selectable(true),
-                                            ),
+                                                app_weak,
+                                                cx,
+                                            )),
                                     )
                                 })
                                 .when(!att.fields.is_empty(), |this| {
@@ -2264,11 +2314,15 @@ fn render_post_message_body(
     let text_hash = hasher.finish();
 
     let body_element: AnyElement = match projection.mode {
-        PostBodyRenderMode::Markdown => TextView::markdown(
-            SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
-            projection.text,
+        PostBodyRenderMode::Markdown => attach_message_link_handlers(
+            TextView::markdown(
+                SharedString::from(format!("post-md-{post_id}-{text_hash:x}")),
+                projection.text,
+            )
+            .selectable(true),
+            app_weak,
+            cx,
         )
-        .selectable(true)
         .into_any_element(),
         PostBodyRenderMode::PlainText => {
             let mut plain = SelectableText::new(
@@ -3064,7 +3118,11 @@ fn render_post_row_element(
                             this.child(render_file_chips(files, app_weak.as_ref(), cx))
                         })
                         .when(!attachments.is_empty(), |this| {
-                            this.child(render_message_attachments(attachments, cx))
+                            this.child(render_message_attachments(
+                                attachments,
+                                app_weak.as_ref(),
+                                cx,
+                            ))
                         })
                         .when(!reactions.is_empty(), |this| {
                             this.child(render_reactions(

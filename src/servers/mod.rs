@@ -33,12 +33,11 @@ pub(crate) use ui::{
     render_server_switcher_dropdown, render_tab_bar,
 };
 pub use validation::{
-    ProbeError, ServerProbe, ServerRemoteInfo, validate_server_url_against_entries,
+    ProbeError, ServerProbe, ServerRemoteInfo, is_safe_browser_url,
+    validate_server_url_against_entries,
 };
 #[cfg(test)]
-pub use validation::{
-    UrlValidationResult, UrlValidationStatus, is_safe_browser_url, is_server_version_compatible,
-};
+pub use validation::{UrlValidationResult, UrlValidationStatus, is_server_version_compatible};
 
 #[cfg(test)]
 mod tests {
