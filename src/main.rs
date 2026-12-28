@@ -753,6 +753,207 @@ impl LoginApp {
         }
     }
 
+    pub(crate) fn pop_out_active_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel_id) = self.selected_channel_id.clone() else {
+            return;
+        };
+        self.open_channel_in_new_window(channel_id, window, cx);
+    }
+
+    pub(crate) fn open_channel_in_new_window(
+        &mut self,
+        channel_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let team_id = self
+            .resolve_channel(&channel_id)
+            .map(|c| c.team_id.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.active_team_id.clone());
+        let (channel_name, is_dm_or_gm, _, _, _) =
+            self.channel_title_and_kind(&server_id, &channel_id);
+        let (team_name, _) = self.team_display_and_slug(team_id.as_deref());
+
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let target = servers::PopoutTarget::Channel {
+            team_id,
+            channel_id,
+        };
+        let now_ms = self.popout_now_ms();
+        match self.server_runtime.open_popout(
+            &server_id,
+            target,
+            channel_name,
+            team_name,
+            is_dm_or_gm,
+            now_ms,
+        ) {
+            Ok((_view_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn move_tab_to_new_window(
+        &mut self,
+        view_id: servers::ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        self.flush_composer_drafts_to_runtime(window, cx);
+        let leaving = self.current_tab_context();
+        let tab_snap = self
+            .server_runtime
+            .tab_bar_snapshot(&server_id)
+            .and_then(|snap| snap.tabs.into_iter().find(|t| t.id == view_id));
+        let is_active_tab = tab_snap.as_ref().is_some_and(|t| t.is_active);
+        let resolved_channel_id = if is_active_tab {
+            leaving
+                .channel_id
+                .clone()
+                .or_else(|| tab_snap.as_ref().and_then(|t| t.channel_id.clone()))
+        } else {
+            tab_snap.as_ref().and_then(|t| t.channel_id.clone())
+        };
+        let resolved_team_id = if is_active_tab {
+            leaving
+                .team_id
+                .clone()
+                .or_else(|| tab_snap.as_ref().and_then(|t| t.team_id.clone()))
+        } else {
+            tab_snap.as_ref().and_then(|t| t.team_id.clone())
+        };
+        let (channel_name, is_dm_or_gm, _, _, _) = match resolved_channel_id.as_deref() {
+            Some(ch_id) => self.channel_title_and_kind(&server_id, ch_id),
+            None => (None, false, None, None, None),
+        };
+        let (team_name, _) = self.team_display_and_slug(resolved_team_id.as_deref());
+        let now_ms = self.popout_now_ms();
+        match self.server_runtime.move_tab_to_new_window(
+            &server_id,
+            &view_id,
+            Some(leaving),
+            channel_name,
+            team_name,
+            is_dm_or_gm,
+            now_ms,
+        ) {
+            Ok((_popout_id, effects)) => {
+                self.apply_runtime_effects(effects, Some(window), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err.to_string(), true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn merge_channel_posts_for_server(
+        &mut self,
+        server_id: &servers::ServerId,
+        channel_id: &str,
+        posts: HashMap<String, mattermost::Post>,
+        order: Vec<String>,
+        users: HashMap<String, MattermostUser>,
+        stats: Option<mattermost::ChannelStats>,
+        cx: &mut Context<Self>,
+    ) {
+        let server_cache = self.workspace_caches.entry(server_id.clone()).or_default();
+        server_cache.users_by_id.extend(users);
+        let cache = server_cache
+            .chat_caches
+            .entry(channel_id.to_string())
+            .or_default();
+        cache.is_loading = false;
+        cache.error = None;
+        cache.has_loaded_once = true;
+        if let Some(s) = stats {
+            cache.stats = Some(s);
+        }
+        cache.posts_by_id.extend(posts);
+        let mut ids: Vec<String> = order
+            .into_iter()
+            .filter(|id| cache.posts_by_id.contains_key(id))
+            .collect();
+        ids.reverse();
+        for id in cache.posts_by_id.keys() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids.sort_by_key(|id| cache.posts_by_id.get(id).map(|p| p.create_at).unwrap_or(0));
+        cache.chronological_ids = ids;
+        if self.server_runtime.active_server_id().as_ref() == Some(server_id)
+            && self.selected_channel_id.as_deref() == Some(channel_id)
+        {
+            self.rebuild_active_timeline(true, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_popout_link_click(
+        &mut self,
+        server_id: &servers::ServerId,
+        raw_url: &str,
+        open_mode: links::LinkOpenMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_url) = self
+            .server_runtime
+            .server_by_id(server_id)
+            .map(|e| e.url.clone())
+        else {
+            return;
+        };
+        match links::classify_link(raw_url, &server_url) {
+            links::LinkClassification::InternalRoute { route, .. } => {
+                let main_win = self.main_window_handle;
+                let main_ent = cx.entity().downgrade();
+                let target_sid = server_id.clone();
+                cx.defer(move |cx| {
+                    cx.activate(true);
+                    let _ = main_win.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        let _ = main_ent.update(cx, |app, cx| {
+                            if app.server_runtime.active_server_id().as_ref() != Some(&target_sid) {
+                                let leaving =
+                                    app.session.as_ref().map(|_| servers::ActiveSessionContext {
+                                        crt_enabled: app.display_settings().collapsed_reply_threads,
+                                        own_status: app.own_status.clone(),
+                                        navigation: servers::ServerNavigationState {
+                                            active_team_id: app.active_team_id.clone(),
+                                            selected_channel_id: app.selected_channel_id.clone(),
+                                            active_thread_root_id: app.active_thread_root_id(),
+                                            composer_drafts: app.composer_drafts.clone(),
+                                        },
+                                    });
+                                if let Ok(fx) = app.server_runtime.switch_to(&target_sid, leaving) {
+                                    app.apply_runtime_effects(fx, Some(window), cx);
+                                }
+                            }
+                            app.navigate_to_same_server_route(route, open_mode, window, cx);
+                        });
+                    });
+                });
+            }
+            links::LinkClassification::InternalOther { url }
+            | links::LinkClassification::External { url } => {
+                cx.open_url(&url);
+            }
+            links::LinkClassification::Ignored => {}
+        }
+    }
+
     pub(crate) fn pop_out_active_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(server_id) = self.server_runtime.active_server_id() else {
             return;
@@ -1007,7 +1208,7 @@ impl LoginApp {
                     let rect = if is_rhs {
                         servers::rhs_popout_bounds(main_rect, f32::from(TITLE_BAR_HEIGHT))
                     } else {
-                        servers::rhs_popout_bounds(main_rect, f32::from(TITLE_BAR_HEIGHT))
+                        servers::channel_popout_bounds(main_rect)
                     };
                     let bounds = Bounds::new(
                         point(px(rect.x), px(rect.y)),
@@ -1145,6 +1346,9 @@ impl LoginApp {
                         return;
                     }
                     match target {
+                        servers::PopoutTarget::Channel { channel_id, .. } => {
+                            self.select_channel(channel_id, cx);
+                        }
                         servers::PopoutTarget::Thread {
                             channel_id,
                             root_post_id,
@@ -9585,6 +9789,7 @@ impl Render for LoginApp {
                 ) {
                     match tab_shortcut {
                         servers::TabShortcut::NewTab => this.open_new_tab(window, cx),
+                        servers::TabShortcut::NewWindow => this.pop_out_active_channel(window, cx),
                         servers::TabShortcut::CloseTab => this.close_active_tab(window, cx),
                         servers::TabShortcut::NextTab => this.cycle_tab(1, window, cx),
                         servers::TabShortcut::PreviousTab => this.cycle_tab(-1, window, cx),

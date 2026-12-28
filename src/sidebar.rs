@@ -456,14 +456,25 @@ fn render_channel_row(
             }
         }))
         .context_menu(move |menu, _window, _cx| {
-            let app_open = app_entity.clone();
-            let ch_id = channel_id_menu.clone();
+            let app_tab = app_entity.clone();
+            let app_win = app_entity.clone();
+            let ch_tab = channel_id_menu.clone();
+            let ch_win = channel_id_menu.clone();
             menu.item(
                 PopupMenuItem::new("Open in New Tab")
                     .disabled(is_view_limit_reached)
                     .on_click(move |_, window, cx| {
-                        let _ = app_open.update(cx, |this, cx| {
-                            this.open_channel_in_new_tab(ch_id.clone(), window, cx);
+                        let _ = app_tab.update(cx, |this, cx| {
+                            this.open_channel_in_new_tab(ch_tab.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Open in New Window")
+                    .disabled(is_view_limit_reached)
+                    .on_click(move |_, window, cx| {
+                        let _ = app_win.update(cx, |this, cx| {
+                            this.open_channel_in_new_window(ch_win.clone(), window, cx);
                         });
                     }),
             )

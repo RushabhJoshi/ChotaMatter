@@ -10,14 +10,9 @@ pub use config::default_config_path;
 pub use credentials::KeyringCredentialStore;
 #[cfg(test)]
 pub use credentials::{CredentialStore, InMemoryCredentialStore};
-#[cfg(test)]
-pub use popouts::{
-    DEFAULT_RHS_POPOUT_WIDTH, POPOUT_CREATION_COOLDOWN_MS, PopoutShortcut, PopoutSnapshot,
-    format_popout_title,
-};
 pub use popouts::{
     MIN_POPOUT_HEIGHT, MIN_POPOUT_WIDTH, PopoutEffect, PopoutTarget, WindowRect,
-    format_popout_link, parse_popout_shortcut, rhs_popout_bounds,
+    channel_popout_bounds, format_popout_link, parse_popout_shortcut, rhs_popout_bounds,
 };
 pub use runtime::{
     ActiveSessionContext, ConnectionTimerEffect, NavigationTarget, NetworkTask, RuntimeConfig,
@@ -1299,6 +1294,14 @@ mod tests {
             Some(TabShortcut::NewTab)
         );
         assert_eq!(
+            parse_tab_shortcut("n", true, false, false, false, false),
+            Some(TabShortcut::NewWindow)
+        );
+        assert_eq!(
+            parse_tab_shortcut("n", true, true, false, false, false),
+            None
+        );
+        assert_eq!(
             parse_tab_shortcut("w", true, false, false, false, false),
             Some(TabShortcut::CloseTab)
         );
@@ -1340,6 +1343,10 @@ mod tests {
         assert_eq!(
             parse_tab_shortcut("t", false, false, false, true, true),
             Some(TabShortcut::NewTab)
+        );
+        assert_eq!(
+            parse_tab_shortcut("n", false, false, false, true, true),
+            Some(TabShortcut::NewWindow)
         );
         assert_eq!(
             parse_tab_shortcut("w", false, false, false, true, true),
@@ -3010,5 +3017,325 @@ mod tests {
             server_id: id_b,
         }));
         assert_eq!(rt.open_popout_count(), 0);
+    }
+
+    #[test]
+    fn move_tab_to_new_window_rejects_last_tab_and_reparents_at_view_limit() {
+        let (mut rt, _creds, id_a, _id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("move-tab-to-window");
+
+        // Single tab on A -> moving it must fail to preserve Primary Tab invariant.
+        let primary_a = rt.active_tab_snapshot(&id_a).unwrap().id;
+        rt.sync_active_tab_context(
+            &id_a,
+            TabContext {
+                team_id: Some("t1".into()),
+                team_name: Some("Core".into()),
+                channel_id: Some("c-gen".into()),
+                channel_name: Some("General".into()),
+                ..Default::default()
+            },
+        );
+        let views_before = rt.total_view_count();
+        let err = rt
+            .move_tab_to_new_window(
+                &id_a,
+                &primary_a,
+                None,
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidOperation(_)));
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 1);
+        assert!(rt.active_tab_snapshot(&id_a).unwrap().is_primary);
+        assert_eq!(rt.open_popout_count(), 0);
+        assert_eq!(rt.total_view_count(), views_before);
+
+        // Open a secondary tab on A and cap view_limit right at current total_view_count().
+        let (tab_2, _) = rt
+            .open_channel_in_new_tab(
+                &id_a,
+                TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Core".into()),
+                    channel_id: Some("c-rand".into()),
+                    channel_name: Some("Random".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let total_at_limit = rt.total_view_count();
+        rt.set_view_limit(total_at_limit).unwrap();
+        assert!(rt.is_view_limit_reached());
+
+        // Moving active secondary tab converts it into a Channel popout with net view delta = 0.
+        let (popout_id, fx) = rt
+            .move_tab_to_new_window(
+                &id_a,
+                &tab_2,
+                None,
+                Some("Random".into()),
+                Some("Core".into()),
+                false,
+                1_050,
+            )
+            .unwrap();
+        assert_eq!(rt.total_view_count(), total_at_limit);
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 1);
+        assert_eq!(rt.active_tab_snapshot(&id_a).unwrap().id, primary_a);
+        assert_eq!(rt.open_popout_count(), 1);
+        assert_eq!(
+            rt.popouts_for_server(&id_a).first().map(|p| &p.view_id),
+            Some(&popout_id)
+        );
+        assert!(matches!(
+            fx.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref tab, .. }) if tab.id == primary_a
+        ));
+        assert!(fx.popouts.contains(&PopoutEffect::Open {
+            view_id: popout_id.clone(),
+            server_id: id_a.clone(),
+            target: PopoutTarget::Channel {
+                team_id: Some("t1".into()),
+                channel_id: "c-rand".into(),
+            },
+            title: "Random - Core - Alpha".into(),
+            is_rhs: false,
+        }));
+
+        // Moving the Primary Tab when another tab exists promotes the neighbor to Primary.
+        // Raise limit by 1 to create tab_3, then cap again.
+        rt.set_view_limit(total_at_limit + 1).unwrap();
+        let (tab_3, _) = rt
+            .open_channel_in_new_tab(
+                &id_a,
+                TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Core".into()),
+                    channel_id: Some("c-ops".into()),
+                    channel_name: Some("Ops".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        rt.set_view_limit(rt.total_view_count()).unwrap();
+        let total_with_3 = rt.total_view_count();
+        let (_, fx_primary) = rt
+            .move_tab_to_new_window(
+                &id_a,
+                &primary_a,
+                None,
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(rt.total_view_count(), total_with_3);
+        let remaining = rt.tab_bar_snapshot(&id_a).unwrap().tabs;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, tab_3);
+        assert!(remaining[0].is_primary);
+        assert!(fx_primary.popouts.iter().any(|p| matches!(
+            p,
+            PopoutEffect::Open {
+                target: PopoutTarget::Channel { channel_id, .. },
+                is_rhs: false,
+                ..
+            } if channel_id == "c-gen"
+        )));
+
+        // Deduplication: moving a tab whose (server_id, Channel) already has an open popout
+        // focuses the existing popout without closing the tab or exceeding view_limit.
+        rt.set_view_limit(rt.total_view_count() + 1).unwrap();
+        let (dup_tab, _) = rt
+            .open_channel_in_new_tab(
+                &id_a,
+                TabContext {
+                    team_id: Some("t1".into()),
+                    team_name: Some("Core".into()),
+                    channel_id: Some("c-rand".into()),
+                    channel_name: Some("Random".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let total_before_dup = rt.total_view_count();
+        let (focused_id, fx_dup) = rt
+            .move_tab_to_new_window(
+                &id_a,
+                &dup_tab,
+                None,
+                Some("Random".into()),
+                Some("Core".into()),
+                false,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(focused_id, popout_id);
+        assert_eq!(rt.total_view_count(), total_before_dup);
+        assert_eq!(rt.tab_bar_snapshot(&id_a).unwrap().tabs.len(), 2);
+        assert_eq!(
+            fx_dup.popouts,
+            vec![PopoutEffect::Focus {
+                view_id: popout_id,
+                server_id: id_a,
+            }]
+        );
+    }
+
+    #[test]
+    fn dock_channel_popout_converts_back_to_tab_same_and_cross_server_without_extra_view() {
+        // Same-server dock at exact view_limit.
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("dock-channel-popout");
+        let ch_target = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "c-dev".into(),
+        };
+        let (popout_a, _) = rt
+            .open_popout(
+                &id_a,
+                ch_target,
+                Some("Dev".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+        let total_at_limit = rt.total_view_count();
+        rt.set_view_limit(total_at_limit).unwrap();
+
+        let fx_same = rt.dock_popout_to_main_window(&popout_a, None).unwrap();
+        assert_eq!(rt.total_view_count(), total_at_limit);
+        assert_eq!(rt.open_popout_count(), 0);
+        assert!(fx_same.evict_caches.is_empty());
+        assert!(fx_same.popouts.contains(&PopoutEffect::Close {
+            view_id: popout_a,
+            server_id: id_a.clone(),
+        }));
+        let active_a = rt.active_tab_snapshot(&id_a).unwrap();
+        assert_eq!(active_a.channel_id.as_deref(), Some("c-dev"));
+        assert_eq!(active_a.team_id.as_deref(), Some("t1"));
+        assert!(!active_a.is_primary);
+        assert!(matches!(
+            fx_same.workspace,
+            Some(WorkspaceTransition::ActivateTab { ref tab, .. }) if tab.id == active_a.id
+        ));
+
+        // Cross-server dock: popout on A while B is active in main window.
+        rt.set_view_limit(rt.total_view_count() + 1).unwrap();
+        let ch_cross = PopoutTarget::Channel {
+            team_id: Some("t2".into()),
+            channel_id: "c-design".into(),
+        };
+        let (popout_cross, _) = rt
+            .open_popout(
+                &id_a,
+                ch_cross,
+                Some("Design".into()),
+                Some("Product".into()),
+                false,
+                2_000,
+            )
+            .unwrap();
+        let sw = rt.switch_to(&id_b, None).unwrap();
+        assert!(sw.evict_caches.is_empty()); // A still retained by popout_cross.
+        rt.set_view_limit(rt.total_view_count()).unwrap();
+        let total_cross = rt.total_view_count();
+
+        let fx_cross = rt.dock_popout_to_main_window(&popout_cross, None).unwrap();
+        assert_eq!(rt.total_view_count(), total_cross);
+        assert_eq!(rt.active_server_id(), Some(id_a.clone()));
+        assert_eq!(rt.open_popout_count(), 0);
+        assert_eq!(rt.visibility_ref_count(&id_a), 0);
+        // A's caches stay warm (no spurious eviction); B (inactive, 0 popouts) IS evicted.
+        assert!(!fx_cross.evict_caches.contains(&id_a));
+        assert!(fx_cross.evict_caches.contains(&id_b));
+        assert!(fx_cross.popouts.contains(&PopoutEffect::Close {
+            view_id: popout_cross,
+            server_id: id_a.clone(),
+        }));
+        let active_tab_cross = rt.active_tab_snapshot(&id_a).unwrap();
+        assert_eq!(active_tab_cross.channel_id.as_deref(), Some("c-design"));
+        assert_eq!(active_tab_cross.team_id.as_deref(), Some("t2"));
+        assert!(matches!(
+            fx_cross.workspace,
+            Some(WorkspaceTransition::Activate {
+                ref server_id,
+                restore_nav: Some(ref nav),
+                ..
+            }) if server_id == &id_a
+                && nav.active_team_id.as_deref() == Some("t2")
+                && nav.selected_channel_id.as_deref() == Some("c-design")
+        ));
+    }
+
+    #[test]
+    fn channel_popout_enforces_dedup_cooldown_and_global_view_limit() {
+        let (mut rt, _creds, id_a, id_b, _gen_a, _gen_b) =
+            setup_two_connected_servers("channel-popout-guards");
+        let ch1 = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "c1".into(),
+        };
+        let (p1, fx1) = rt
+            .open_popout(
+                &id_a,
+                ch1.clone(),
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                1_000,
+            )
+            .unwrap();
+        assert!(
+            fx1.popouts
+                .iter()
+                .any(|p| matches!(p, PopoutEffect::Open { is_rhs: false, .. }))
+        );
+
+        // Duplicate within cooldown focuses existing popout.
+        let (p1_dup, fx_dup) = rt
+            .open_popout(
+                &id_a,
+                ch1,
+                Some("General".into()),
+                Some("Core".into()),
+                false,
+                1_100,
+            )
+            .unwrap();
+        assert_eq!(p1_dup, p1);
+        assert_eq!(
+            fx_dup.popouts,
+            vec![PopoutEffect::Focus {
+                view_id: p1,
+                server_id: id_a,
+            }]
+        );
+
+        // Different channel within 1000ms cooldown is rejected.
+        let ch2 = PopoutTarget::Channel {
+            team_id: Some("t1".into()),
+            channel_id: "c2".into(),
+        };
+        assert!(matches!(
+            rt.open_popout(&id_b, ch2.clone(), None, None, false, 1_999),
+            Err(RuntimeError::PopoutCooldownActive { remaining_ms: 1 })
+        ));
+
+        // After cooldown, global view_limit is enforced.
+        rt.set_view_limit(rt.total_view_count()).unwrap();
+        assert!(matches!(
+            rt.open_popout(&id_b, ch2, None, None, false, 2_000),
+            Err(RuntimeError::ViewLimitReached { .. })
+        ));
     }
 }

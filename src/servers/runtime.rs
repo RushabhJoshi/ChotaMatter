@@ -886,7 +886,7 @@ impl ServerRuntime {
         self.popouts.get(view_id).map(PopoutSnapshot::from)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn popouts_for_server(&self, server_id: &ServerId) -> Vec<PopoutSnapshot> {
         self.popouts
             .values()
@@ -1050,6 +1050,138 @@ impl ServerRuntime {
         Ok(effects)
     }
 
+    pub fn move_tab_to_new_window(
+        &mut self,
+        server_id: &ServerId,
+        view_id: &ViewId,
+        leaving: Option<TabContext>,
+        channel_name: Option<String>,
+        team_name: Option<String>,
+        is_dm_or_gm: bool,
+        now_ms: u64,
+    ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
+        let Some(entry) = self.server_by_id(server_id).cloned() else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let Some(idx) = order.iter().position(|id| id == view_id) else {
+            return Err(RuntimeError::UnknownView(view_id.clone()));
+        };
+        if !self.views.contains_key(view_id) {
+            return Err(RuntimeError::UnknownView(view_id.clone()));
+        }
+        // Preserve Primary Tab invariant: never move the final Tab out of a Server.
+        if order.len() <= 1 {
+            return Err(RuntimeError::InvalidOperation(
+                "Cannot move the last tab to a new window.".to_string(),
+            ));
+        }
+        let neighbor_id = if idx > 0 {
+            order[idx - 1].clone()
+        } else {
+            order[idx + 1].clone()
+        };
+
+        let was_active = self.active_tabs.get(server_id) == Some(view_id);
+        if was_active && let Some(ctx) = leaving {
+            self.sync_active_tab_context(server_id, ctx);
+        }
+
+        let tab = self
+            .views
+            .get(view_id)
+            .expect("tab existence checked above");
+        let Some(channel_id) = tab.channel_id.clone() else {
+            return Err(RuntimeError::InvalidOperation(
+                "No channel is open in this tab.".to_string(),
+            ));
+        };
+        let team_id = tab.team_id.clone();
+        let target = PopoutTarget::Channel {
+            team_id,
+            channel_id,
+        };
+
+        // Deduplicate by (server_id, target) without destroying the Tab.
+        if let Some(existing) = self
+            .popouts
+            .values()
+            .find(|p| &p.server_id == server_id && p.target == target)
+        {
+            let mut effects = RuntimeEffects::default();
+            effects.popouts.push(PopoutEffect::Focus {
+                view_id: existing.view_id.clone(),
+                server_id: server_id.clone(),
+            });
+            return Ok((existing.view_id.clone(), effects));
+        }
+
+        // Convert the Tab into a Channel Popout Window (net view delta = 0; bypasses view_limit).
+        let was_primary = self.views.get(view_id).is_some_and(|t| t.is_primary);
+        self.views.remove(view_id);
+        if let Some(order) = self.tab_order.get_mut(server_id) {
+            order.remove(idx);
+        }
+        if was_primary && let Some(neighbor) = self.views.get_mut(&neighbor_id) {
+            neighbor.is_primary = true;
+        }
+        if was_active {
+            self.active_tabs.insert(server_id.clone(), neighbor_id);
+        }
+
+        let server_name = if entry.name.trim().is_empty() {
+            entry.url.as_str()
+        } else {
+            entry.name.as_str()
+        };
+        let title = format_popout_title(
+            &target,
+            channel_name.as_deref(),
+            team_name.as_deref(),
+            server_name,
+            is_dm_or_gm,
+        );
+        let new_view_id = generate_view_id();
+        let parent_view_id = self.active_tabs.get(server_id).cloned();
+        self.popouts.insert(
+            new_view_id.clone(),
+            PopoutWindowState {
+                view_id: new_view_id.clone(),
+                server_id: server_id.clone(),
+                parent_view_id,
+                target: target.clone(),
+                title: title.clone(),
+                channel_name,
+                team_name,
+                is_dm_or_gm,
+                is_rhs: false,
+            },
+        );
+        self.last_popout_created_ms = Some(now_ms);
+
+        let mut effects = self.retain_server_visibility(server_id)?;
+        if was_active
+            && self.active_server_id().as_ref() == Some(server_id)
+            && let Some(tab_snap) = self.active_tab_snapshot(server_id)
+        {
+            effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                server_id: server_id.clone(),
+                tab: tab_snap,
+            });
+        }
+        effects.popouts.push(PopoutEffect::Open {
+            view_id: new_view_id.clone(),
+            server_id: server_id.clone(),
+            target,
+            title,
+            is_rhs: false,
+        });
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok((new_view_id, effects))
+    }
+
     pub fn dock_popout_to_main_window(
         &mut self,
         view_id: &ViewId,
@@ -1059,9 +1191,10 @@ impl ServerRuntime {
             return Err(RuntimeError::UnknownView(view_id.clone()));
         };
         let mut effects = RuntimeEffects::default();
+        let switched_server = self.active_server_id().as_ref() != Some(&popout.server_id);
 
         // Switch active Server BEFORE releasing visibility ref so caches are retained on dock.
-        if self.active_server_id().as_ref() != Some(&popout.server_id) {
+        if switched_server {
             let sw = self.switch_to(&popout.server_id, leaving)?;
             merge_effects(&mut effects, sw);
         }
@@ -1069,10 +1202,61 @@ impl ServerRuntime {
         let rel = self.release_server_visibility(&popout.server_id);
         merge_effects(&mut effects, rel);
 
-        effects.popouts.push(PopoutEffect::DockToMainWindow {
-            server_id: popout.server_id.clone(),
-            target: popout.target,
-        });
+        match popout.target {
+            PopoutTarget::Channel {
+                team_id,
+                channel_id,
+            } => {
+                // Reparent Channel Popout back into a Tab (net view delta = 0; bypasses view_limit).
+                self.ensure_primary_tab(&popout.server_id);
+                let new_tab_id = generate_view_id();
+                let new_tab = TabState {
+                    id: new_tab_id.clone(),
+                    server_id: popout.server_id.clone(),
+                    kind: super::tabs::ViewKind::Tab,
+                    is_primary: false,
+                    team_id: team_id.clone(),
+                    team_name: popout.team_name,
+                    channel_id: Some(channel_id.clone()),
+                    channel_name: popout.channel_name,
+                    active_thread_root_id: None,
+                    rhs_mode: crate::search::RhsMode::Closed,
+                    has_unreads: false,
+                    mentions: 0,
+                };
+                self.views.insert(new_tab_id.clone(), new_tab);
+                self.tab_order
+                    .entry(popout.server_id.clone())
+                    .or_default()
+                    .push(new_tab_id.clone());
+                self.active_tabs
+                    .insert(popout.server_id.clone(), new_tab_id);
+
+                if switched_server {
+                    if let Some(WorkspaceTransition::Activate { restore_nav, .. }) =
+                        effects.workspace.as_mut()
+                    {
+                        let mut nav = restore_nav.take().unwrap_or_default();
+                        nav.active_team_id = team_id;
+                        nav.selected_channel_id = Some(channel_id);
+                        nav.active_thread_root_id = None;
+                        *restore_nav = Some(nav);
+                    }
+                } else if let Some(tab_snap) = self.active_tab_snapshot(&popout.server_id) {
+                    effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                        server_id: popout.server_id.clone(),
+                        tab: tab_snap,
+                    });
+                }
+            }
+            other_target => {
+                effects.popouts.push(PopoutEffect::DockToMainWindow {
+                    server_id: popout.server_id.clone(),
+                    target: other_target,
+                });
+            }
+        }
+
         effects.popouts.push(PopoutEffect::Close {
             view_id: popout.view_id,
             server_id: popout.server_id,

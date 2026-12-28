@@ -1446,6 +1446,21 @@ fn render_channel_header(
                         ),
                 )
                 .child(
+                    Button::new("popout-channel-btn")
+                        .xsmall()
+                        .ghost()
+                        .tooltip(if app.server_runtime.is_view_limit_reached() {
+                            "View limit reached across all servers"
+                        } else {
+                            "Pop Out"
+                        })
+                        .disabled(app.server_runtime.is_view_limit_reached())
+                        .icon(AssetIconName::ExternalLink)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pop_out_active_channel(window, cx);
+                        })),
+                )
+                .child(
                     div()
                         .id("chat-header-refresh-btn")
                         .flex()
