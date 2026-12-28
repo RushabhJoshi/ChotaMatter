@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use super::validation::normalize_server_url;
 
 pub const CONFIG_VERSION: u32 = 4;
+pub const DEFAULT_VIEW_LIMIT: usize = 15;
+
+fn default_view_limit() -> usize {
+    DEFAULT_VIEW_LIMIT
+}
 
 static SERVER_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -34,12 +39,19 @@ pub struct AppConfig {
     pub servers: Vec<ServerConfigEntry>,
     #[serde(default)]
     pub last_active_server: usize,
+    #[serde(default = "default_view_limit")]
+    pub view_limit: usize,
+}
+
+pub(crate) fn floor_view_limit(view_limit: usize, server_count: usize) -> usize {
+    view_limit.max(1).max(server_count)
 }
 
 pub(crate) fn save_config(
     path: &Path,
     servers: &[ServerConfigEntry],
     last_active_server: usize,
+    view_limit: usize,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -51,6 +63,7 @@ pub(crate) fn save_config(
         version: CONFIG_VERSION,
         servers: servers.to_vec(),
         last_active_server,
+        view_limit: floor_view_limit(view_limit, servers.len()),
     };
     let payload = serde_json::to_string_pretty(&config)
         .map_err(|err| format!("Failed to serialize config.json: {err}"))?;
@@ -58,7 +71,9 @@ pub(crate) fn save_config(
         .map_err(|err| format!("Failed to write {}: {err}", path.display()))
 }
 
-pub(crate) fn load_config(path: &Path) -> Result<Option<(Vec<ServerConfigEntry>, usize)>, String> {
+pub(crate) fn load_config(
+    path: &Path,
+) -> Result<Option<(Vec<ServerConfigEntry>, usize, usize)>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -76,7 +91,8 @@ pub(crate) fn load_config(path: &Path) -> Result<Option<(Vec<ServerConfigEntry>,
     } else {
         parsed.last_active_server.min(parsed.servers.len() - 1)
     };
-    Ok(Some((parsed.servers, last_active_server)))
+    let view_limit = floor_view_limit(parsed.view_limit, parsed.servers.len());
+    Ok(Some((parsed.servers, last_active_server, view_limit)))
 }
 
 pub fn default_config_path() -> Result<PathBuf, String> {

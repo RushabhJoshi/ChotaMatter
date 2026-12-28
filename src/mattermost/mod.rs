@@ -17,7 +17,7 @@ pub use error::{MattermostError, TlsFailureKind, TransportError};
 pub use models::*;
 pub use sidebar::{
     SidebarSectionOptions, UNREADS_CATEGORY_TYPE, apply_posted_to_sidebar,
-    build_sidebar_sections_with_display, build_sidebar_sections_with_settings,
+    build_sidebar_sections_with_display, build_sidebar_sections_with_settings, calculate_unread,
     mark_channels_read_optimistically, resolve_group_unread_channels,
 };
 #[allow(unused_imports)]

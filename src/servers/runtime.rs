@@ -9,8 +9,15 @@ use crate::mattermost::{
 use crate::notifications::NotificationClickTarget;
 use crate::websocket::{PostedEvent, WebSocketEvent};
 
-use super::config::{ServerConfigEntry, generate_server_id, load_config, save_config};
+use super::config::{
+    DEFAULT_VIEW_LIMIT, ServerConfigEntry, floor_view_limit, generate_server_id, load_config,
+    save_config,
+};
 use super::credentials::CredentialStore;
+use super::tabs::{
+    TabBarSnapshot, TabContext, TabSnapshot, TabState, ViewId, disambiguate_tab_title,
+    format_view_limit_message,
+};
 use super::validation::{
     ProbeError, ServerRemoteInfo, derive_server_name_from_url, find_duplicate_url,
     is_server_version_compatible, normalize_server_url, parse_server_url,
@@ -105,6 +112,8 @@ impl RuntimeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
     UnknownServer(ServerId),
+    UnknownView(ViewId),
+    ViewLimitReached { limit: usize },
     ConfigIo(String),
     CredentialStore(String),
     InvalidOperation(String),
@@ -114,6 +123,8 @@ impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownServer(id) => write!(f, "Unknown server id: {id}"),
+            Self::UnknownView(id) => write!(f, "Unknown view id: {id}"),
+            Self::ViewLimitReached { limit } => f.write_str(&format_view_limit_message(*limit)),
             Self::ConfigIo(msg) | Self::CredentialStore(msg) | Self::InvalidOperation(msg) => {
                 f.write_str(msg)
             }
@@ -148,7 +159,11 @@ pub fn format_mention_badge(mentions: i64) -> String {
     }
 }
 
-fn badge_from_parts(session_expired: bool, mentions: i64, has_unreads: bool) -> ServerRowBadge {
+pub(crate) fn badge_from_parts(
+    session_expired: bool,
+    mentions: i64,
+    has_unreads: bool,
+) -> ServerRowBadge {
     if session_expired {
         ServerRowBadge::SessionExpired
     } else if mentions > 0 {
@@ -385,6 +400,11 @@ pub enum WorkspaceTransition {
         channel_id: Option<String>,
         root_post_id: Option<String>,
     },
+    ActivateTab {
+        #[cfg_attr(not(test), allow(dead_code))]
+        server_id: ServerId,
+        tab: TabSnapshot,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +428,7 @@ pub enum ShellSignal {
         server_url: String,
     },
     ActiveServerCompatibilityChanged,
+    TabsChanged,
     ActiveServerConnectionChanged,
 }
 
@@ -534,6 +555,11 @@ pub struct ServerRuntime {
     cred_store: Box<dyn CredentialStore>,
     servers: Vec<ServerConfigEntry>,
     last_active_server: usize,
+    view_limit: usize,
+    views: HashMap<ViewId, TabState>,
+    tab_order: HashMap<ServerId, Vec<ViewId>>,
+    active_tabs: HashMap<ServerId, ViewId>,
+    composer_drafts: HashMap<(ServerId, String), ComposerDraft>,
     slots: HashMap<ServerId, ConnectionSlot>,
     navigation_states: HashMap<ServerId, ServerNavigationState>,
     remote_infos: HashMap<ServerId, ServerRemoteInfo>,
@@ -549,14 +575,16 @@ impl ServerRuntime {
     ) -> Result<(Self, RuntimeEffects), RuntimeError> {
         let mut loaded_servers = Vec::new();
         let mut last_active = 0;
+        let mut view_limit = DEFAULT_VIEW_LIMIT;
 
         if let Some(path) = config.config_path.as_deref()
-            && let Some((servers, active_idx)) =
+            && let Some((servers, active_idx, loaded_limit)) =
                 load_config(path).map_err(RuntimeError::ConfigIo)?
             && !servers.is_empty()
         {
             loaded_servers = servers;
             last_active = active_idx;
+            view_limit = loaded_limit;
         }
 
         let mut rt = Self {
@@ -564,6 +592,11 @@ impl ServerRuntime {
             cred_store,
             servers: loaded_servers,
             last_active_server: last_active,
+            view_limit,
+            views: HashMap::new(),
+            tab_order: HashMap::new(),
+            active_tabs: HashMap::new(),
+            composer_drafts: HashMap::new(),
             slots: HashMap::new(),
             navigation_states: HashMap::new(),
             remote_infos: HashMap::new(),
@@ -586,6 +619,7 @@ impl ServerRuntime {
                 order: 0,
             });
             rt.last_active_server = 0;
+            rt.view_limit = floor_view_limit(rt.view_limit, rt.servers.len());
             rt.cred_store
                 .save_server_session(&id, &url, &legacy.token)
                 .map_err(RuntimeError::CredentialStore)?;
@@ -593,6 +627,12 @@ impl ServerRuntime {
                 .clear_legacy_session()
                 .map_err(RuntimeError::CredentialStore)?;
             rt.persist_config()?;
+        }
+
+        // Ephemeral tabs: always initialize exactly one Primary Tab per configured Server.
+        let server_ids: Vec<ServerId> = rt.servers.iter().map(|s| ServerId(s.id.clone())).collect();
+        for server_id in server_ids {
+            rt.ensure_primary_tab(&server_id);
         }
 
         let effects = rt.boot();
@@ -605,6 +645,11 @@ impl ServerRuntime {
             cred_store,
             servers: Vec::new(),
             last_active_server: 0,
+            view_limit: DEFAULT_VIEW_LIMIT,
+            views: HashMap::new(),
+            tab_order: HashMap::new(),
+            active_tabs: HashMap::new(),
+            composer_drafts: HashMap::new(),
             slots: HashMap::new(),
             navigation_states: HashMap::new(),
             remote_infos: HashMap::new(),
@@ -737,6 +782,329 @@ impl ServerRuntime {
 
     pub fn len(&self) -> usize {
         self.servers.len()
+    }
+
+    // --- View limit, Tabs & Shared Drafts ---
+
+    pub fn view_limit(&self) -> usize {
+        floor_view_limit(self.view_limit, self.servers.len())
+    }
+
+    pub fn total_view_count(&self) -> usize {
+        self.views.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_view_limit_reached(&self) -> bool {
+        self.total_view_count() >= self.view_limit()
+    }
+
+    #[cfg(test)]
+    pub fn set_view_limit(&mut self, limit: usize) -> Result<RuntimeEffects, RuntimeError> {
+        let prev = self.view_limit;
+        self.view_limit = floor_view_limit(limit, self.servers.len());
+        if let Err(err) = self.persist_config() {
+            self.view_limit = prev;
+            return Err(err);
+        }
+        let mut effects = RuntimeEffects::default();
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok(effects)
+    }
+
+    pub fn tab_bar_snapshot(&self, server_id: &ServerId) -> Option<TabBarSnapshot> {
+        let entry = self.server_by_id(server_id)?;
+        let fallback_name = if entry.name.trim().is_empty() {
+            entry.url.as_str()
+        } else {
+            entry.name.as_str()
+        };
+        let order = self.tab_order.get(server_id)?;
+        let server_tabs: Vec<&TabState> =
+            order.iter().filter_map(|id| self.views.get(id)).collect();
+        let active_tab_id = self.active_tabs.get(server_id).cloned();
+        let session_expired = self
+            .slots
+            .get(server_id)
+            .is_some_and(|s| s.status == ServerConnectionStatus::SessionExpired);
+        let can_close = server_tabs.len() > 1;
+        let tabs = server_tabs
+            .iter()
+            .map(|tab| TabSnapshot {
+                id: tab.id.clone(),
+                title: disambiguate_tab_title(tab, &server_tabs, fallback_name),
+                is_active: active_tab_id.as_ref() == Some(&tab.id),
+                is_primary: tab.is_primary,
+                kind: tab.kind,
+                badge: tab.badge(session_expired),
+                can_close,
+                team_id: tab.team_id.clone(),
+                channel_id: tab.channel_id.clone(),
+                active_thread_root_id: tab.active_thread_root_id.clone(),
+                rhs_mode: tab.rhs_mode,
+            })
+            .collect();
+        let total_views = self.total_view_count();
+        let view_limit = self.view_limit();
+        Some(TabBarSnapshot {
+            server_id: server_id.clone(),
+            tabs,
+            active_tab_id,
+            total_views,
+            view_limit,
+            is_view_limit_reached: total_views >= view_limit,
+            view_limit_message: format_view_limit_message(view_limit),
+        })
+    }
+
+    pub fn active_tab_snapshot(&self, server_id: &ServerId) -> Option<TabSnapshot> {
+        let snap = self.tab_bar_snapshot(server_id)?;
+        snap.tabs.into_iter().find(|t| t.is_active)
+    }
+
+    pub fn sync_active_tab_context(&mut self, server_id: &ServerId, ctx: TabContext) {
+        let Some(tab_id) = self.active_tabs.get(server_id).cloned() else {
+            return;
+        };
+        if let Some(tab) = self.views.get_mut(&tab_id) {
+            tab.apply_context(ctx);
+        }
+    }
+
+    pub fn open_new_tab(
+        &mut self,
+        server_id: &ServerId,
+        leaving: Option<TabContext>,
+    ) -> Result<(ViewId, RuntimeEffects), RuntimeError> {
+        if !self.servers.iter().any(|s| s.id == server_id.0) {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        }
+        let limit = self.view_limit();
+        if self.total_view_count() >= limit {
+            return Err(RuntimeError::ViewLimitReached { limit });
+        }
+
+        self.ensure_primary_tab(server_id);
+        if let Some(ctx) = leaving {
+            self.sync_active_tab_context(server_id, ctx);
+        }
+        let active_id = self
+            .active_tabs
+            .get(server_id)
+            .cloned()
+            .expect("ensure_primary_tab guarantees an active tab");
+        let source = self
+            .views
+            .get(&active_id)
+            .expect("active tab exists in views");
+        let new_tab = TabState::clone_secondary_from(source);
+        let new_id = new_tab.id.clone();
+
+        self.views.insert(new_id.clone(), new_tab);
+        self.tab_order
+            .entry(server_id.clone())
+            .or_default()
+            .push(new_id.clone());
+        self.active_tabs.insert(server_id.clone(), new_id.clone());
+
+        let mut effects = RuntimeEffects::default();
+        if self.active_server_id().as_ref() == Some(server_id)
+            && let Some(tab_snap) = self.active_tab_snapshot(server_id)
+        {
+            effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                server_id: server_id.clone(),
+                tab: tab_snap,
+            });
+        }
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok((new_id, effects))
+    }
+
+    pub fn switch_tab(
+        &mut self,
+        server_id: &ServerId,
+        target_view_id: &ViewId,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        if !order.contains(target_view_id) || !self.views.contains_key(target_view_id) {
+            return Err(RuntimeError::UnknownView(target_view_id.clone()));
+        }
+        if let Some(ctx) = leaving {
+            self.sync_active_tab_context(server_id, ctx);
+        }
+        if self.active_tabs.get(server_id) == Some(target_view_id) {
+            return Ok(RuntimeEffects::default());
+        }
+        self.active_tabs
+            .insert(server_id.clone(), target_view_id.clone());
+        let mut effects = RuntimeEffects::default();
+        if self.active_server_id().as_ref() == Some(server_id)
+            && let Some(tab_snap) = self.active_tab_snapshot(server_id)
+        {
+            effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                server_id: server_id.clone(),
+                tab: tab_snap,
+            });
+        }
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok(effects)
+    }
+
+    pub fn cycle_tab(
+        &mut self,
+        server_id: &ServerId,
+        offset: isize,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        if order.len() <= 1 {
+            return Ok(RuntimeEffects::default());
+        }
+        let active_idx = self
+            .active_tabs
+            .get(server_id)
+            .and_then(|id| order.iter().position(|t| t == id))
+            .unwrap_or(0);
+        let len = order.len() as isize;
+        let next_idx = ((active_idx as isize + offset).rem_euclid(len)) as usize;
+        let next_id = order[next_idx].clone();
+        self.switch_tab(server_id, &next_id, leaving)
+    }
+
+    pub fn switch_tab_by_number(
+        &mut self,
+        server_id: &ServerId,
+        number: usize,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        if !(1..=9).contains(&number) {
+            return Ok(RuntimeEffects::default());
+        }
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let Some(target_id) = order.get(number - 1).cloned() else {
+            return Ok(RuntimeEffects::default());
+        };
+        self.switch_tab(server_id, &target_id, leaving)
+    }
+
+    pub fn close_tab(
+        &mut self,
+        server_id: &ServerId,
+        view_id: &ViewId,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(order) = self.tab_order.get(server_id) else {
+            return Err(RuntimeError::UnknownServer(server_id.clone()));
+        };
+        let Some(idx) = order.iter().position(|id| id == view_id) else {
+            return Err(RuntimeError::UnknownView(view_id.clone()));
+        };
+        // Last tab invariant: never close the final Tab on a Server.
+        if order.len() <= 1 {
+            return Ok(RuntimeEffects::default());
+        }
+
+        let neighbor_id = if idx > 0 {
+            order[idx - 1].clone()
+        } else {
+            order[idx + 1].clone()
+        };
+        if let Some(ctx) = leaving {
+            self.sync_active_tab_context(server_id, ctx);
+        }
+        let was_active = self.active_tabs.get(server_id) == Some(view_id);
+        let was_primary = self.views.get(view_id).is_some_and(|t| t.is_primary);
+
+        self.views.remove(view_id);
+        if let Some(order) = self.tab_order.get_mut(server_id) {
+            order.remove(idx);
+        }
+
+        if was_primary && let Some(neighbor) = self.views.get_mut(&neighbor_id) {
+            neighbor.is_primary = true;
+        }
+        if was_active {
+            self.active_tabs.insert(server_id.clone(), neighbor_id);
+        }
+
+        let mut effects = RuntimeEffects::default();
+        if was_active
+            && self.active_server_id().as_ref() == Some(server_id)
+            && let Some(tab_snap) = self.active_tab_snapshot(server_id)
+        {
+            effects.workspace = Some(WorkspaceTransition::ActivateTab {
+                server_id: server_id.clone(),
+                tab: tab_snap,
+            });
+        }
+        effects.shell.push(ShellSignal::TabsChanged);
+        Ok(effects)
+    }
+
+    pub fn close_active_tab(
+        &mut self,
+        server_id: &ServerId,
+        leaving: Option<TabContext>,
+    ) -> Result<RuntimeEffects, RuntimeError> {
+        let Some(active_id) = self.active_tabs.get(server_id).cloned() else {
+            return Ok(RuntimeEffects::default());
+        };
+        self.close_tab(server_id, &active_id, leaving)
+    }
+
+    pub fn update_channel_unreads_for_tabs(
+        &mut self,
+        server_id: &ServerId,
+        channel_id: &str,
+        has_unreads: bool,
+        mentions: i64,
+    ) -> bool {
+        let Some(order) = self.tab_order.get(server_id) else {
+            return false;
+        };
+        let mut changed = false;
+        let clamped_mentions = mentions.max(0);
+        for view_id in order {
+            if let Some(tab) = self.views.get_mut(view_id)
+                && tab.channel_id.as_deref() == Some(channel_id)
+                && (tab.has_unreads != has_unreads || tab.mentions != clamped_mentions)
+            {
+                tab.has_unreads = has_unreads;
+                tab.mentions = clamped_mentions;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn save_draft(&mut self, server_id: &ServerId, key: String, draft: ComposerDraft) {
+        self.composer_drafts.insert((server_id.clone(), key), draft);
+    }
+
+    pub fn remove_draft(&mut self, server_id: &ServerId, key: &str) {
+        self.composer_drafts
+            .remove(&(server_id.clone(), key.to_string()));
+    }
+
+    #[cfg(test)]
+    pub fn draft(&self, server_id: &ServerId, key: &str) -> Option<&ComposerDraft> {
+        self.composer_drafts
+            .get(&(server_id.clone(), key.to_string()))
+    }
+
+    pub fn server_drafts(&self, server_id: &ServerId) -> HashMap<String, ComposerDraft> {
+        self.composer_drafts
+            .iter()
+            .filter(|((sid, _), _)| sid == server_id)
+            .map(|((_, key), draft)| (key.clone(), draft.clone()))
+            .collect()
     }
 
     #[cfg(test)]
@@ -992,6 +1360,7 @@ impl ServerRuntime {
                 order,
             });
             self.last_active_server = order;
+            self.view_limit = floor_view_limit(self.view_limit, self.servers.len());
             (new_id, true)
         };
 
@@ -1014,8 +1383,10 @@ impl ServerRuntime {
             return Err(RuntimeError::CredentialStore(err));
         }
 
+        self.ensure_primary_tab(&server_id);
         if created_new {
             effects.shell.push(ShellSignal::ServersChanged);
+            effects.shell.push(ShellSignal::TabsChanged);
         }
 
         let slot = self.slots.entry(server_id.clone()).or_default();
@@ -1048,7 +1419,7 @@ impl ServerRuntime {
             server_url,
             session,
             own_status: slot.own_status.clone(),
-            restore_nav: self.navigation_states.remove(&server_id),
+            restore_nav: self.take_restore_nav(&server_id, None),
         });
         self.push_badge_signal_if_changed(&mut effects);
         Ok((server_id, effects))
@@ -1066,6 +1437,8 @@ impl ServerRuntime {
             .clear_server_session(active_id.as_str())
             .map_err(RuntimeError::CredentialStore)?;
         self.navigation_states.remove(&active_id);
+        self.collapse_to_primary_tab(&active_id);
+        self.clear_server_drafts(&active_id);
 
         if let Some(slot) = self.slots.get_mut(&active_id) {
             if let Some(prev_session) = slot.session.take() {
@@ -1079,6 +1452,7 @@ impl ServerRuntime {
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: active_id.clone(),
         });
+        effects.shell.push(ShellSignal::TabsChanged);
         effects.workspace = Some(WorkspaceTransition::ShowSignIn {
             server_url: active_entry.url,
             notice: None,
@@ -1112,13 +1486,18 @@ impl ServerRuntime {
             order,
         });
         let prev_active = self.last_active_server;
+        let prev_limit = self.view_limit;
         self.last_active_server = order;
+        self.view_limit = floor_view_limit(self.view_limit, self.servers.len());
 
         if let Err(err) = self.persist_config() {
             self.servers.pop();
             self.last_active_server = prev_active;
+            self.view_limit = prev_limit;
             return Err(err);
         }
+
+        self.ensure_primary_tab(&id);
 
         if let Some(info) = remote_info {
             self.remote_infos.insert(id.clone(), info);
@@ -1126,6 +1505,7 @@ impl ServerRuntime {
 
         let mut effects = RuntimeEffects::default();
         effects.shell.push(ShellSignal::ServersChanged);
+        effects.shell.push(ShellSignal::TabsChanged);
         effects.workspace = Some(WorkspaceTransition::ShowSignIn {
             server_url: normalized_url,
             notice: None,
@@ -1172,6 +1552,8 @@ impl ServerRuntime {
 
         if url_changed {
             self.navigation_states.remove(server_id);
+            self.collapse_to_primary_tab(server_id);
+            self.clear_server_drafts(server_id);
             self.remote_infos.remove(server_id);
             if let Some(slot) = self.slots.get_mut(server_id) {
                 slot.reset_live_state(true);
@@ -1179,6 +1561,7 @@ impl ServerRuntime {
             effects.ws.push(WebSocketEffect::Disconnect {
                 server_id: server_id.clone(),
             });
+            effects.shell.push(ShellSignal::TabsChanged);
             effects.tasks.push(NetworkTask::FetchRemoteInfo {
                 server_id: server_id.clone(),
                 server_url: normalized_url.clone(),
@@ -1298,6 +1681,8 @@ impl ServerRuntime {
             .map_err(RuntimeError::CredentialStore)?;
 
         self.navigation_states.remove(server_id);
+        self.remove_all_tabs_for_server(server_id);
+        self.clear_server_drafts(server_id);
         self.remote_infos.remove(server_id);
         self.slots.remove(server_id);
 
@@ -1306,6 +1691,7 @@ impl ServerRuntime {
             server_id: server_id.clone(),
         });
         effects.shell.push(ShellSignal::ServersChanged);
+        effects.shell.push(ShellSignal::TabsChanged);
 
         if removed_was_active {
             if let Some(next_id) = self.active_server_id() {
@@ -1328,6 +1714,8 @@ impl ServerRuntime {
             .clear_server_session(server_id.as_str())
             .map_err(RuntimeError::CredentialStore)?;
         self.navigation_states.remove(server_id);
+        self.collapse_to_primary_tab(server_id);
+        self.clear_server_drafts(server_id);
         if let Some(slot) = self.slots.get_mut(server_id) {
             slot.reset_live_state(true);
         }
@@ -1336,6 +1724,7 @@ impl ServerRuntime {
         effects.ws.push(WebSocketEffect::Disconnect {
             server_id: server_id.clone(),
         });
+        effects.shell.push(ShellSignal::TabsChanged);
         if self.active_server_id().as_ref() == Some(server_id) {
             effects.workspace = Some(WorkspaceTransition::ShowSignIn {
                 server_url: entry.url,
@@ -1362,9 +1751,19 @@ impl ServerRuntime {
             .clear_legacy_session()
             .map_err(RuntimeError::CredentialStore)?;
         self.navigation_states.clear();
+        let server_ids: Vec<ServerId> = self
+            .servers
+            .iter()
+            .map(|s| ServerId(s.id.clone()))
+            .collect();
+        for sid in server_ids {
+            self.collapse_to_primary_tab(&sid);
+        }
+        self.composer_drafts.clear();
         for slot in self.slots.values_mut() {
             slot.reset_live_state(true);
         }
+        effects.shell.push(ShellSignal::TabsChanged);
 
         if let Some(active) = self.active_server().cloned() {
             effects.workspace = Some(WorkspaceTransition::ShowSignIn {
@@ -1495,7 +1894,7 @@ impl ServerRuntime {
                     session: session.clone(),
                 });
                 if is_active {
-                    let restore_nav = self.navigation_states.remove(server_id);
+                    let restore_nav = self.take_restore_nav(server_id, None);
                     effects.workspace = Some(WorkspaceTransition::Activate {
                         server_id: server_id.clone(),
                         server_url: entry.url,
@@ -1540,59 +1939,94 @@ impl ServerRuntime {
         }
         let is_active = self.active_server_id().as_ref() == Some(server_id);
         let debounce = self.config.unread_sync_debounce;
-        let slot = self.slots.get_mut(server_id)?;
-        if slot.ws_generation != generation {
-            return None;
-        }
-
         let mut effects = RuntimeEffects::default();
-        let should_sync_unreads = matches!(
-            &event,
-            WebSocketEvent::Hello { .. }
-                | WebSocketEvent::Posted(_)
-                | WebSocketEvent::ChannelViewed
-                | WebSocketEvent::MultipleChannelsViewed
-                | WebSocketEvent::ChannelMemberUpdated
-        );
-        if should_sync_unreads {
-            slot.sync_generation = slot.sync_generation.next();
-            effects.timers.push(TimerEffect {
-                server_id: server_id.clone(),
-                generation: slot.sync_generation,
-                delay: debounce,
-            });
-        }
-
-        if is_active {
-            if let WebSocketEvent::StatusChange { user_id, status } = &event
-                && let Some(session) = slot.session.as_ref()
-                && session.user.id == *user_id
-            {
-                slot.own_status = Some(status.clone());
+        let (posted_info, bg_notif) = {
+            let slot = self.slots.get_mut(server_id)?;
+            if slot.ws_generation != generation {
+                return None;
             }
-            effects.active_ws_events.push(event);
-        } else {
-            match event {
-                WebSocketEvent::StatusChange { user_id, status } => {
-                    if let Some(session) = slot.session.as_ref()
-                        && session.user.id == user_id
-                    {
-                        slot.own_status = Some(status);
-                    }
+
+            let should_sync_unreads = matches!(
+                &event,
+                WebSocketEvent::Hello { .. }
+                    | WebSocketEvent::Posted(_)
+                    | WebSocketEvent::ChannelViewed
+                    | WebSocketEvent::MultipleChannelsViewed
+                    | WebSocketEvent::ChannelMemberUpdated
+            );
+            if should_sync_unreads {
+                slot.sync_generation = slot.sync_generation.next();
+                effects.timers.push(TimerEffect {
+                    server_id: server_id.clone(),
+                    generation: slot.sync_generation,
+                    delay: debounce,
+                });
+            }
+
+            if is_active {
+                if let WebSocketEvent::StatusChange { user_id, status } = &event
+                    && let Some(session) = slot.session.as_ref()
+                    && session.user.id == *user_id
+                {
+                    slot.own_status = Some(status.clone());
                 }
-                WebSocketEvent::Posted(posted) => {
-                    if let Some(session) = slot.session.clone() {
-                        effects.notifications.push(BackgroundNotification {
+                let posted_info = match &event {
+                    WebSocketEvent::Posted(posted) => slot
+                        .session
+                        .as_ref()
+                        .map(|s| (s.user.id.clone(), slot.crt_enabled, posted.clone())),
+                    _ => None,
+                };
+                (posted_info, None)
+            } else {
+                let bg_notif = match &event {
+                    WebSocketEvent::StatusChange { user_id, status } => {
+                        if let Some(session) = slot.session.as_ref()
+                            && session.user.id == *user_id
+                        {
+                            slot.own_status = Some(status.clone());
+                        }
+                        None
+                    }
+                    WebSocketEvent::Posted(posted) => {
+                        slot.session.clone().map(|session| BackgroundNotification {
                             server_id: server_id.clone(),
                             session,
                             own_status: slot.own_status.clone(),
                             crt_enabled: slot.crt_enabled,
-                            posted,
-                        });
+                            posted: posted.clone(),
+                        })
                     }
-                }
-                _ => {}
+                    _ => None,
+                };
+                (None, bg_notif)
             }
+        };
+
+        if is_active {
+            if let Some((own_id, crt_enabled, posted)) = posted_info
+                && self.apply_posted_to_non_active_tabs(
+                    server_id,
+                    &own_id,
+                    &posted,
+                    crt_enabled,
+                    true,
+                )
+            {
+                effects.shell.push(ShellSignal::TabsChanged);
+            }
+            effects.active_ws_events.push(event);
+        } else if let Some(notif) = bg_notif {
+            if self.apply_posted_to_non_active_tabs(
+                server_id,
+                &notif.session.user.id,
+                &notif.posted,
+                notif.crt_enabled,
+                false,
+            ) {
+                effects.shell.push(ShellSignal::TabsChanged);
+            }
+            effects.notifications.push(notif);
         }
         Some(effects)
     }
@@ -2206,6 +2640,8 @@ impl ServerRuntime {
                 "Failed to clear expired session for {server_id}: {err}"
             ));
         }
+        self.collapse_to_primary_tab(server_id);
+        self.clear_server_drafts(server_id);
         if let Some(slot) = self.slots.get_mut(server_id) {
             slot.mark_expired();
         }
@@ -2215,6 +2651,168 @@ impl ServerRuntime {
         effects.shell.push(ShellSignal::ServerSessionExpired {
             server_id: server_id.clone(),
         });
+        effects.shell.push(ShellSignal::TabsChanged);
+    }
+
+    fn ensure_primary_tab(&mut self, server_id: &ServerId) -> ViewId {
+        if let Some(order) = self.tab_order.get(server_id)
+            && !order.is_empty()
+        {
+            let has_primary = order
+                .iter()
+                .any(|id| self.views.get(id).is_some_and(|t| t.is_primary));
+            if !has_primary
+                && let Some(first_id) = order.first().cloned()
+                && let Some(tab) = self.views.get_mut(&first_id)
+            {
+                tab.is_primary = true;
+            }
+            if let Some(active) = self.active_tabs.get(server_id)
+                && order.contains(active)
+            {
+                return active.clone();
+            }
+            let first = order[0].clone();
+            self.active_tabs.insert(server_id.clone(), first.clone());
+            return first;
+        }
+        let primary = TabState::new_primary(server_id.clone());
+        let id = primary.id.clone();
+        self.views.insert(id.clone(), primary);
+        self.tab_order.insert(server_id.clone(), vec![id.clone()]);
+        self.active_tabs.insert(server_id.clone(), id.clone());
+        id
+    }
+
+    fn collapse_to_primary_tab(&mut self, server_id: &ServerId) {
+        let Some(order) = self.tab_order.get(server_id).cloned() else {
+            self.ensure_primary_tab(server_id);
+            return;
+        };
+        let keep_id = order
+            .iter()
+            .find(|id| self.views.get(*id).is_some_and(|t| t.is_primary))
+            .or_else(|| order.first())
+            .cloned();
+        for id in order {
+            if Some(&id) != keep_id.as_ref() {
+                self.views.remove(&id);
+            }
+        }
+        if let Some(id) = keep_id {
+            if let Some(tab) = self.views.get_mut(&id) {
+                tab.reset_for_session_teardown();
+            }
+            self.tab_order.insert(server_id.clone(), vec![id.clone()]);
+            self.active_tabs.insert(server_id.clone(), id);
+        } else {
+            self.ensure_primary_tab(server_id);
+        }
+    }
+
+    fn remove_all_tabs_for_server(&mut self, server_id: &ServerId) {
+        if let Some(order) = self.tab_order.remove(server_id) {
+            for id in order {
+                self.views.remove(&id);
+            }
+        }
+        self.active_tabs.remove(server_id);
+    }
+
+    fn clear_server_drafts(&mut self, server_id: &ServerId) {
+        self.composer_drafts.retain(|(sid, _), _| sid != server_id);
+    }
+
+    fn apply_posted_to_non_active_tabs(
+        &mut self,
+        server_id: &ServerId,
+        own_user_id: &str,
+        posted: &PostedEvent,
+        crt_enabled: bool,
+        server_is_active: bool,
+    ) -> bool {
+        if posted.post.user_id == own_user_id {
+            return false;
+        }
+        let is_root = posted.post.root_id.is_empty();
+        if crt_enabled && !is_root {
+            return false;
+        }
+        let Some(order) = self.tab_order.get(server_id) else {
+            return false;
+        };
+        let active_tab_id = self.active_tabs.get(server_id);
+        let is_mention = posted.mentions.iter().any(|id| id == own_user_id);
+        let mut changed = false;
+        for view_id in order {
+            if server_is_active && active_tab_id == Some(view_id) {
+                continue;
+            }
+            if let Some(tab) = self.views.get_mut(view_id)
+                && tab.channel_id.as_deref() == Some(posted.post.channel_id.as_str())
+            {
+                tab.has_unreads = true;
+                if is_mention {
+                    tab.mentions = tab.mentions.saturating_add(1);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn take_restore_nav(
+        &mut self,
+        server_id: &ServerId,
+        override_nav: Option<ServerNavigationState>,
+    ) -> Option<ServerNavigationState> {
+        let server_drafts = self.server_drafts(server_id);
+        if let Some(mut nav) = override_nav {
+            if let Some(active_id) = self.active_tabs.get(server_id).cloned()
+                && let Some(tab) = self.views.get_mut(&active_id)
+            {
+                if nav.active_team_id.is_some() {
+                    tab.team_id = nav.active_team_id.clone();
+                }
+                if nav.selected_channel_id.is_some() {
+                    tab.channel_id = nav.selected_channel_id.clone();
+                }
+                tab.active_thread_root_id = nav.active_thread_root_id.clone();
+            }
+            for (k, v) in server_drafts {
+                nav.composer_drafts.entry(k).or_insert(v);
+            }
+            return Some(nav);
+        }
+
+        let saved = self.navigation_states.remove(server_id);
+        let tab = self
+            .active_tabs
+            .get(server_id)
+            .and_then(|id| self.views.get(id));
+
+        if saved.is_none() && tab.is_none() && server_drafts.is_empty() {
+            return None;
+        }
+
+        let mut merged_drafts = server_drafts;
+        if let Some(ref s) = saved {
+            for (k, v) in &s.composer_drafts {
+                merged_drafts.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        Some(ServerNavigationState {
+            active_team_id: tab
+                .and_then(|t| t.team_id.clone())
+                .or_else(|| saved.as_ref().and_then(|s| s.active_team_id.clone())),
+            selected_channel_id: tab
+                .and_then(|t| t.channel_id.clone())
+                .or_else(|| saved.as_ref().and_then(|s| s.selected_channel_id.clone())),
+            active_thread_root_id: tab
+                .and_then(|t| t.active_thread_root_id.clone())
+                .or_else(|| saved.as_ref().and_then(|s| s.active_thread_root_id.clone())),
+            composer_drafts: merged_drafts,
+        })
     }
 
     fn active_is_compatible(&self) -> bool {
@@ -2232,6 +2830,21 @@ impl ServerRuntime {
         let (Some(active_id), Some(ctx)) = (self.active_server_id(), leaving) else {
             return;
         };
+        for (key, draft) in &ctx.navigation.composer_drafts {
+            self.composer_drafts
+                .insert((active_id.clone(), key.clone()), draft.clone());
+        }
+        if let Some(tab_id) = self.active_tabs.get(&active_id).cloned()
+            && let Some(tab) = self.views.get_mut(&tab_id)
+        {
+            if ctx.navigation.active_team_id.is_some() {
+                tab.team_id = ctx.navigation.active_team_id.clone();
+            }
+            if ctx.navigation.selected_channel_id.is_some() {
+                tab.channel_id = ctx.navigation.selected_channel_id.clone();
+            }
+            tab.active_thread_root_id = ctx.navigation.active_thread_root_id.clone();
+        }
         self.navigation_states
             .insert(active_id.clone(), ctx.navigation);
         let slot = self.slots.entry(active_id).or_default();
@@ -2256,7 +2869,7 @@ impl ServerRuntime {
             is_canonical_check: false,
         });
 
-        let restore_nav = override_nav.or_else(|| self.navigation_states.remove(&target_id));
+        let restore_nav = self.take_restore_nav(&target_id, override_nav);
 
         // Zero-reconnect instant promotion if target already has a live background session.
         if let Some(slot) = self.slots.get_mut(&target_id)
@@ -2353,8 +2966,13 @@ impl ServerRuntime {
 
     fn persist_config(&self) -> Result<(), RuntimeError> {
         if let Some(path) = self.config.config_path.as_deref() {
-            save_config(path, &self.servers, self.last_active_server)
-                .map_err(RuntimeError::ConfigIo)?;
+            save_config(
+                path,
+                &self.servers,
+                self.last_active_server,
+                self.view_limit(),
+            )
+            .map_err(RuntimeError::ConfigIo)?;
         }
         Ok(())
     }
