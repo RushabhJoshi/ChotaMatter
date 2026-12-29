@@ -871,7 +871,7 @@ impl LoginApp {
 
     pub(crate) fn set_tray_active(&mut self, tray_active: bool, cx: &mut Context<Self>) {
         self.close_lifecycle.set_tray_active(tray_active);
-        self.desktop_settings_modal.tray_active = tray_active;
+        self.desktop_settings_modal.set_tray_active(tray_active);
         if let Some(next_mode) = self.shell_coordinator.set_tray_active(tray_active) {
             cx.set_quit_mode(next_mode.to_gpui_quit_mode());
         }
@@ -964,40 +964,42 @@ impl LoginApp {
 
     /// Toggles `show_tray_icon` live without requiring a restart on macOS/Linux.
     /// Windows forces the **System Tray** enabled via `should_show_tray_icon`.
-    #[allow(dead_code)]
+    /// Rolls back cleanly without mutating shell state if persistence fails.
     pub(crate) fn set_desktop_show_tray_icon(
         &mut self,
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut next = self.desktop.settings().clone();
-        next.show_tray_icon = enabled;
-        self.desktop.update_settings(next);
-        if let Err(err) = self.desktop.save_settings() {
-            eprintln!("Warning: failed to save desktop settings: {err}");
+        if !self
+            .desktop_settings_modal
+            .set_show_tray_icon(enabled, &mut self.desktop)
+        {
+            cx.notify();
+            return self.close_lifecycle.tray_active();
         }
         let tray_active = if let Some(port) = self.desktop_shell_port.clone() {
             self.desktop_shell_coordinator
                 .on_settings_changed(self.desktop.settings(), port.as_ref())
         } else {
-            false
+            self.close_lifecycle.tray_active()
         };
         self.set_tray_active(tray_active, cx);
         tray_active
     }
 
     /// Updates `tray_icon_theme` live without requiring a restart.
-    #[allow(dead_code)]
+    /// Rolls back cleanly without mutating shell state if persistence fails.
     pub(crate) fn set_desktop_tray_icon_theme(
         &mut self,
         theme: desktop::TrayIconTheme,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut next = self.desktop.settings().clone();
-        next.tray_icon_theme = theme;
-        self.desktop.update_settings(next);
-        if let Err(err) = self.desktop.save_settings() {
-            eprintln!("Warning: failed to save desktop settings: {err}");
+        if !self
+            .desktop_settings_modal
+            .set_tray_icon_theme(theme, &mut self.desktop)
+        {
+            cx.notify();
+            return self.close_lifecycle.tray_active();
         }
         let tray_active = if let Some(port) = self.desktop_shell_port.clone() {
             self.desktop_shell_coordinator
@@ -1010,13 +1012,14 @@ impl LoginApp {
     }
 
     /// Updates `show_unread_badge` live without requiring a restart.
-    #[allow(dead_code)]
+    /// Rolls back cleanly without mutating shell state if persistence fails.
     pub(crate) fn set_desktop_show_unread_badge(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut next = self.desktop.settings().clone();
-        next.show_unread_badge = enabled;
-        self.desktop.update_settings(next);
-        if let Err(err) = self.desktop.save_settings() {
-            eprintln!("Warning: failed to save desktop settings: {err}");
+        if !self
+            .desktop_settings_modal
+            .set_show_unread_badge(enabled, &mut self.desktop)
+        {
+            cx.notify();
+            return;
         }
         if let Some(port) = self.desktop_shell_port.clone() {
             self.desktop_shell_coordinator
@@ -1138,6 +1141,7 @@ impl LoginApp {
                     px(window_bounds::MIN_WINDOW_HEIGHT as f32),
                 )),
                 app_id: Some(single_instance::APP_ID.to_string()),
+                icon: icons::window_icon(),
                 window_decorations: decorations,
                 ..TitleBar::window_options()
             },
@@ -2166,6 +2170,7 @@ impl LoginApp {
                                 px(servers::MIN_POPOUT_HEIGHT),
                             )),
                             app_id: Some(single_instance::APP_ID.to_string()),
+                            icon: icons::window_icon(),
                             window_decorations: self.desktop.window_decorations(),
                             ..TitleBar::window_options()
                         },
@@ -11251,13 +11256,20 @@ impl LoginApp {
             .shadow_md()
             .child(
                 div()
-                    .v_flex()
-                    .gap_1()
-                    .child(Label::new("Mattermost Sign In").text_xl().font_semibold())
+                    .h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icons::app_emblem(36.))
                     .child(
-                        Label::new("Sign in with your Mattermost credentials")
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
+                        div()
+                            .v_flex()
+                            .gap_0p5()
+                            .child(Label::new("ChotaMatter").text_xl().font_semibold())
+                            .child(
+                                Label::new("Sign in with your Mattermost credentials")
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
                     ),
             )
             .map(|this| match self.server_runtime.active_server() {
@@ -13211,6 +13223,162 @@ mod tests {
             .expect("read bounds")
             .expect("bounds flushed on tray quit");
         assert_eq!(saved, expected_bounds);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[gpui_kit::test]
+    fn desktop_tray_and_badge_settings_update_shell_live_and_rollback_without_stale_sync(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use crate::{
+            LoginApp, close_lifecycle, desktop, desktop_shell, mattermost, servers, tray_icons,
+            window_bounds,
+        };
+        use gpui_kit::AppContext as _;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "chotamatter-settings-live-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let data_dir = desktop::DataDir::from_custom(&temp_dir);
+        let (lifecycle, err) = desktop::DesktopLifecycle::load_or_default(
+            Some(data_dir.clone()),
+            &desktop::CliArgs::default(),
+        );
+        assert_eq!(err, None);
+
+        let initial_bounds = window_bounds::SavedWindowBounds {
+            x: 100,
+            y: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_bounds,
+            window_bounds::StartupWindowMode::Windowed,
+            Some(initial_bounds),
+        );
+        let runtime = servers::ServerRuntime::empty(
+            servers::RuntimeConfig::with_path(None),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        );
+        let client = mattermost::MattermostClient::new();
+
+        let port = desktop_shell::RecordingDesktopShellPort::new(true, false);
+        let port_arc: Arc<dyn desktop_shell::DesktopShellPort> = Arc::new(port.clone());
+
+        let app_entity = cx.new(|cx| {
+            let mut app =
+                LoginApp::new_headless_with_runtime(cx, lifecycle, client, runtime, tracker);
+            assert!(app.install_desktop_shell(port_arc.clone(), None, cx));
+            app
+        });
+
+        // 1. Live success path on Linux: show_tray_icon & tray_icon_theme immediately refresh shell.
+        app_entity.update(cx, |app, cx| {
+            app.desktop_settings_modal.open_with_platform(
+                &mut app.desktop,
+                None,
+                1,
+                true,
+                false,
+                close_lifecycle::ClosePlatform::Linux,
+            );
+            assert!(app.set_desktop_tray_icon_theme(desktop::TrayIconTheme::Light, cx));
+            assert_eq!(
+                app.desktop.settings().tray_icon_theme,
+                desktop::TrayIconTheme::Light
+            );
+            assert_eq!(
+                port.last_tray_request().expect("theme req").variant,
+                tray_icons::TrayIconVariant::Light
+            );
+
+            assert!(!app.set_desktop_show_tray_icon(false, cx));
+            assert!(!app.desktop.settings().show_tray_icon);
+            assert!(!app.desktop_settings_modal.tray_active);
+            assert!(!app.desktop_settings_modal.tray_icon_theme_enabled());
+            assert!(!port.last_tray_request().expect("hide req").visible);
+
+            assert!(app.set_desktop_show_tray_icon(true, cx));
+            assert!(app.desktop.settings().show_tray_icon);
+            assert!(app.desktop_settings_modal.tray_active);
+            assert!(app.desktop_settings_modal.tray_icon_theme_enabled());
+            assert!(port.last_tray_request().expect("show req").visible);
+        });
+
+        // 2. Live success path on Windows: show_unread_badge immediately updates shell coordinator.
+        app_entity.update(cx, |app, cx| {
+            app.desktop_settings_modal.open_with_platform(
+                &mut app.desktop,
+                None,
+                1,
+                true,
+                false,
+                close_lifecycle::ClosePlatform::Windows,
+            );
+            let badge_calls_before = port.badge_payloads().len();
+            app.set_desktop_show_unread_badge(false, cx);
+            assert!(!app.desktop.settings().show_unread_badge);
+            assert!(!app.desktop_shell_coordinator.show_unread_badge());
+            assert!(port.badge_payloads().len() > badge_calls_before);
+        });
+
+        // 3. Save failure rollback: replace config.json with a directory so saves fail.
+        // Neither DesktopSettings nor DesktopShellCoordinator / RecordingDesktopShellPort may mutate.
+        let _ = std::fs::remove_file(data_dir.config_path());
+        std::fs::create_dir_all(data_dir.config_path()).expect("create blocking config dir");
+
+        app_entity.update(cx, |app, cx| {
+            app.desktop_settings_modal.open_with_platform(
+                &mut app.desktop,
+                None,
+                1,
+                true,
+                false,
+                close_lifecycle::ClosePlatform::Linux,
+            );
+            let tray_calls_before = port.tray_requests().len();
+            let badge_calls_before = port.badge_payloads().len();
+
+            // show_tray_icon failure must keep tray active and not emit a tray hide request.
+            assert!(app.set_desktop_show_tray_icon(false, cx));
+            assert!(app.desktop.settings().show_tray_icon);
+            assert!(app.desktop_settings_modal.settings_error.is_some());
+            assert!(app.desktop_settings_modal.tray_active);
+            assert_eq!(port.tray_requests().len(), tray_calls_before);
+
+            // tray_icon_theme failure must keep Light and not emit a tray request.
+            app.desktop_settings_modal.settings_error = None;
+            assert!(app.set_desktop_tray_icon_theme(desktop::TrayIconTheme::Dark, cx));
+            assert_eq!(
+                app.desktop.settings().tray_icon_theme,
+                desktop::TrayIconTheme::Light
+            );
+            assert!(app.desktop_settings_modal.settings_error.is_some());
+            assert_eq!(port.tray_requests().len(), tray_calls_before);
+
+            // show_unread_badge failure must keep false and not emit a badge update.
+            app.desktop_settings_modal.open_with_platform(
+                &mut app.desktop,
+                None,
+                1,
+                true,
+                false,
+                close_lifecycle::ClosePlatform::Windows,
+            );
+            app.set_desktop_show_unread_badge(true, cx);
+            assert!(!app.desktop.settings().show_unread_badge);
+            assert!(!app.desktop_shell_coordinator.show_unread_badge());
+            assert!(app.desktop_settings_modal.settings_error.is_some());
+            assert_eq!(port.badge_payloads().len(), badge_calls_before);
+        });
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
