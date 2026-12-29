@@ -11,11 +11,18 @@ use std::thread::ThreadId;
 
 use crate::close_lifecycle::ClosePlatform;
 use crate::desktop::{DesktopSettings, TrayIconTheme};
-use crate::servers::ShellBadgeSnapshot;
+use crate::servers::{ServerId, ShellBadgeSnapshot};
 use crate::tray_icons::{RgbaImageBuffer, TrayIconVariant, TrayVisualState, render_tray_icon};
+use crate::wake_channel;
 
 pub const DEFAULT_APP_NAME: &str = "ChotaMatter";
 pub const DEFAULT_TRAY_ICON_SIZE: u32 = 32;
+
+pub const MAX_TRAY_SERVERS: usize = 9;
+pub const MAX_TRAY_SERVER_NAME_CHARS: usize = 50;
+pub const TRAY_MENU_ID_SETTINGS: &str = "chotamatter.tray.settings";
+pub const TRAY_MENU_ID_QUIT: &str = "chotamatter.tray.quit";
+pub const TRAY_MENU_ID_SERVER_PREFIX: &str = "chotamatter.tray.server:";
 
 pub const TRAY_TOOLTIP_UNREAD: &str = "You have unread channels";
 pub const TRAY_TOOLTIP_MENTION: &str = "You have been mentioned";
@@ -147,13 +154,212 @@ pub fn parse_gsettings_gtk_theme(output: &str) -> Option<bool> {
     }
 }
 
-/// Menu item specification sent across [`DesktopShellPort`] (populated by #68).
+/// Menu item specification sent across [`DesktopShellPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayMenuItemSpec {
     Server { id: String, label: String },
     Settings { label: String },
     Quit { label: String },
     Separator,
+}
+
+/// Truncates a **Server** name for the **System Tray** context menu at
+/// [`MAX_TRAY_SERVER_NAME_CHARS`] Unicode scalar values with ASCII `...`.
+pub fn truncate_tray_server_label(name: &str) -> String {
+    if name.chars().count() > MAX_TRAY_SERVER_NAME_CHARS {
+        let mut truncated: String = name.chars().take(MAX_TRAY_SERVER_NAME_CHARS).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        name.to_string()
+    }
+}
+
+/// OS-conventional Settings label for the **System Tray** context menu.
+pub const fn tray_settings_label(platform: ClosePlatform) -> &'static str {
+    match platform {
+        ClosePlatform::MacOs => "Preferences…",
+        ClosePlatform::Windows | ClosePlatform::Linux => "Settings…",
+    }
+}
+
+/// Builds the **System Tray** context menu specification:
+/// up to the first 9 ordered **Servers** (truncated at 50 chars with `...`),
+/// separator, `Preferences…` (macOS) / `Settings…` (Windows/Linux),
+/// separator, and `Quit`.
+pub fn build_tray_menu_spec(
+    servers: &[(ServerId, String)],
+    platform: ClosePlatform,
+) -> Vec<TrayMenuItemSpec> {
+    let mut items = Vec::with_capacity(servers.len().min(MAX_TRAY_SERVERS) + 4);
+    for (id, name) in servers.iter().take(MAX_TRAY_SERVERS) {
+        items.push(TrayMenuItemSpec::Server {
+            id: id.0.clone(),
+            label: truncate_tray_server_label(name),
+        });
+    }
+    items.push(TrayMenuItemSpec::Separator);
+    items.push(TrayMenuItemSpec::Settings {
+        label: tray_settings_label(platform).to_string(),
+    });
+    items.push(TrayMenuItemSpec::Separator);
+    items.push(TrayMenuItemSpec::Quit {
+        label: "Quit".to_string(),
+    });
+    items
+}
+
+/// Typed **System Tray** click and menu events forwarded onto the GPUI UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayEvent {
+    Click,
+    SwitchServer(ServerId),
+    OpenSettings,
+    Quit,
+}
+
+/// Guarded action produced after checking close-confirmation modal state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayAction {
+    RestoreMainWindow,
+    SwitchServer(ServerId),
+    OpenSettings,
+    Quit,
+    Ignore,
+}
+
+/// Parses a `muda` menu item ID emitted by the **System Tray** context menu.
+pub fn parse_tray_menu_event(menu_id: &str) -> Option<TrayEvent> {
+    if menu_id == TRAY_MENU_ID_SETTINGS {
+        Some(TrayEvent::OpenSettings)
+    } else if menu_id == TRAY_MENU_ID_QUIT {
+        Some(TrayEvent::Quit)
+    } else if let Some(rest) = menu_id.strip_prefix(TRAY_MENU_ID_SERVER_PREFIX)
+        && !rest.is_empty()
+    {
+        Some(TrayEvent::SwitchServer(ServerId(rest.to_string())))
+    } else {
+        None
+    }
+}
+
+/// Maps a raw `tray-icon` click event to [`TrayEvent`] according to OS convention.
+///
+/// - macOS left-click opens the context menu (handled natively via `with_menu_on_left_click(true)`).
+/// - Windows/Linux left-click release (`MouseButtonState::Up`) restores/recreates the **Main Window**.
+/// - Right-clicks open the context menu natively and do not emit [`TrayEvent::Click`].
+pub const fn map_tray_click_event(
+    platform: ClosePlatform,
+    button: tray_icon::MouseButton,
+    button_state: tray_icon::MouseButtonState,
+) -> Option<TrayEvent> {
+    match platform {
+        ClosePlatform::MacOs => None,
+        ClosePlatform::Windows | ClosePlatform::Linux => {
+            if matches!(button, tray_icon::MouseButton::Left)
+                && matches!(button_state, tray_icon::MouseButtonState::Up)
+            {
+                Some(TrayEvent::Click)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Resolves a [`TrayEvent`] against whether a close/minimize confirmation dialog is open.
+///
+/// Both `OpenSettings` and `SwitchServer` are ignored while a confirmation dialog is open so
+/// tray clicks cannot bypass or stack behind the modal prompt.
+pub fn resolve_tray_event(event: TrayEvent, close_dialog_open: bool) -> TrayAction {
+    match event {
+        TrayEvent::Click => TrayAction::RestoreMainWindow,
+        TrayEvent::SwitchServer(server_id) => {
+            if close_dialog_open {
+                TrayAction::Ignore
+            } else {
+                TrayAction::SwitchServer(server_id)
+            }
+        }
+        TrayEvent::OpenSettings => {
+            if close_dialog_open {
+                TrayAction::Ignore
+            } else {
+                TrayAction::OpenSettings
+            }
+        }
+        TrayEvent::Quit => TrayAction::Quit,
+    }
+}
+
+/// Builds a `muda` context menu from [`TrayMenuItemSpec`] items.
+pub fn build_muda_tray_menu(items: &[TrayMenuItemSpec]) -> Result<tray_icon::menu::Menu, String> {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let menu = Menu::new();
+    for item in items {
+        match item {
+            TrayMenuItemSpec::Server { id, label } => {
+                let menu_item = MenuItem::with_id(
+                    format!("{TRAY_MENU_ID_SERVER_PREFIX}{id}"),
+                    label,
+                    true,
+                    None,
+                );
+                menu.append(&menu_item)
+                    .map_err(|e| format!("failed to append server menu item: {e}"))?;
+            }
+            TrayMenuItemSpec::Settings { label } => {
+                let menu_item = MenuItem::with_id(TRAY_MENU_ID_SETTINGS, label, true, None);
+                menu.append(&menu_item)
+                    .map_err(|e| format!("failed to append settings menu item: {e}"))?;
+            }
+            TrayMenuItemSpec::Quit { label } => {
+                let menu_item = MenuItem::with_id(TRAY_MENU_ID_QUIT, label, true, None);
+                menu.append(&menu_item)
+                    .map_err(|e| format!("failed to append quit menu item: {e}"))?;
+            }
+            TrayMenuItemSpec::Separator => {
+                menu.append(&PredefinedMenuItem::separator())
+                    .map_err(|e| format!("failed to append menu separator: {e}"))?;
+            }
+        }
+    }
+    Ok(menu)
+}
+
+/// Installs global `tray-icon` click and `muda` menu event handlers forwarding typed
+/// [`TrayEvent`] values over `sender`.
+pub fn install_tray_event_handlers(sender: wake_channel::Sender<TrayEvent>) {
+    let click_tx = sender.clone();
+    tray_icon::TrayIconEvent::set_event_handler(Some(move |event: tray_icon::TrayIconEvent| {
+        if let tray_icon::TrayIconEvent::Click {
+            id,
+            button,
+            button_state,
+            ..
+        } = event
+            && id.0 == crate::single_instance::APP_ID
+            && let Some(tray_event) =
+                map_tray_click_event(ClosePlatform::current(), button, button_state)
+        {
+            let _ = click_tx.send(tray_event);
+        }
+    }));
+
+    let menu_tx = sender;
+    tray_icon::menu::MenuEvent::set_event_handler(Some(std::sync::Arc::new(
+        move |event: tray_icon::menu::MenuEvent| {
+            if let Some(tray_event) = parse_tray_menu_event(&event.id.0) {
+                let _ = menu_tx.send(tray_event);
+            }
+        },
+    )));
+}
+
+/// Clears the global `muda` menu event handler on shutdown.
+pub fn clear_tray_event_handlers() {
+    tray_icon::menu::MenuEvent::set_event_handler(None);
 }
 
 /// Full **System Tray** update request applied through [`DesktopShellPort`].
@@ -325,6 +531,12 @@ pub trait DesktopShellPort: Send + Sync {
 
     /// Queries the OS/taskbar dark mode preference (`true` when taskbar/panel is dark).
     fn is_system_dark_mode(&self) -> bool;
+
+    /// Attaches or clears the native **Main Window** handle (used by Windows taskbar overlays).
+    fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {}
+
+    /// Tears down OS shell resources (tray icon, event handlers, overlay badge) on app quit.
+    fn shutdown(&self) {}
 }
 
 /// Sans-I/O coordinator that projects settings, badges, menu items, and OS appearance
@@ -528,6 +740,7 @@ pub struct OsDesktopShellAdapter {
 struct OsTrayState {
     last_active: bool,
     last_error: Option<String>,
+    last_applied_menu: Vec<TrayMenuItemSpec>,
     #[cfg(target_os = "windows")]
     main_window_hwnd: Option<isize>,
 }
@@ -581,16 +794,35 @@ impl OsDesktopShellAdapter {
         self.set_main_window_hwnd(hwnd);
     }
 
+    /// Explicitly destroys the live **System Tray** icon and clears Windows badge state.
+    pub fn destroy_tray(&self) {
+        clear_tray_event_handlers();
+        if std::thread::current().id() == self.owner_thread {
+            LIVE_TRAY_ICON.with(|slot| {
+                slot.borrow_mut().take();
+            });
+            #[cfg(target_os = "windows")]
+            LIVE_WINDOWS_BADGE.with(|slot| {
+                slot.borrow_mut().clear();
+            });
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.last_active = false;
+            st.last_applied_menu.clear();
+        }
+    }
+
     fn apply_tray_on_owner_thread(&self, request: &TrayApplyRequest) -> bool {
         if !request.visible {
+            // Destroy the live tray handle so toggling `show_tray_icon` off on macOS/Linux
+            // genuinely removes the System Tray icon without requiring a restart.
             LIVE_TRAY_ICON.with(|slot| {
-                if let Some(tray) = slot.borrow().as_ref() {
-                    let _ = tray.set_visible(false);
-                }
+                slot.borrow_mut().take();
             });
             if let Ok(mut st) = self.state.lock() {
                 st.last_active = false;
                 st.last_error = None;
+                st.last_applied_menu.clear();
             }
             return false;
         }
@@ -604,6 +836,7 @@ impl OsDesktopShellAdapter {
             });
             if let Ok(mut st) = self.state.lock() {
                 st.last_active = false;
+                st.last_applied_menu.clear();
                 st.last_error = Some(
                     "org.kde.StatusNotifierWatcher is not available on session bus".to_string(),
                 );
@@ -621,6 +854,12 @@ impl OsDesktopShellAdapter {
                 return false;
             }
         };
+
+        let menu_changed = self
+            .state
+            .lock()
+            .map(|st| st.last_applied_menu != request.menu)
+            .unwrap_or(true);
 
         let result = LIVE_TRAY_ICON.with(|slot| -> Result<(), String> {
             let mut borrow = slot.borrow_mut();
@@ -643,15 +882,22 @@ impl OsDesktopShellAdapter {
                 existing
                     .set_tooltip(Some(request.tooltip.as_str()))
                     .map_err(|e| format!("set_tooltip failed: {e}"))?;
+                if menu_changed {
+                    let menu = build_muda_tray_menu(&request.menu)?;
+                    existing.set_menu(Some(Box::new(menu)));
+                }
                 existing
                     .set_visible(true)
                     .map_err(|e| format!("set_visible failed: {e}"))?;
                 Ok(())
             } else {
+                let menu = build_muda_tray_menu(&request.menu)?;
                 let builder = tray_icon::TrayIconBuilder::new()
                     .with_id(crate::single_instance::APP_ID)
                     .with_tooltip(request.tooltip.as_str())
-                    .with_menu_on_left_click(cfg!(target_os = "macos"));
+                    .with_menu(Box::new(menu))
+                    .with_menu_on_left_click(cfg!(target_os = "macos"))
+                    .with_menu_on_right_click(true);
 
                 #[cfg(target_os = "macos")]
                 let builder = if request.is_template {
@@ -675,6 +921,7 @@ impl OsDesktopShellAdapter {
                 if let Ok(mut st) = self.state.lock() {
                     st.last_active = true;
                     st.last_error = None;
+                    st.last_applied_menu = request.menu.clone();
                 }
                 true
             }
@@ -756,6 +1003,61 @@ impl DesktopShellPort for OsDesktopShellAdapter {
     fn is_system_dark_mode(&self) -> bool {
         query_os_system_dark_mode()
     }
+
+    fn set_main_window_hwnd(&self, hwnd: Option<isize>) {
+        OsDesktopShellAdapter::set_main_window_hwnd(self, hwnd);
+    }
+
+    fn shutdown(&self) {
+        self.destroy_tray();
+    }
+}
+
+/// Hides a Win32 window via `ShowWindow(SW_HIDE)` so it disappears from the taskbar while
+/// keeping the `HWND`, WebSockets, and taskbar overlay badge state intact.
+#[cfg(target_os = "windows")]
+pub fn hide_window_native<W: raw_window_handle::HasWindowHandle>(window: &W) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+
+    let Some(hwnd_raw) = window.window_handle().ok().and_then(|h| match h.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    // SAFETY: `hwnd_raw` comes directly from GPUI's live `HasWindowHandle` on the UI thread.
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd_raw as *mut c_void), SW_HIDE);
+    }
+    true
+}
+
+/// Restores a hidden or minimized Win32 window via `ShowWindow(SW_RESTORE | SW_SHOW)`.
+#[cfg(target_os = "windows")]
+pub fn show_window_native<W: raw_window_handle::HasWindowHandle>(window: &W) -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, ShowWindow};
+
+    let Some(hwnd_raw) = window.window_handle().ok().and_then(|h| match h.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    // SAFETY: `hwnd_raw` comes directly from GPUI's live `HasWindowHandle` on the UI thread.
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let cmd = if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindow(hwnd, cmd);
+    }
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -1105,6 +1407,8 @@ struct RecordingShellState {
     system_dark: bool,
     tray_requests: Vec<TrayApplyRequest>,
     badge_payloads: Vec<AppBadgePayload>,
+    main_window_hwnds: Vec<Option<isize>>,
+    shutdown_calls: usize,
 }
 
 #[cfg(test)]
@@ -1115,6 +1419,8 @@ impl Default for RecordingShellState {
             system_dark: false,
             tray_requests: Vec::new(),
             badge_payloads: Vec::new(),
+            main_window_hwnds: Vec::new(),
+            shutdown_calls: 0,
         }
     }
 }
@@ -1128,6 +1434,8 @@ impl RecordingDesktopShellPort {
                 system_dark,
                 tray_requests: Vec::new(),
                 badge_payloads: Vec::new(),
+                main_window_hwnds: Vec::new(),
+                shutdown_calls: 0,
             })),
         }
     }
@@ -1156,6 +1464,10 @@ impl RecordingDesktopShellPort {
     pub fn badge_payloads(&self) -> Vec<AppBadgePayload> {
         self.inner.lock().expect("lock").badge_payloads.clone()
     }
+
+    pub fn shutdown_calls(&self) -> usize {
+        self.inner.lock().expect("lock").shutdown_calls
+    }
 }
 
 #[cfg(test)]
@@ -1176,6 +1488,18 @@ impl DesktopShellPort for RecordingDesktopShellPort {
 
     fn is_system_dark_mode(&self) -> bool {
         self.inner.lock().expect("lock").system_dark
+    }
+
+    fn set_main_window_hwnd(&self, hwnd: Option<isize>) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .main_window_hwnds
+            .push(hwnd);
+    }
+
+    fn shutdown(&self) {
+        self.inner.lock().expect("lock").shutdown_calls += 1;
     }
 }
 
@@ -1649,5 +1973,203 @@ mod tests {
                 AppBadgePayload::Clear,
             ]
         );
+    }
+
+    #[test]
+    fn tray_menu_spec_caps_at_nine_servers_truncates_utf8_at_50_chars_and_localizes_settings() {
+        // 0 servers still includes both separators, Settings/Preferences, and Quit.
+        assert_eq!(
+            build_tray_menu_spec(&[], ClosePlatform::MacOs),
+            vec![
+                TrayMenuItemSpec::Separator,
+                TrayMenuItemSpec::Settings {
+                    label: "Preferences…".to_string(),
+                },
+                TrayMenuItemSpec::Separator,
+                TrayMenuItemSpec::Quit {
+                    label: "Quit".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            build_tray_menu_spec(&[], ClosePlatform::Windows),
+            vec![
+                TrayMenuItemSpec::Separator,
+                TrayMenuItemSpec::Settings {
+                    label: "Settings…".to_string(),
+                },
+                TrayMenuItemSpec::Separator,
+                TrayMenuItemSpec::Quit {
+                    label: "Quit".to_string(),
+                },
+            ]
+        );
+
+        // 11 servers: only first 9 appear; 50-char label stays exact; 51-char ASCII and
+        // 51-char Unicode labels truncate at 50 Unicode scalar values + ASCII "...".
+        let exact_50 = "a".repeat(50);
+        let over_50_ascii = format!("{}Z", "b".repeat(50));
+        let over_50_unicode = format!("{}🚀", "é".repeat(50));
+        let mut servers: Vec<(crate::servers::ServerId, String)> = (1..=11)
+            .map(|i| {
+                (
+                    crate::servers::ServerId(format!("s{i}")),
+                    format!("Server {i}"),
+                )
+            })
+            .collect();
+        servers[0].1 = exact_50.clone();
+        servers[1].1 = over_50_ascii;
+        servers[2].1 = over_50_unicode;
+
+        let menu = build_tray_menu_spec(&servers, ClosePlatform::Linux);
+        assert_eq!(menu.len(), 9 + 4);
+        assert_eq!(
+            menu[0],
+            TrayMenuItemSpec::Server {
+                id: "s1".to_string(),
+                label: exact_50,
+            }
+        );
+        assert_eq!(
+            menu[1],
+            TrayMenuItemSpec::Server {
+                id: "s2".to_string(),
+                label: format!("{}...", "b".repeat(50)),
+            }
+        );
+        assert_eq!(
+            menu[2],
+            TrayMenuItemSpec::Server {
+                id: "s3".to_string(),
+                label: format!("{}...", "é".repeat(50)),
+            }
+        );
+        assert_eq!(
+            menu[8],
+            TrayMenuItemSpec::Server {
+                id: "s9".to_string(),
+                label: "Server 9".to_string(),
+            }
+        );
+        assert_eq!(menu[9], TrayMenuItemSpec::Separator);
+        assert_eq!(
+            menu[10],
+            TrayMenuItemSpec::Settings {
+                label: "Settings…".to_string(),
+            }
+        );
+        assert_eq!(menu[11], TrayMenuItemSpec::Separator);
+        assert_eq!(
+            menu[12],
+            TrayMenuItemSpec::Quit {
+                label: "Quit".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn tray_event_parsing_click_mapping_and_close_dialog_guards() {
+        // Menu ID parsing round-trips cleanly.
+        assert_eq!(
+            parse_tray_menu_event(TRAY_MENU_ID_SETTINGS),
+            Some(TrayEvent::OpenSettings)
+        );
+        assert_eq!(
+            parse_tray_menu_event(TRAY_MENU_ID_QUIT),
+            Some(TrayEvent::Quit)
+        );
+        assert_eq!(
+            parse_tray_menu_event(&format!("{TRAY_MENU_ID_SERVER_PREFIX}srv-42")),
+            Some(TrayEvent::SwitchServer(crate::servers::ServerId(
+                "srv-42".to_string()
+            )))
+        );
+        assert_eq!(parse_tray_menu_event(TRAY_MENU_ID_SERVER_PREFIX), None);
+        assert_eq!(parse_tray_menu_event("unknown.id"), None);
+
+        // macOS left click opens context menu instead of emitting TrayEvent::Click.
+        assert_eq!(
+            map_tray_click_event(
+                ClosePlatform::MacOs,
+                tray_icon::MouseButton::Left,
+                tray_icon::MouseButtonState::Up,
+            ),
+            None
+        );
+        // Windows/Linux left click Up emits Click; Down and Right clicks are ignored.
+        for platform in [ClosePlatform::Windows, ClosePlatform::Linux] {
+            assert_eq!(
+                map_tray_click_event(
+                    platform,
+                    tray_icon::MouseButton::Left,
+                    tray_icon::MouseButtonState::Up,
+                ),
+                Some(TrayEvent::Click)
+            );
+            assert_eq!(
+                map_tray_click_event(
+                    platform,
+                    tray_icon::MouseButton::Left,
+                    tray_icon::MouseButtonState::Down,
+                ),
+                None
+            );
+            assert_eq!(
+                map_tray_click_event(
+                    platform,
+                    tray_icon::MouseButton::Right,
+                    tray_icon::MouseButtonState::Up,
+                ),
+                None
+            );
+        }
+
+        // Close-confirmation dialog guards BOTH OpenSettings AND SwitchServer.
+        assert_eq!(
+            resolve_tray_event(TrayEvent::OpenSettings, true),
+            TrayAction::Ignore
+        );
+        assert_eq!(
+            resolve_tray_event(
+                TrayEvent::SwitchServer(crate::servers::ServerId("s1".to_string())),
+                true
+            ),
+            TrayAction::Ignore
+        );
+        assert_eq!(
+            resolve_tray_event(TrayEvent::Click, true),
+            TrayAction::RestoreMainWindow
+        );
+        assert_eq!(resolve_tray_event(TrayEvent::Quit, true), TrayAction::Quit);
+
+        // When no dialog is open, all events route normally.
+        assert_eq!(
+            resolve_tray_event(TrayEvent::OpenSettings, false),
+            TrayAction::OpenSettings
+        );
+        assert_eq!(
+            resolve_tray_event(
+                TrayEvent::SwitchServer(crate::servers::ServerId("s1".to_string())),
+                false
+            ),
+            TrayAction::SwitchServer(crate::servers::ServerId("s1".to_string()))
+        );
+    }
+
+    #[test]
+    fn muda_tray_menu_builds_without_error_from_spec() {
+        let servers = vec![
+            (
+                crate::servers::ServerId("srv-1".to_string()),
+                "Alpha".to_string(),
+            ),
+            (
+                crate::servers::ServerId("srv-2".to_string()),
+                "Beta".to_string(),
+            ),
+        ];
+        let spec = build_tray_menu_spec(&servers, ClosePlatform::Linux);
+        assert!(build_muda_tray_menu(&spec).is_ok());
     }
 }
