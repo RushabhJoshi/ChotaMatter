@@ -608,12 +608,9 @@ pub fn render_custom_status_modal(
                                             }
                                         })),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&app.custom_status_text_input).small()),
-                                )
+                                .child(div().flex_1().min_w_0().child(
+                                    Input::new(&app.views().custom_status_text_input).small(),
+                                ))
                                 .child(Label::new(format!("{remaining}")).text_xs().text_color(
                                     if remaining == 0 {
                                         cx.theme().danger
@@ -657,7 +654,10 @@ pub fn render_custom_status_modal(
                                     .border_1()
                                     .border_color(cx.theme().border)
                                     .bg(cx.theme().background)
-                                    .child(Input::new(&app.custom_status_emoji_query_input).small())
+                                    .child(
+                                        Input::new(&app.views().custom_status_emoji_query_input)
+                                            .small(),
+                                    )
                                     .child(
                                         div()
                                             .h_flex()
@@ -874,7 +874,8 @@ pub fn render_custom_status_modal(
                                                         )
                                                         .child(
                                                             Input::new(
-                                                                &app.custom_status_date_input,
+                                                                &app.views()
+                                                                    .custom_status_date_input,
                                                             )
                                                             .small(),
                                                         ),
@@ -893,7 +894,8 @@ pub fn render_custom_status_modal(
                                                         )
                                                         .child(
                                                             Input::new(
-                                                                &app.custom_status_time_input,
+                                                                &app.views()
+                                                                    .custom_status_time_input,
                                                             )
                                                             .small(),
                                                         ),

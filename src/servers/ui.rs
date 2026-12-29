@@ -1289,7 +1289,7 @@ fn render_add_server_card(
                 .v_flex()
                 .gap_1p5()
                 .child(Label::new("Server URL").text_sm().font_medium())
-                .child(Input::new(&app.add_server_url_input))
+                .child(Input::new(&app.views().add_server_url_input))
                 .when(show_feedback, |this| {
                     this.child(render_url_validation_feedback(
                         is_validating,
@@ -1304,7 +1304,7 @@ fn render_add_server_card(
                 .v_flex()
                 .gap_1p5()
                 .child(Label::new("Server Display Name").text_sm().font_medium())
-                .child(Input::new(&app.add_server_name_input))
+                .child(Input::new(&app.views().add_server_name_input))
                 .child(
                     Label::new(
                         "Shown in the Server Switcher. Auto-filled from the server if left blank.",
@@ -1850,7 +1850,7 @@ pub(crate) fn render_edit_server_modal(
                         .v_flex()
                         .gap_1p5()
                         .child(Label::new("Server URL").text_sm().font_medium())
-                        .child(Input::new(&app.edit_server_url_input))
+                        .child(Input::new(&app.views().edit_server_url_input))
                         .when(show_feedback, |this| {
                             this.child(render_url_validation_feedback(
                                 is_validating,
@@ -1874,7 +1874,7 @@ pub(crate) fn render_edit_server_modal(
                         .v_flex()
                         .gap_1p5()
                         .child(Label::new("Server Display Name").text_sm().font_medium())
-                        .child(Input::new(&app.edit_server_name_input)),
+                        .child(Input::new(&app.views().edit_server_name_input)),
                 )
                 .child(
                     h_flex()

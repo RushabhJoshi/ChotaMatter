@@ -1103,7 +1103,7 @@ pub fn render_dnd_custom_time_modal(
                                         .font_medium()
                                         .text_color(cx.theme().foreground),
                                 )
-                                .child(Input::new(&app.dnd_custom_date_input)),
+                                .child(Input::new(&app.views().dnd_custom_date_input)),
                         )
                         .child(
                             div()
@@ -1116,7 +1116,7 @@ pub fn render_dnd_custom_time_modal(
                                         .font_medium()
                                         .text_color(cx.theme().foreground),
                                 )
-                                .child(Input::new(&app.dnd_custom_time_input)),
+                                .child(Input::new(&app.views().dnd_custom_time_input)),
                         ),
                 )
                 .when_some(modal.error.as_ref(), |this, err| {

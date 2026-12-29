@@ -269,7 +269,7 @@ fn render_sidebar_filters(app: &LoginApp, cx: &mut Context<LoginApp>) -> impl In
                 .gap_1p5()
                 .child(
                     div().flex_1().min_w_0().child(
-                        Input::new(&app.filter_input)
+                        Input::new(&app.views().filter_input)
                             .small()
                             .prefix(icon(
                                 AssetIconName::Search,

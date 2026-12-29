@@ -1047,171 +1047,172 @@ fn render_security_tab_sections(
     let password_expanded = modal.expanded_security_section == Some(SecuritySection::Password);
     let is_busy = modal.is_busy();
 
-    let password_section =
-        if !password_expanded {
-            div()
-                .id("security-row-password")
-                .h_flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_1()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Label::new("Password")
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(cx.theme().foreground),
+    let password_section = if !password_expanded {
+        div()
+            .id("security-row-password")
+            .h_flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new("Password")
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .when(lock_reason.is_some(), |this| {
+                                this.child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(rem(4.))
+                                        .bg(cx.theme().secondary)
+                                        .child(icon(
+                                            AssetIconName::Lock,
+                                            11.,
+                                            cx.theme().muted_foreground,
+                                            cx,
+                                        ))
+                                        .child(
+                                            Label::new("Locked")
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground),
+                                        ),
                                 )
-                                .when(lock_reason.is_some(), |this| {
-                                    this.child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(rem(4.))
-                                            .bg(cx.theme().secondary)
-                                            .child(icon(
-                                                AssetIconName::Lock,
-                                                11.,
-                                                cx.theme().muted_foreground,
-                                                cx,
-                                            ))
-                                            .child(
-                                                Label::new("Locked")
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Label::new(lock_reason.clone().unwrap_or_else(|| {
+                            }),
+                    )
+                    .child(
+                        Label::new(
+                            lock_reason.clone().unwrap_or_else(|| {
                                 "Click 'Edit' to update your password".to_string()
-                            }))
+                            }),
+                        )
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    ),
+            )
+            .when(lock_reason.is_none(), |this| {
+                this.child(
+                    Button::new("security-edit-password")
+                        .small()
+                        .ghost()
+                        .disabled(is_busy)
+                        .label("Edit")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.begin_security_edit(SecuritySection::Password, window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    } else {
+        let is_saving = modal.is_saving;
+        div()
+            .id("security-editor-password")
+            .v_flex()
+            .w_full()
+            .gap_3()
+            .p_4()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Label::new("Password")
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("Current Password")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(Input::new(&app.views().profile_current_password_input).small()),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("New Password")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(Input::new(&app.views().profile_new_password_input).small()),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap_1()
+                            .child(
+                                Label::new("Confirm New Password")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(Input::new(&app.views().profile_confirm_password_input).small()),
+                    )
+                    .child(
+                        Label::new(rules.requirements_summary())
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .when(lock_reason.is_none(), |this| {
-                    this.child(
-                        Button::new("security-edit-password")
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        Button::new("security-save-password")
                             .small()
-                            .ghost()
-                            .disabled(is_busy)
-                            .label("Edit")
+                            .primary()
+                            .disabled(is_saving)
+                            .label(if is_saving { "Saving..." } else { "Save" })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.begin_security_edit(SecuritySection::Password, window, cx);
+                                this.save_password_change(window, cx);
                             })),
                     )
-                })
-                .into_any_element()
-        } else {
-            let is_saving = modal.is_saving;
-            div()
-                .id("security-editor-password")
-                .v_flex()
-                .w_full()
-                .gap_3()
-                .p_4()
-                .bg(cx.theme().secondary)
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    Label::new("Password")
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    Label::new("Current Password")
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(Input::new(&app.profile_current_password_input).small()),
-                        )
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    Label::new("New Password")
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(Input::new(&app.profile_new_password_input).small()),
-                        )
-                        .child(
-                            div()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    Label::new("Confirm New Password")
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .child(Input::new(&app.profile_confirm_password_input).small()),
-                        )
-                        .child(
-                            Label::new(rules.requirements_summary())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            Button::new("security-save-password")
-                                .small()
-                                .primary()
-                                .disabled(is_saving)
-                                .label(if is_saving { "Saving..." } else { "Save" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_password_change(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("security-cancel-password")
-                                .small()
-                                .ghost()
-                                .disabled(is_saving)
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_security_edit(window, cx);
-                                })),
-                        ),
-                )
-                .into_any_element()
-        };
+                    .child(
+                        Button::new("security-cancel-password")
+                            .small()
+                            .ghost()
+                            .disabled(is_saving)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_security_edit(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    };
 
     let sessions_section = div()
         .id("security-section-sessions")
@@ -1447,7 +1448,7 @@ pub fn render_profile_modal(
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 )
-                .child(Input::new(&app.profile_first_name_input).small())
+                .child(Input::new(&app.views().profile_first_name_input).small())
             })
             .when(locks.first_name.locked, |this| {
                 this.child(
@@ -1472,7 +1473,7 @@ pub fn render_profile_modal(
                         .text_xs()
                         .text_color(cx.theme().muted_foreground),
                 )
-                .child(Input::new(&app.profile_last_name_input).small())
+                .child(Input::new(&app.views().profile_last_name_input).small())
             })
             .when(locks.last_name.locked, |this| {
                 this.child(
@@ -1525,7 +1526,7 @@ pub fn render_profile_modal(
                 locks.username.reason.as_deref(),
                 modal,
                 vec![
-                    Input::new(&app.profile_username_input)
+                    Input::new(&app.views().profile_username_input)
                         .small()
                         .into_any_element(),
                 ],
@@ -1539,7 +1540,7 @@ pub fn render_profile_modal(
                 locks.nickname.reason.as_deref(),
                 modal,
                 vec![
-                    Input::new(&app.profile_nickname_input)
+                    Input::new(&app.views().profile_nickname_input)
                         .small()
                         .into_any_element(),
                 ],
@@ -1553,7 +1554,7 @@ pub fn render_profile_modal(
                 locks.position.reason.as_deref(),
                 modal,
                 vec![
-                    Input::new(&app.profile_position_input)
+                    Input::new(&app.views().profile_position_input)
                         .small()
                         .into_any_element(),
                 ],
@@ -1567,7 +1568,7 @@ pub fn render_profile_modal(
                 locks.email.reason.as_deref(),
                 modal,
                 vec![
-                    Input::new(&app.profile_email_input)
+                    Input::new(&app.views().profile_email_input)
                         .small()
                         .into_any_element(),
                 ],
