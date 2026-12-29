@@ -43,6 +43,8 @@ actions!(
         SelectNextTab,
         SelectPreviousTab,
         BringAllToFront,
+        PopoutCopyLink,
+        PopoutMoveToMainWindow,
         Noop,
     ]
 );
@@ -87,6 +89,142 @@ impl MenuPlatform {
         } else {
             Self::Linux
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleBarMenuMode {
+    /// macOS exposes the **Application Menu** via the native system menu bar (`App::set_menus`).
+    SystemMenuBar,
+    /// Windows and Linux custom title bars show a compact three-dot button opening the menu
+    /// via `NativeMenu` / `PopupMenu`; standalone `Alt` opens it without permanent bar chrome.
+    CustomTitleBarButton,
+    /// Linux with `use_native_title_bar` (`WindowDecorations::Server`): standalone `Alt`
+    /// toggles an in-window `AppMenuBar` (or compact Popout Menu strip).
+    AltToggledMenuBar,
+}
+
+impl TitleBarMenuMode {
+    pub fn for_window(platform: MenuPlatform, use_server_decorations: bool) -> Self {
+        match platform {
+            MenuPlatform::MacOs => Self::SystemMenuBar,
+            MenuPlatform::Windows => Self::CustomTitleBarButton,
+            MenuPlatform::Linux if use_server_decorations => Self::AltToggledMenuBar,
+            MenuPlatform::Linux => Self::CustomTitleBarButton,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AltMenuAction {
+    None,
+    OpenPopupMenu,
+    ShowMenuBar,
+    HideMenuBar,
+}
+
+fn is_alt_key_name(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "alt" | "alt_l" | "alt_r" | "left_alt" | "right_alt" | "altgraph" | "option"
+    )
+}
+
+/// Tracks standalone `Alt` press/release gestures so chords like `Alt+Tab`, `Alt+Left`,
+/// or `Ctrl+Alt+T` never spuriously open or toggle the **Application Menu**.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AltMenuToggle {
+    alt_down: bool,
+    cancelled: bool,
+}
+
+impl AltMenuToggle {
+    pub fn on_modifiers_changed(&mut self, alt: bool, other_modifier_held: bool) -> bool {
+        if alt {
+            if !self.alt_down {
+                self.alt_down = true;
+                self.cancelled = other_modifier_held;
+            } else if other_modifier_held {
+                self.cancelled = true;
+            }
+            return false;
+        }
+
+        let triggered = self.alt_down && !self.cancelled;
+        self.reset();
+        triggered
+    }
+
+    pub fn on_key_down(&mut self, key: &str) {
+        if self.alt_down && !is_alt_key_name(key) {
+            self.cancelled = true;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.alt_down = false;
+        self.cancelled = false;
+    }
+}
+
+/// Per-window UI state driving **Application Menu** and **Popout Window** menu toggling
+/// across custom and native title-bar modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AppMenuUiState {
+    alt_tracker: AltMenuToggle,
+    menu_bar_visible: bool,
+}
+
+impl AppMenuUiState {
+    pub fn is_menu_bar_visible(&self, mode: TitleBarMenuMode) -> bool {
+        mode == TitleBarMenuMode::AltToggledMenuBar && self.menu_bar_visible
+    }
+
+    pub fn handle_modifiers_changed(
+        &mut self,
+        alt: bool,
+        other_modifier_held: bool,
+        mode: TitleBarMenuMode,
+    ) -> AltMenuAction {
+        if mode == TitleBarMenuMode::SystemMenuBar {
+            self.alt_tracker.reset();
+            return AltMenuAction::None;
+        }
+        if !self
+            .alt_tracker
+            .on_modifiers_changed(alt, other_modifier_held)
+        {
+            return AltMenuAction::None;
+        }
+        match mode {
+            TitleBarMenuMode::SystemMenuBar => AltMenuAction::None,
+            TitleBarMenuMode::CustomTitleBarButton => AltMenuAction::OpenPopupMenu,
+            TitleBarMenuMode::AltToggledMenuBar => {
+                self.menu_bar_visible = !self.menu_bar_visible;
+                if self.menu_bar_visible {
+                    AltMenuAction::ShowMenuBar
+                } else {
+                    AltMenuAction::HideMenuBar
+                }
+            }
+        }
+    }
+
+    pub fn handle_key_down(&mut self, key: &str) {
+        self.alt_tracker.on_key_down(key);
+    }
+
+    pub fn dismiss_menu_bar(&mut self) -> bool {
+        if self.menu_bar_visible {
+            self.menu_bar_visible = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset_alt_tracker(&mut self) {
+        self.alt_tracker.reset();
     }
 }
 
@@ -234,6 +372,8 @@ pub enum MenuCommand {
     SelectNextTab,
     SelectPreviousTab,
     BringAllToFront,
+    PopoutCopyLink,
+    PopoutMoveToMainWindow,
     OpenUrl(String),
     CopyText(String),
     Noop,
@@ -267,6 +407,8 @@ pub enum MenuRoute {
     SelectNextTab,
     SelectPreviousTab,
     BringAllToFront,
+    PopoutCopyLink,
+    PopoutMoveToMainWindow,
     OpenExternalUrl(String),
     CopyText(String),
     Ignore,
@@ -382,6 +524,8 @@ pub fn route_menu_command(command: MenuCommand) -> MenuRoute {
         MenuCommand::SelectNextTab => MenuRoute::SelectNextTab,
         MenuCommand::SelectPreviousTab => MenuRoute::SelectPreviousTab,
         MenuCommand::BringAllToFront => MenuRoute::BringAllToFront,
+        MenuCommand::PopoutCopyLink => MenuRoute::PopoutCopyLink,
+        MenuCommand::PopoutMoveToMainWindow => MenuRoute::PopoutMoveToMainWindow,
         MenuCommand::OpenUrl(url) => {
             let trimmed = url.trim();
             if is_safe_browser_url(trimmed) {
@@ -685,6 +829,8 @@ fn command_to_menu_item(
         MenuCommand::SelectNextTab => MenuItem::action(label, SelectNextTab),
         MenuCommand::SelectPreviousTab => MenuItem::action(label, SelectPreviousTab),
         MenuCommand::BringAllToFront => MenuItem::action(label, BringAllToFront),
+        MenuCommand::PopoutCopyLink => MenuItem::action(label, PopoutCopyLink),
+        MenuCommand::PopoutMoveToMainWindow => MenuItem::action(label, PopoutMoveToMainWindow),
         MenuCommand::OpenUrl(url) => MenuItem::action(label, OpenExternalUrl { url }),
         MenuCommand::CopyText(text) => MenuItem::action(label, CopyText { text }),
         MenuCommand::Noop => MenuItem::action(label, Noop),
@@ -722,6 +868,37 @@ pub fn build_gpui_menus(sections: Vec<MenuSection>) -> Vec<Menu> {
             Menu::new(section.name).items(items)
         })
         .collect()
+}
+
+/// Builds the compact **Popout Window** menu model shared across Windows, Linux, and macOS.
+pub fn build_popout_menu_model(can_copy_link: bool) -> MenuSection {
+    MenuSection {
+        name: "Popout Menu".to_string(),
+        items: vec![
+            MenuEntry::cmd_disabled("Copy Link", MenuCommand::PopoutCopyLink, !can_copy_link),
+            MenuEntry::cmd("Move to Main Window", MenuCommand::PopoutMoveToMainWindow),
+            MenuEntry::Separator,
+            MenuEntry::cmd("Close Window", MenuCommand::CloseWindow),
+        ],
+    }
+}
+
+/// Converts [`build_popout_menu_model`] into a GPUI [`Menu`] for `NativeMenu` / popup display.
+pub fn build_popout_gpui_menu(can_copy_link: bool) -> Menu {
+    build_gpui_menus(vec![build_popout_menu_model(can_copy_link)])
+        .into_iter()
+        .next()
+        .expect("popout menu section is always non-empty")
+}
+
+/// Wraps the full **Application Menu** sections as submenus inside a single root [`Menu`]
+/// suitable for `gpui_kit::component::native_menu::NativeMenu::from(...)` on Windows and Linux.
+pub fn build_app_popup_menu(state: &AppMenuState, platform: MenuPlatform) -> Menu {
+    let sections = build_app_menu_model(state, platform);
+    let submenus = build_gpui_menus(sections)
+        .into_iter()
+        .map(MenuItem::submenu);
+    Menu::new(APP_NAME).items(submenus)
 }
 
 /// Installs the **Application Menu** into both GPUI's native menu bar (`App::set_menus`, used
@@ -776,6 +953,8 @@ where
     on_unit!(SelectNextTab, MenuCommand::SelectNextTab);
     on_unit!(SelectPreviousTab, MenuCommand::SelectPreviousTab);
     on_unit!(BringAllToFront, MenuCommand::BringAllToFront);
+    on_unit!(PopoutCopyLink, MenuCommand::PopoutCopyLink);
+    on_unit!(PopoutMoveToMainWindow, MenuCommand::PopoutMoveToMainWindow);
 
     {
         let dispatch = dispatch.clone();
@@ -1329,5 +1508,227 @@ mod tests {
         assert_eq!(state.servers[0].report_a_problem_link, None);
         assert_eq!(state.active_server_tabs.len(), 1);
         assert!(state.can_create_view);
+    }
+
+    #[test]
+    fn popout_menu_model_gates_copy_link_and_routes_shared_actions() {
+        let with_link = build_popout_menu_model(true);
+        assert_eq!(with_link.name, "Popout Menu");
+        assert_eq!(
+            labels(&with_link),
+            vec!["Copy Link", "Move to Main Window", "Close Window"]
+        );
+        let (copy_cmd, copy_checked, copy_disabled) = find_cmd(&with_link, "Copy Link");
+        assert_eq!(copy_cmd, &MenuCommand::PopoutCopyLink);
+        assert!(!copy_checked);
+        assert!(!copy_disabled);
+        let (move_cmd, _, move_disabled) = find_cmd(&with_link, "Move to Main Window");
+        assert_eq!(move_cmd, &MenuCommand::PopoutMoveToMainWindow);
+        assert!(!move_disabled);
+        let (close_cmd, _, close_disabled) = find_cmd(&with_link, "Close Window");
+        assert_eq!(close_cmd, &MenuCommand::CloseWindow);
+        assert!(!close_disabled);
+
+        let without_link = build_popout_menu_model(false);
+        assert!(find_cmd(&without_link, "Copy Link").2);
+        assert!(!find_cmd(&without_link, "Move to Main Window").2);
+        assert!(!find_cmd(&without_link, "Close Window").2);
+
+        let built = build_popout_gpui_menu(false).owned();
+        assert_eq!(built.name.as_ref(), "Popout Menu");
+        let copy_item = built.items.iter().find_map(|item| match item {
+            OwnedMenuItem::Action {
+                name,
+                action,
+                disabled,
+                ..
+            } if name == "Copy Link" => Some((action, *disabled)),
+            _ => None,
+        });
+        let (action, disabled) = copy_item.expect("Copy Link action");
+        assert!(disabled);
+        assert!(action.as_any().is::<PopoutCopyLink>());
+
+        assert_eq!(
+            route_menu_command(MenuCommand::PopoutCopyLink),
+            MenuRoute::PopoutCopyLink
+        );
+        assert_eq!(
+            route_menu_command(MenuCommand::PopoutMoveToMainWindow),
+            MenuRoute::PopoutMoveToMainWindow
+        );
+    }
+
+    #[test]
+    fn alt_menu_toggle_triggers_only_on_standalone_alt_tap() {
+        let mut toggle = AltMenuToggle::default();
+
+        // Standalone Alt press/release fires once.
+        assert!(!toggle.on_modifiers_changed(true, false));
+        assert!(toggle.on_modifiers_changed(false, false));
+        assert!(!toggle.on_modifiers_changed(false, false));
+
+        // Pressing Alt key event itself does not cancel the tap.
+        assert!(!toggle.on_modifiers_changed(true, false));
+        toggle.on_key_down("alt");
+        toggle.on_key_down("AltGraph");
+        assert!(toggle.on_modifiers_changed(false, false));
+
+        // Alt+Tab / Alt+Left / Alt+f cancel the gesture.
+        assert!(!toggle.on_modifiers_changed(true, false));
+        toggle.on_key_down("tab");
+        assert!(!toggle.on_modifiers_changed(false, false));
+
+        assert!(!toggle.on_modifiers_changed(true, false));
+        toggle.on_key_down("left");
+        assert!(!toggle.on_modifiers_changed(false, false));
+
+        // Alt combined with another modifier before or during hold cancels the gesture.
+        assert!(!toggle.on_modifiers_changed(true, true));
+        assert!(!toggle.on_modifiers_changed(true, false));
+        assert!(!toggle.on_modifiers_changed(false, false));
+
+        assert!(!toggle.on_modifiers_changed(true, false));
+        assert!(!toggle.on_modifiers_changed(true, true));
+        assert!(!toggle.on_modifiers_changed(false, false));
+
+        // Blur reset cancels an in-flight Alt press.
+        assert!(!toggle.on_modifiers_changed(true, false));
+        toggle.reset();
+        assert!(!toggle.on_modifiers_changed(false, false));
+    }
+
+    #[test]
+    fn title_bar_menu_mode_and_alt_ui_state_transitions() {
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::MacOs, false),
+            TitleBarMenuMode::SystemMenuBar
+        );
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::MacOs, true),
+            TitleBarMenuMode::SystemMenuBar
+        );
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::Windows, false),
+            TitleBarMenuMode::CustomTitleBarButton
+        );
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::Windows, true),
+            TitleBarMenuMode::CustomTitleBarButton
+        );
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::Linux, false),
+            TitleBarMenuMode::CustomTitleBarButton
+        );
+        assert_eq!(
+            TitleBarMenuMode::for_window(MenuPlatform::Linux, true),
+            TitleBarMenuMode::AltToggledMenuBar
+        );
+
+        let mut ui = AppMenuUiState::default();
+        // macOS ignores standalone Alt.
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::SystemMenuBar),
+            AltMenuAction::None
+        );
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::SystemMenuBar),
+            AltMenuAction::None
+        );
+        assert!(!ui.is_menu_bar_visible(TitleBarMenuMode::SystemMenuBar));
+
+        // Custom title bar opens popup menu without making menu bar visible.
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::CustomTitleBarButton),
+            AltMenuAction::None
+        );
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::CustomTitleBarButton),
+            AltMenuAction::OpenPopupMenu
+        );
+        assert!(!ui.is_menu_bar_visible(TitleBarMenuMode::CustomTitleBarButton));
+
+        // Linux native title bar toggles AppMenuBar visibility on standalone Alt taps.
+        assert!(!ui.is_menu_bar_visible(TitleBarMenuMode::AltToggledMenuBar));
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::None
+        );
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::ShowMenuBar
+        );
+        assert!(ui.is_menu_bar_visible(TitleBarMenuMode::AltToggledMenuBar));
+
+        // Chorded Alt+f does not hide the open menu bar.
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::None
+        );
+        ui.handle_key_down("f");
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::None
+        );
+        assert!(ui.is_menu_bar_visible(TitleBarMenuMode::AltToggledMenuBar));
+
+        // Second standalone Alt hides it.
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::None
+        );
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::HideMenuBar
+        );
+        assert!(!ui.is_menu_bar_visible(TitleBarMenuMode::AltToggledMenuBar));
+
+        // dismiss_menu_bar returns true only when transitioning from visible -> hidden.
+        assert!(!ui.dismiss_menu_bar());
+        assert_eq!(
+            ui.handle_modifiers_changed(true, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::None
+        );
+        assert_eq!(
+            ui.handle_modifiers_changed(false, false, TitleBarMenuMode::AltToggledMenuBar),
+            AltMenuAction::ShowMenuBar
+        );
+        assert!(ui.dismiss_menu_bar());
+        assert!(!ui.is_menu_bar_visible(TitleBarMenuMode::AltToggledMenuBar));
+    }
+
+    #[test]
+    fn app_popup_menu_wraps_win_and_linux_sections_as_submenus() {
+        let state = AppMenuState {
+            app_version: "0.1.0".to_string(),
+            servers: vec![sample_server(1, true, Some("10.0.0"))],
+            active_server_tabs: vec![sample_tab(1, true)],
+            can_create_view: true,
+        };
+
+        for platform in [MenuPlatform::Windows, MenuPlatform::Linux] {
+            let root = build_app_popup_menu(&state, platform).owned();
+            assert_eq!(root.name.as_ref(), APP_NAME);
+            let names: Vec<&str> = root
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    OwnedMenuItem::Submenu(sub) => Some(sub.name.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(names, vec!["File", "Edit", "View", "Window", "Help"]);
+            for item in &root.items {
+                if let OwnedMenuItem::Submenu(sub) = item {
+                    assert!(
+                        sub.items
+                            .iter()
+                            .any(|entry| matches!(entry, OwnedMenuItem::Action { .. })),
+                        "submenu '{}' should contain actionable items",
+                        sub.name
+                    );
+                }
+            }
+        }
     }
 }
