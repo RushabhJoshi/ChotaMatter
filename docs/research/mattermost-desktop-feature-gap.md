@@ -5,8 +5,8 @@
 
 **Local Repository Baseline**
 - **Repository**: `RushabhJoshi/ChotaMatter` (`/home/indianic/Projects/matter_most`)
-- **Cargo manifest**: `Cargo.toml#L1-L25` (`auto-launch`, `clap`, `gpui-kit`, `interprocess`, `jiff`, `keyring`, `notify-rust`, `regex`, `rodio`, `serde`, `serde_json`, `tungstenite`, `ureq`)
-- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`) covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security), Issues `#37`–`#43` (all `CLOSED`) covering `mattermost/desktop` Section 3.1 (Multi-Server & Workspace Management), Issues `#44`–`#51` (all `CLOSED`, merged in `251bc29`) covering Section 3.2 (Tabs, Views, Popout Windows & Navigation), and Issues `#52`–`#61` (all `CLOSED`, merged in `11180c6`) covering Section 3.3 (Window Management & App Lifecycle), minimal Desktop Settings, and content zoom.
+- **Cargo manifest**: `Cargo.toml#L1-L47` (`auto-launch`, `clap`, `gpui-kit`, `image`, `interprocess`, `jiff`, `keyring`, `notify-rust`, `regex`, `rodio`, `serde`, `serde_json`, `tray-icon`, `tungstenite`, `ureq`, plus platform-gated `zbus` on Linux, `objc2`/`objc2-app-kit`/`objc2-foundation` on macOS, and `raw-window-handle`/`windows`/`windows-registry` on Windows)
+- **Issue tracker**: `gh issue list --repo RushabhJoshi/ChotaMatter --state all --limit 100` shows Issues `#1`–`#36` (all `CLOSED`) covering webapp-layer features (User Settings, RHS Recent Mentions / Saved Messages, WebSocket sync, Account Menu, Custom Status, Profile & Security), Issues `#37`–`#43` (all `CLOSED`) covering `mattermost/desktop` Section 3.1 (Multi-Server & Workspace Management), Issues `#44`–`#51` (all `CLOSED`, merged in `251bc29`) covering Section 3.2 (Tabs, Views, Popout Windows & Navigation), Issues `#52`–`#61` (all `CLOSED`, merged in `11180c6`) covering Section 3.3 (Window Management & App Lifecycle), minimal Desktop Settings, and content zoom, and Issues `#62`–`#69` (all `CLOSED`, merged in `1e0096e`) covering Section 3.4 (System Tray, Dock, App Badges & Application Menu Bar) and live tray-gated lifecycle wiring.
 
 ---
 
@@ -28,12 +28,12 @@
 
 | Metric | Implemented | Partial | Pending | N/A | Total |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **All catalogued `mattermost/desktop` features** | **23** (32.9%) | **8** (11.4%) | **32** (45.7%) | **7** (10.0%) | **70** |
-| **Applicable features (excluding N/A)** | **23** (36.5%) | **8** (12.7%) | **32** (50.8%) | — | **63** |
+| **All catalogued `mattermost/desktop` features** | **29** (41.4%) | **6** (8.6%) | **28** (40.0%) | **7** (10.0%) | **70** |
+| **Applicable features (excluding N/A)** | **29** (46.0%) | **6** (9.5%) | **28** (44.4%) | — | **63** |
 
-- **Strict Implemented Parity (excluding N/A)**: **23 / 63 (36.5%)**
-- **Implemented + Partial Coverage (excluding N/A)**: **31 / 63 (49.2%)**
-- **Pending Applicable Features**: **32 / 63 (50.8%)**
+- **Strict Implemented Parity (excluding N/A)**: **29 / 63 (46.0%)**
+- **Implemented + Partial Coverage (excluding N/A)**: **35 / 63 (55.6%)**
+- **Pending Applicable Features**: **28 / 63 (44.4%)**
 
 ### Breakdown by Domain / Subsystem
 
@@ -41,8 +41,8 @@
 | :-: | :--- | :---: | :---: | :---: | :---: | :---: |
 | 1 | Multi-Server & Workspace Management | 5 | 0 | 0 | 0 | 5 |
 | 2 | Tabs, Views, Popout Windows & Navigation | 4 | 1 | 0 | 2 | 5 |
-| 3 | Window Management & App Lifecycle | 7 | 2 | 0 | 0 | 9 |
-| 4 | System Tray, Dock, Badges & Menu Bar | 0 | 0 | 4 | 0 | 4 |
+| 3 | Window Management & App Lifecycle | 9 | 0 | 0 | 0 | 9 |
+| 4 | System Tray, Dock, Badges & Menu Bar | 4 | 0 | 0 | 0 | 4 |
 | 5 | Native Desktop Settings & Local Config | 1 | 2 | 0 | 0 | 3 |
 | 6 | Enterprise / MDM / Pre-configured Deployments | 0 | 0 | 3 | 1 | 3 |
 | 7 | Notifications, Mentions, DND & Sounds | 3 | 1 | 2 | 0 | 6 |
@@ -91,8 +91,8 @@
 | Custom vs native title bar toggle (`useNativeTitleBar` on Linux) | `src/common/config/defaultPreferences.ts#L59`, `src/renderer/components/SettingsModal/definition.tsx#L221-L246` | **Implemented** | Linux `use_native_title_bar` decoration policy (`WindowDecorations::Server` vs `Client`, `src/desktop.rs`, `src/main.rs`, `src/popout.rs`), OS-aware `TitleBar` controls (`src/icons.rs`), and Desktop Settings toggle (`src/desktop_settings.rs`) (`#57`, `#61`). |
 | Start in fullscreen (`startInFullscreen`, `-f`/`--fullscreen`) | `src/common/config/defaultPreferences.ts#L52`, `src/main/ParseArgs.ts#L45-L47` | **Implemented** | `start_in_fullscreen` config setting (`src/desktop.rs`), `-f`/`--fullscreen` CLI override, startup precedence & post-open fullscreen guard (`src/window_bounds.rs`), and `F11` / `Ctrl+Cmd+F` toggle (`src/shortcuts.rs`) (`#53`, `#55`). |
 | Start app on login (`autostart`, `AutoLauncher`) | `src/main/AutoLauncher.ts`, `src/common/config/defaultPreferences.ts#L46` | **Implemented** | OS-native login autostart behind `AutoLaunchPort` using `auto-launch` (`src/autostart.rs`), dev-mode guard (`--disableDevMode`), rollback on config save failure, and Desktop Settings toggle (`src/desktop_settings.rs`) (`#54`, `#61`). |
-| Launch app minimized (`hideOnStart`) | `src/common/config/defaultPreferences.ts#L47`, `src/app/mainWindow/mainWindow.ts#L101-L106` | **Partial** | `hide_on_start` persisted in `config.json` (`src/desktop.rs`) and tray-gated startup logic implemented (`should_hide_on_start` in `src/close_lifecycle.rs`, `#58`); active headless startup hiding awaits System Tray icon support (Section 3.4). |
-| Minimize / close to tray (`minimizeToTray`, close confirmation modal) | `src/common/config/defaultPreferences.ts#L37`, `src/common/communication.ts#L179-L180` | **Partial** | Close/quit lifecycle, macOS hide-to-dock, **Close Application** confirmation modal with *"Don't ask again"* (`always_close`), and tray-gated `minimize_to_tray` state machine implemented (`src/close_lifecycle.rs`, `#58`); active tray hiding awaits System Tray (Section 3.4). |
+| Launch app minimized (`hideOnStart`) | `src/common/config/defaultPreferences.ts#L47`, `src/app/mainWindow/mainWindow.ts#L101-L106` | **Implemented** | `hide_on_start` persisted in `config.json` (`src/desktop.rs`) with live `tray_active`-gated headless startup deferral (`HeadlessShellCoordinator`, `ADR-0007`, `src/shell_runtime.rs`, `src/close_lifecycle.rs`, `src/main.rs`, `#58`, `#65`, `#68`). |
+| Minimize / close to tray (`minimizeToTray`, close confirmation modal) | `src/common/config/defaultPreferences.ts#L37`, `src/common/communication.ts#L179-L180` | **Implemented** | Close/quit lifecycle, **Close Application** confirmation modal with *"Don't ask again"* (`always_close`), and live hide-to-tray (`cx.hide()` on macOS, `HWND` `SW_HIDE`/`SW_SHOW` on Windows, **Main Window** destroy/recreate on Linux leaving open **Popout Windows** live-synced per `ADR-0004`/`ADR-0007`, `src/close_lifecycle.rs`, `src/shell_runtime.rs`, `src/main.rs`, `#58`, `#65`, `#68`). |
 | CLI arguments (`--dataDir`, `--disableDevMode`, `--version`, `--fullscreen`, `--help`) | `src/main/ParseArgs.ts#L31-L55` | **Implemented** | `clap`-based CLI parser (`src/desktop.rs`, `#53`) supporting `-d`/`--dataDir` (`--data-dir`), `-p`/`--disableDevMode` (`--disable-dev-mode`), `-f`/`--fullscreen`, `-v`/`--version`, `-h`/`--help`, and optional `mattermost://` / `mattermost-dev://` positional deep-link URL. |
 | Window zoom controls (`Actual Size`, `Zoom In`, `Zoom Out`) | `src/app/menus/appMenu/view.ts#L120+` | **Implemented** | Shared `rem`-based content zoom engine (`0.5×`–`2.0×`, `ADR-0006`, `src/zoom.rs`), persisted `zoom_factor`, full UI `rems` migration across workspace/popouts/modals, and `CmdOrCtrl+=`/`-`/`0` shortcuts (`src/shortcuts.rs`) (`#59`, `#60`). |
 
@@ -100,17 +100,17 @@
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| System tray icon, status states (`normal`/`unread`/`mention`) & icon theme (`use_system`/`light`/`dark`) | `src/app/system/tray/tray.ts#L18-L171`, `src/common/config/defaultPreferences.ts#L35-L36` | **Pending** | Not present. |
-| Tray context menu (server list, Settings/Preferences, Quit) | `src/app/menus/tray.ts#L16-L55` | **Pending** | Not present. |
-| Unread & mention taskbar/Dock/launcher badge (`showUnreadBadge`, `setupBadge`) | `src/app/system/badge.ts#L85-L143` | **Pending** | Not present. |
-| Native OS application menu bar (`File`, `Edit`, `View`, `History`, `Window`, `Help`) | `src/app/menus/index.ts`, `src/app/menus/appMenu/{file,edit,view,history,window,help}.ts` | **Pending** | Not present. |
+| System tray icon, status states (`normal`/`unread`/`mention`) & icon theme (`use_system`/`light`/`dark`) | `src/app/system/tray/tray.ts#L18-L171`, `src/common/config/defaultPreferences.ts#L35-L36` | **Implemented** | `DesktopShellPort` + `DesktopShellCoordinator` + `OsDesktopShellAdapter` (`src/desktop_shell.rs`, `ADR-0008`), non-GTK Linux `ksni` backend via `tray-icon 0.29`, pure-Rust ChotaMatter emblem RGBA renderer (`src/tray_icons.rs`), `Mentions > Unread > SessionExpired` precedence & tooltips, live `show_tray_icon` & `tray_icon_theme` (`use_system`/`light`/`dark`) with OS/taskbar theme sync and `observe_window_appearance` updates (`#63`, `#68`, `#69`). |
+| Tray context menu (server list, Settings/Preferences, Quit) | `src/app/menus/tray.ts#L16-L55` | **Implemented** | `muda` context menu (`build_tray_menu_spec` in `src/desktop_shell.rs`, `src/main.rs`) listing up to 9 ordered Servers (50-char `...` truncation with URL fallback), `Preferences…`/`Settings…`, and `Quit`, OS-native left/right click behavior, and close-confirmation guards on both Settings and Server-switch clicks (`#68`). |
+| Unread & mention taskbar/Dock/launcher badge (`showUnreadBadge`, `setupBadge`) | `src/app/system/badge.ts#L85-L143` | **Implemented** | `AppBadgePayload` projection and OS adapters behind `DesktopShellPort` (`src/desktop_shell.rs`, `src/tray_icons.rs`): macOS `objc2-app-kit` `dockTile.badgeLabel`, Windows `ITaskbarList3::SetOverlayIcon` (`99+` cap `#FF1744` RGBA overlay `HICON` + accessible descriptions), Linux `zbus` `com.canonical.Unity.LauncherEntry` (`mentions + expired_flag`), and live `show_unread_badge` toggle (`#67`, `#69`). |
+| Native OS application menu bar (`File`, `Edit`, `View`, `History`, `Window`, `Help`) | `src/app/menus/index.ts`, `src/app/menus/appMenu/{file,edit,view,history,window,help}.ts` | **Implemented** | Pure-Rust **Application Menu** model (`src/app_menu.rs`, `ADR-0008`) covering native-applicable menus (macOS App Menu, `File`, `Edit`, `View`, `Window`, `Help`) with native `App::set_menus` (`NSMenu`) on macOS, left `TitleBar` three-dot popup + `Alt`-focus and Linux `use_native_title_bar` `Alt`-toggled `AppMenuBar` on Windows/Linux, and compact **Popout Window** menu (`src/main.rs`, `src/popout.rs`, `#64`, `#66`); Electron-only items (`History`, `Developer Tools`, `Paste and Match Style`, `Clear Cache and Reload`) are N/A and unbuilt cross-section entries (`Downloads`, `Updates`, `Logs`/`Diagnostics`, `Dark Mode`) remain tracked in Sections 3.9, 3.13, 3.14, 3.16. |
 
 ### 3.5 Native Desktop Settings & Local Config
 
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
-| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Partial** | `config.json` persists `version`, ordered `servers`, `last_active_server`, `view_limit`, and local `DesktopSettings` (`autostart`, `hide_on_start`, `minimize_to_tray`, `always_close`, `always_minimize`, `start_in_fullscreen`, `use_native_title_bar`, `zoom_factor`, `src/desktop.rs`, `src/servers/config.rs`, `#53`) alongside legacy `"default_session"` migration; Electron V0–V3 migration chain and remaining preference categories remain pending. |
-| Native Desktop Settings modal (`General`, `Notifications`, `Language`, `Servers`, `Advanced`) | `src/renderer/components/SettingsModal/index.tsx`, `src/renderer/components/SettingsModal/definition.tsx#L38-L577` | **Partial** | Minimal **Desktop Settings** modal accessible via the Server Switcher footer and `CmdOrCtrl+,` (`src/desktop_settings.rs`, `#61`) exposing implemented lifecycle, title-bar, zoom, and view-limit settings; remaining sections (tray/notifications, language, spellchecker, downloads, diagnostics) remain pending. |
+| Local `config.json` persistence & schema migration (`Config`, `JsonFileManager`) | `src/common/config/index.ts`, `src/common/config/defaultPreferences.ts#L32-L61`, `src/common/config/migrationPreferences.ts` | **Partial** | `config.json` persists `version`, ordered `servers`, `last_active_server`, `view_limit`, and local `DesktopSettings` (`autostart`, `hide_on_start`, `minimize_to_tray`, `always_close`, `always_minimize`, `start_in_fullscreen`, `use_native_title_bar`, `zoom_factor`, `show_tray_icon`, `tray_icon_theme`, `show_unread_badge`, `src/desktop.rs`, `src/servers/config.rs`, `#53`, `#63`, `#67`) alongside legacy `"default_session"` migration; Electron V0–V3 migration chain and remaining preference categories remain pending. |
+| Native Desktop Settings modal (`General`, `Notifications`, `Language`, `Servers`, `Advanced`) | `src/renderer/components/SettingsModal/index.tsx`, `src/renderer/components/SettingsModal/definition.tsx#L38-L577` | **Partial** | **Desktop Settings** modal accessible via the Server Switcher footer, tray menu, and `CmdOrCtrl+,` (`src/desktop_settings.rs`, `#61`, `#69`) exposing lifecycle, title-bar, zoom, view-limit, **System Tray & Startup** (dynamically gated on live `tray_active`), and **Badges** sections plus ChotaMatter emblem branding; remaining sections (notifications, language, spellchecker, downloads, diagnostics) remain pending. |
 | Custom user data directory (`--dataDir`) | `src/main/app/initialize.ts#L140-L143`, `src/main/ParseArgs.ts#L33-L35` | **Implemented** | `-d`/`--dataDir` (`--data-dir`) isolates `config.json`, `bounds-info.json`, single-instance lock/IPC socket, and FNV-1a-scoped OS keyring credentials (`CredentialScope`, `ADR-0005`, `src/desktop.rs`, `src/servers/credentials.rs`, `#53`). |
 
 ### 3.6 Enterprise / MDM / Pre-configured Deployments
@@ -200,7 +200,7 @@
 | Feature | `mattermost/desktop` Primary Source | ChotaMatter Status | Local Evidence / Notes |
 | :--- | :--- | :--- | :--- |
 | Electron DevTools & Developer Mode toggles (`browserOnly`, `disableNotificationStorage`, etc.) | `src/app/menus/appMenu/view.ts#L21-L108`, `src/main/developerMode.ts` | **N/A** | Electron/Chromium DevTools specific. |
-| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Implemented** | Consolidated pure dispatcher (`src/shortcuts.rs`) wired across main and popout windows (`src/main.rs`, `src/popout.rs`) covering app-wide (`CmdOrCtrl+Q`, zoom, `F11`/`Ctrl+Cmd+F`, `CmdOrCtrl+,`), server (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`), tab/popout (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+T`, `CmdOrCtrl+W`, `CmdOrCtrl+N`, `CmdOrCtrl+R`), and in-app shortcuts (`CmdOrCtrl+K`, `CmdOrCtrl+F`, `CmdOrCtrl+Shift+M`, `Ctrl+Alt+T`, `Escape`, post shortcuts); `Alt+Left/Right` browser history is N/A (Section 3.2) and native OS app-menu accelerators are tracked under Section 3.4. |
+| Desktop shell global/app-menu shortcuts (`Ctrl+Shift+S`, `Ctrl+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+Q`, `CmdOrCtrl+R`, `Alt+Left/Right`) | `src/app/menus/appMenu/{file,view,history,window}.ts` | **Implemented** | Consolidated pure dispatcher (`src/shortcuts.rs`) wired across main and popout windows (`src/main.rs`, `src/popout.rs`) covering app-wide (`CmdOrCtrl+Q`, zoom, `F11`/`Ctrl+Cmd+F`, `CmdOrCtrl+,`), server (`Ctrl+Shift+S`, `Ctrl+Shift+1..9` / `Cmd+Ctrl+1..9`), tab/popout (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `CmdOrCtrl+1..9`, `CmdOrCtrl+T`, `CmdOrCtrl+W`, `CmdOrCtrl+N`, `CmdOrCtrl+R`), and in-app shortcuts (`CmdOrCtrl+K`, `CmdOrCtrl+F`, `CmdOrCtrl+Shift+M`, `Ctrl+Alt+T`, `Escape`, post shortcuts); `Alt+Left/Right` browser history is N/A (Section 3.2) and native OS app-menu actions are implemented in `src/app_menu.rs` (`#64`, `#66`). |
 
 ### 3.16 Accessibility, Localization & Theming
 
