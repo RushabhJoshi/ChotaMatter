@@ -59,7 +59,7 @@ The server-synced settings interface opened from the global navigation bar cog i
 _Avoid_: App settings, desktop settings, preferences dialog
 
 **Desktop Settings**:
-Local, machine-only client configuration (such as window chrome, system tray behavior, unread badge, and taskbar flashing or Dock bouncing) that is not synchronized to the Mattermost server and lives outside **User Settings**.
+Local, machine-only client configuration (such as window chrome, **System Tray** behavior, **App Badge**, and taskbar flashing or Dock bouncing) that is not synchronized to the Mattermost server and lives outside **User Settings**.
 _Avoid_: User settings, server settings
 
 **Data Directory**:
@@ -147,3 +147,17 @@ _Avoid_: Availability, online status
 **Custom Status**:
 An optional user-authored emoji and short text message with an optional expiration time, displayed alongside their name and **Presence Status**.
 _Avoid_: Status message, bio
+
+### Desktop Shell
+
+**System Tray**:
+The OS notification-area or macOS menu-bar status icon reflecting aggregate mention, unread, or expired-session state across configured **Servers**, with a context menu for switching **Servers**, opening **Desktop Settings**, and quitting.
+_Avoid_: Notification area icon, status bar icon, taskbar icon
+
+**App Badge**:
+The OS-level unread, mention-count, or expired-session indicator shown on the application's Dock icon, taskbar button, or launcher entry, distinct from in-app badges inside the **Server Switcher** or channel sidebar.
+_Avoid_: Dock badge, taskbar badge, launcher counter, unread dot
+
+**Application Menu**:
+The top-level command menu (`File`, `Edit`, `View`, `Window`, `Help`, plus the macOS app menu) exposed in the native menu bar on macOS and via the title-bar menu or `Alt`-toggled menu bar on Windows and Linux.
+_Avoid_: Main menu, burger menu, three-dot menu, top menu
