@@ -317,6 +317,18 @@ impl MainWindowBoundsTracker {
             .with_maximized(self.is_maximized || self.is_fullscreen)
     }
 
+    /// Returns the window mode to restore when recreating a detached **Main Window**
+    /// within the same running session (preserving fullscreen, maximized, or windowed mode).
+    pub const fn restore_mode(&self) -> StartupWindowMode {
+        if self.is_fullscreen {
+            StartupWindowMode::Fullscreen
+        } else if self.is_maximized {
+            StartupWindowMode::Maximized
+        } else {
+            StartupWindowMode::Windowed
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.last_persisted != Some(self.to_saved_bounds())
     }
@@ -800,5 +812,49 @@ mod tests {
             should_apply_post_open_mode(StartupWindowMode::Fullscreen, false, true),
             None
         );
+    }
+
+    #[test]
+    fn restore_mode_preserves_windowed_maximized_and_fullscreen_within_session() {
+        let initial = SavedWindowBounds {
+            x: 100,
+            y: 120,
+            width: 1280,
+            height: 800,
+            maximized: false,
+        };
+        let mut tracker =
+            MainWindowBoundsTracker::new(initial, StartupWindowMode::Windowed, Some(initial));
+        assert_eq!(tracker.restore_mode(), StartupWindowMode::Windowed);
+
+        tracker.observe(WindowBoundsSnapshot {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_maximized: true,
+            is_fullscreen: false,
+        });
+        assert_eq!(tracker.restore_mode(), StartupWindowMode::Maximized);
+
+        tracker.observe(WindowBoundsSnapshot {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_maximized: false,
+            is_fullscreen: true,
+        });
+        assert_eq!(tracker.restore_mode(), StartupWindowMode::Fullscreen);
+
+        tracker.observe(WindowBoundsSnapshot {
+            x: 140,
+            y: 160,
+            width: 1100,
+            height: 700,
+            is_maximized: false,
+            is_fullscreen: false,
+        });
+        assert_eq!(tracker.restore_mode(), StartupWindowMode::Windowed);
     }
 }

@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputState},
+    input::Input,
     label::Label,
     scroll::ScrollableElement as _,
 };
@@ -343,7 +343,6 @@ pub struct SearchResultItem {
 pub struct SearchState {
     pub mode: RhsMode,
     pub dropdown_open: bool,
-    pub input: Entity<InputState>,
     pub query: String,
     pub is_or_search: bool,
     pub include_deleted_channels: bool,
@@ -360,15 +359,10 @@ pub struct SearchState {
 }
 
 impl SearchState {
-    pub fn new(window: &mut Window, cx: &mut Context<LoginApp>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search messages (from:, in:, on:, before:, after:)")
-        });
+    pub fn new() -> Self {
         Self {
             mode: RhsMode::Closed,
             dropdown_open: false,
-            input,
             query: String::new(),
             is_or_search: false,
             include_deleted_channels: false,
@@ -1868,10 +1862,11 @@ pub fn render_top_nav_bar(
                     cx,
                 ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&app.search.input).small().appearance(false)),
+                    div().flex_1().min_w_0().child(
+                        Input::new(&app.views().search_input)
+                            .small()
+                            .appearance(false),
+                    ),
                 )
                 .when(!app.search.query.is_empty(), |this| {
                     this.child(

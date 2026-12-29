@@ -19,6 +19,7 @@ mod profile;
 mod search;
 mod servers;
 mod settings;
+mod shell_runtime;
 mod shortcuts;
 mod sidebar;
 mod single_instance;
@@ -151,11 +152,59 @@ impl ServerWorkspaceCache {
     }
 }
 
+/// Holds the strong [`Entity<LoginApp>`] at the GPUI `App` level so **Server Runtime**,
+/// WebSockets, notifications, IPC, and live **Popout Windows** survive closing the
+/// **Main Window** under `QuitMode::Explicit` (`ADR-0007`).
+#[allow(dead_code)]
+struct HeadlessShellGlobal(Entity<LoginApp>);
+
+impl Global for HeadlessShellGlobal {}
+
+/// Window-bound inputs, composers, and subscriptions attached to a live **Main Window**.
+///
+/// Created in [`LoginApp::attach_main_window`] and dropped in [`LoginApp::detach_main_window`]
+/// so `LoginApp` can initialize headlessly and recreate the **Main Window** cleanly on Linux.
+pub(crate) struct MainWindowViews {
+    pub(crate) server_input: Entity<InputState>,
+    pub(crate) login_id_input: Entity<InputState>,
+    pub(crate) password_input: Entity<InputState>,
+    pub(crate) filter_input: Entity<InputState>,
+    pub(crate) channel_composer: composer::ComposerState,
+    pub(crate) thread_composer: composer::ComposerState,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) post_emoji_query_input: Entity<InputState>,
+    pub(crate) forward_channel_filter_input: Entity<InputState>,
+    pub(crate) forward_comment_input: Entity<InputState>,
+    pub(crate) timezone_search_input: Entity<InputState>,
+    pub(crate) auto_responder_message_input: Entity<InputState>,
+    pub(crate) mention_keywords_input: Entity<InputState>,
+    pub(crate) highlight_keywords_input: Entity<InputState>,
+    pub(crate) profile_first_name_input: Entity<InputState>,
+    pub(crate) profile_last_name_input: Entity<InputState>,
+    pub(crate) profile_username_input: Entity<InputState>,
+    pub(crate) profile_nickname_input: Entity<InputState>,
+    pub(crate) profile_position_input: Entity<InputState>,
+    pub(crate) profile_email_input: Entity<InputState>,
+    pub(crate) profile_current_password_input: Entity<InputState>,
+    pub(crate) profile_new_password_input: Entity<InputState>,
+    pub(crate) profile_confirm_password_input: Entity<InputState>,
+    pub(crate) dnd_custom_date_input: Entity<InputState>,
+    pub(crate) dnd_custom_time_input: Entity<InputState>,
+    pub(crate) custom_status_text_input: Entity<InputState>,
+    pub(crate) custom_status_emoji_query_input: Entity<InputState>,
+    pub(crate) custom_status_date_input: Entity<InputState>,
+    pub(crate) custom_status_time_input: Entity<InputState>,
+    pub(crate) add_server_url_input: Entity<InputState>,
+    pub(crate) add_server_name_input: Entity<InputState>,
+    pub(crate) edit_server_url_input: Entity<InputState>,
+    pub(crate) edit_server_name_input: Entity<InputState>,
+    pub(crate) app_menu_bar: Entity<gpui_kit::component::menu::AppMenuBar>,
+    pub(crate) app_menu_ui: app_menu::AppMenuUiState,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub(crate) struct LoginApp {
     pub(crate) desktop: desktop::DesktopLifecycle,
-    server_input: Entity<InputState>,
-    login_id_input: Entity<InputState>,
-    password_input: Entity<InputState>,
     password_visible: bool,
     is_loading: bool,
     is_restoring_session: bool,
@@ -173,15 +222,12 @@ pub(crate) struct LoginApp {
     pub(crate) sidebar_loading: bool,
     pub(crate) sidebar_error: Option<SharedString>,
     pub(crate) selected_channel_id: Option<String>,
-    pub(crate) filter_input: Entity<InputState>,
     pub(crate) filter_query: String,
     pub(crate) unread_only: bool,
     pub(crate) workspace_caches: HashMap<servers::ServerId, ServerWorkspaceCache>,
     pub(crate) message_scroller: Entity<MessageScrollerState>,
     pub(crate) thread_scroller: ScrollHandle,
     pending_jump: Option<PendingJump>,
-    pub(crate) channel_composer: composer::ComposerState,
-    pub(crate) thread_composer: composer::ComposerState,
     pub(crate) channel_composer_key: Option<String>,
     pub(crate) thread_composer_key: Option<String>,
     pub(crate) composer_drafts: HashMap<String, composer::ComposerDraft>,
@@ -189,37 +235,15 @@ pub(crate) struct LoginApp {
     pub(crate) hovered_post_key: Option<String>,
     pub(crate) quick_reaction_emojis: Vec<String>,
     pub(crate) post_overlay: Option<chat::PostOverlayState>,
-    pub(crate) post_emoji_query_input: Entity<InputState>,
     pub(crate) post_emoji_query: String,
     pub(crate) post_emoji_category: Option<composer::EmojiCategory>,
     pub(crate) forward_modal: Option<chat::ForwardModalState>,
-    pub(crate) forward_channel_filter_input: Entity<InputState>,
     pub(crate) forward_channel_filter: String,
-    pub(crate) forward_comment_input: Entity<InputState>,
-    pub(crate) timezone_search_input: Entity<InputState>,
     pub(crate) timezone_search_query: String,
-    pub(crate) auto_responder_message_input: Entity<InputState>,
-    pub(crate) mention_keywords_input: Entity<InputState>,
-    pub(crate) highlight_keywords_input: Entity<InputState>,
-    pub(crate) profile_first_name_input: Entity<InputState>,
-    pub(crate) profile_last_name_input: Entity<InputState>,
-    pub(crate) profile_username_input: Entity<InputState>,
-    pub(crate) profile_nickname_input: Entity<InputState>,
-    pub(crate) profile_position_input: Entity<InputState>,
-    pub(crate) profile_email_input: Entity<InputState>,
-    pub(crate) profile_current_password_input: Entity<InputState>,
-    pub(crate) profile_new_password_input: Entity<InputState>,
-    pub(crate) profile_confirm_password_input: Entity<InputState>,
     pub(crate) profile_modal: Option<profile::ProfileModalState>,
-    pub(crate) dnd_custom_date_input: Entity<InputState>,
-    pub(crate) dnd_custom_time_input: Entity<InputState>,
     pub(crate) user_settings_modal: Option<settings::UserSettingsModalState>,
     pub(crate) account_menu: account::AccountMenuState,
     pub(crate) custom_status_modal: Option<custom_status::CustomStatusModalState>,
-    pub(crate) custom_status_text_input: Entity<InputState>,
-    pub(crate) custom_status_emoji_query_input: Entity<InputState>,
-    pub(crate) custom_status_date_input: Entity<InputState>,
-    pub(crate) custom_status_time_input: Entity<InputState>,
     pub(crate) search: search::SearchState,
     pub(crate) toast_message: Option<(SharedString, bool, u64)>,
     pub(crate) toast_seq: u64,
@@ -232,12 +256,8 @@ pub(crate) struct LoginApp {
     pub(crate) server_switcher: servers::ServerSwitcherState,
     pub(crate) tab_drag: Option<servers::TabDragState>,
     pub(crate) add_server_form: servers::AddServerFormState,
-    pub(crate) add_server_url_input: Entity<InputState>,
-    pub(crate) add_server_name_input: Entity<InputState>,
     add_server_syncing_name: bool,
     pub(crate) edit_server_form: servers::EditServerFormState,
-    pub(crate) edit_server_url_input: Entity<InputState>,
-    pub(crate) edit_server_name_input: Entity<InputState>,
     edit_server_syncing_name: bool,
     pub(crate) server_confirm_action: Option<servers::ServerConfirmAction>,
     pending_server_nav: Option<servers::ServerNavigationState>,
@@ -248,21 +268,35 @@ pub(crate) struct LoginApp {
     highlight_seq: u64,
     url_preview: links::UrlPreviewState,
     pub(crate) url_hover_bridge: links::UrlHoverBridge,
-    pub(crate) main_window_handle: AnyWindowHandle,
+    pub(crate) main_views: Option<MainWindowViews>,
+    pub(crate) main_window_handle: Option<AnyWindowHandle>,
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
     pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
+    pub(crate) shell_coordinator: shell_runtime::HeadlessShellCoordinator,
     pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
-    app_menu_bar: Entity<gpui_kit::component::menu::AppMenuBar>,
-    app_menu_ui: app_menu::AppMenuUiState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
-    _subscriptions: Vec<Subscription>,
+    _app_subscriptions: Vec<Subscription>,
 }
 
+type AfterMainWindowOpen =
+    Box<dyn FnOnce(&mut LoginApp, &mut Window, &mut Context<LoginApp>) + 'static>;
+
 impl LoginApp {
-    fn new(
-        window: &mut Window,
+    pub(crate) fn views(&self) -> &MainWindowViews {
+        self.main_views
+            .as_ref()
+            .expect("main window views must be attached while rendering")
+    }
+
+    pub(crate) fn views_mut(&mut self) -> &mut MainWindowViews {
+        self.main_views
+            .as_mut()
+            .expect("main window views must be attached while rendering")
+    }
+
+    fn new_headless(
         cx: &mut Context<Self>,
         desktop: desktop::DesktopLifecycle,
         bounds_tracker: window_bounds::MainWindowBoundsTracker,
@@ -270,8 +304,7 @@ impl LoginApp {
     ) -> Self {
         let config_path = desktop.config_path();
         let cred_store = servers::KeyringCredentialStore::new(desktop.credential_scope());
-        let mut app = Self::new_with_runtime(
-            window,
+        let mut app = Self::new_headless_with_runtime(
             cx,
             desktop,
             mattermost::MattermostClient::new(),
@@ -279,25 +312,21 @@ impl LoginApp {
                 servers::RuntimeConfig::with_path(config_path),
                 Box::new(cred_store),
             ),
+            bounds_tracker,
         );
-        app.bounds_tracker = bounds_tracker;
         if let Some(rx) = single_instance_rx {
-            let window_handle = window.window_handle();
             cx.spawn(async move |this, cx| {
                 while let Some(batch) = rx.recv_batch().await {
                     for message in batch {
-                        let entity = this.clone();
+                        let Some(entity) = this.upgrade() else {
+                            return;
+                        };
                         let _ = cx.update(|cx| {
-                            cx.activate(true);
-                            let _ = window_handle.update(cx, |_, window, cx| {
-                                window.activate_window();
-                                let _ = entity.update(cx, |app, cx| {
-                                    if let single_instance::InstanceMessage::OpenDeepLink(url) =
-                                        message
-                                    {
-                                        app.handle_deep_link(&url, Some(window), cx);
-                                    }
-                                });
+                            Self::activate_or_reopen_with(entity, cx, move |app, window, cx| {
+                                if let single_instance::InstanceMessage::OpenDeepLink(url) = message
+                                {
+                                    app.handle_deep_link(&url, Some(window), cx);
+                                }
                             });
                         });
                     }
@@ -306,13 +335,143 @@ impl LoginApp {
             .detach();
         }
         if let Some(url) = app.desktop.take_pending_deep_link() {
-            app.handle_deep_link(&url, Some(window), cx);
+            app.handle_deep_link(&url, None, cx);
         }
-        app.restore_saved_session(window, cx);
+        app.restore_saved_session(cx);
         app.refresh_app_menus(cx);
         app
     }
 
+    fn new_headless_with_runtime(
+        cx: &mut Context<Self>,
+        desktop: desktop::DesktopLifecycle,
+        http_client: mattermost::MattermostClient,
+        server_runtime: servers::ServerRuntime,
+        bounds_tracker: window_bounds::MainWindowBoundsTracker,
+    ) -> Self {
+        let message_scroller =
+            cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let self_for_close = cx.entity().downgrade();
+        let app_subscriptions = vec![
+            cx.observe(&message_scroller, |_, _, cx| cx.notify()),
+            cx.on_app_quit(|this, _cx| {
+                this.close_lifecycle.mark_will_quit();
+                this.record_and_flush_window_bounds(None);
+                async {}
+            }),
+            cx.on_window_closed(move |cx, window_id| {
+                let _ = self_for_close.update(cx, |app, cx| {
+                    if app
+                        .main_window_handle
+                        .is_some_and(|handle| handle.window_id() == window_id)
+                    {
+                        app.detach_main_window(window_id, cx);
+                    }
+                });
+            }),
+        ];
+
+        let (notification_click_tx, notification_click_rx) =
+            wake_channel::channel::<notifications::NotificationClickTarget>();
+        cx.spawn(async move |this, cx| {
+            while let Some(batch) = notification_click_rx.recv_batch().await {
+                for target in batch {
+                    let Some(entity) = this.upgrade() else {
+                        return;
+                    };
+                    let _ = cx.update(|cx| {
+                        Self::activate_or_reopen_with(entity, cx, move |app, window, cx| {
+                            app.navigate_to_notification(target, Some(window), cx);
+                        });
+                    });
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            desktop,
+            password_visible: false,
+            is_loading: false,
+            is_restoring_session: true,
+            error_message: None,
+            login_notice: None,
+            http_client,
+            active_session: None,
+            session: None,
+            teams: Vec::new(),
+            active_team_id: None,
+            preferences: Vec::new(),
+            server_client_config: ServerClientConfig::default(),
+            client_license: ClientLicense::default(),
+            sidebar_data: None,
+            sidebar_loading: false,
+            sidebar_error: None,
+            selected_channel_id: None,
+            filter_query: String::new(),
+            unread_only: false,
+            workspace_caches: HashMap::new(),
+            message_scroller,
+            thread_scroller: ScrollHandle::new(),
+            pending_jump: None,
+            channel_composer_key: None,
+            thread_composer_key: None,
+            composer_drafts: HashMap::new(),
+            custom_emojis: Vec::new(),
+            hovered_post_key: None,
+            quick_reaction_emojis: vec![
+                "+1".to_string(),
+                "birthday".to_string(),
+                "tada".to_string(),
+            ],
+            post_overlay: None,
+            post_emoji_query: String::new(),
+            post_emoji_category: None,
+            forward_modal: None,
+            forward_channel_filter: String::new(),
+            timezone_search_query: String::new(),
+            profile_modal: None,
+            user_settings_modal: None,
+            account_menu: account::AccountMenuState::default(),
+            custom_status_modal: None,
+            search: search::SearchState::new(),
+            toast_message: None,
+            toast_seq: 0,
+            own_status: None,
+            own_dnd_end_time: None,
+            window_is_active: false,
+            notification_click_tx,
+            server_runtime,
+            ws_handles: HashMap::new(),
+            server_switcher: servers::ServerSwitcherState::default(),
+            tab_drag: None,
+            add_server_form: servers::AddServerFormState::default(),
+            add_server_syncing_name: false,
+            edit_server_form: servers::EditServerFormState::default(),
+            edit_server_syncing_name: false,
+            server_confirm_action: None,
+            pending_server_nav: None,
+            pending_dock_rhs: None,
+            pending_focus_post_id: None,
+            pending_tab_scroll_offset: None,
+            highlighted_post_id: None,
+            highlight_seq: 0,
+            url_preview: links::UrlPreviewState::default(),
+            url_hover_bridge: links::UrlHoverBridge::default(),
+            main_views: None,
+            main_window_handle: None,
+            bounds_tracker,
+            close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
+            shell_coordinator: shell_runtime::HeadlessShellCoordinator::new(false),
+            desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
+            popout_epoch: std::time::Instant::now(),
+            popout_handles: HashMap::new(),
+            closing_all_popouts: false,
+            _app_subscriptions: app_subscriptions,
+        }
+    }
+
+    #[cfg(test)]
     fn new_with_runtime(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -320,11 +479,40 @@ impl LoginApp {
         http_client: mattermost::MattermostClient,
         server_runtime: servers::ServerRuntime,
     ) -> Self {
-        window.set_rem_size(px(desktop.rem_size_px()));
+        let snap = snapshot_window_bounds(window);
+        let initial = window_bounds::SavedWindowBounds {
+            x: snap.x,
+            y: snap.y,
+            width: snap.width,
+            height: snap.height,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial,
+            window_bounds::StartupWindowMode::Windowed,
+            None,
+        );
+        let mut app =
+            Self::new_headless_with_runtime(cx, desktop, http_client, server_runtime, tracker);
+        app.attach_main_window(window, cx);
+        app
+    }
+
+    pub(crate) fn attach_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_rem_size(px(self.desktop.rem_size_px()));
+        let active_server_url = self
+            .server_runtime
+            .active_server()
+            .map(|s| s.url.clone())
+            .unwrap_or_else(|| "https://mm.indianic.com".to_string());
+        let filter_value = self.filter_query.clone();
+        let search_value = self.search.query.clone();
+        let send_mode = self.advanced_settings().send_on_ctrl_enter;
+
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://mm.indianic.com")
-                .default_value("https://mm.indianic.com")
+                .default_value(active_server_url)
         });
         let login_id_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Email or username"));
@@ -341,12 +529,31 @@ impl LoginApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("https://mattermost.example.com"));
         let edit_server_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Server display name"));
-        let filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find channels or DMs..."));
-        let message_scroller =
-            cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
-        let channel_composer = composer::ComposerState::new("Write a message...", window, cx);
-        let thread_composer = composer::ComposerState::new("Reply to this thread...", window, cx);
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find channels or DMs...")
+                .default_value(filter_value)
+        });
+        let mut channel_composer = composer::ComposerState::new("Write a message...", window, cx);
+        let mut thread_composer =
+            composer::ComposerState::new("Reply to this thread...", window, cx);
+        channel_composer.sync_submit_on_enter(send_mode, cx);
+        thread_composer.sync_submit_on_enter(send_mode, cx);
+        if let Some(key) = self.channel_composer_key.as_deref()
+            && let Some(draft) = self.composer_drafts.get(key).cloned()
+        {
+            channel_composer.apply_draft(Some(draft), window, cx);
+        }
+        if let Some(key) = self.thread_composer_key.as_deref()
+            && let Some(draft) = self.composer_drafts.get(key).cloned()
+        {
+            thread_composer.apply_draft(Some(draft), window, cx);
+        }
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search messages (from:, in:, on:, before:, after:)")
+                .default_value(search_value)
+        });
         let post_emoji_query_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search emojis..."));
         let forward_channel_filter_input =
@@ -401,7 +608,6 @@ impl LoginApp {
         let dnd_custom_date_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
         let dnd_custom_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("HH:MM"));
-        let search = search::SearchState::new(window, cx);
 
         let subscriptions = vec![
             cx.subscribe_in(&server_input, window, Self::on_input_event),
@@ -519,7 +725,7 @@ impl LoginApp {
                 window,
                 Self::on_profile_input_event,
             ),
-            cx.subscribe_in(&search.input, window, Self::on_search_input_event),
+            cx.subscribe_in(&search_input, window, Self::on_search_input_event),
             cx.subscribe_in(&add_server_url_input, window, Self::on_add_server_url_event),
             cx.subscribe_in(
                 &add_server_name_input,
@@ -536,52 +742,31 @@ impl LoginApp {
                 window,
                 Self::on_edit_server_name_event,
             ),
-            cx.observe(&message_scroller, |_, _, cx| cx.notify()),
             cx.observe(&channel_composer.input, |this, _, cx| {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
-                this.channel_composer.sync_submit_on_enter(mode, cx);
+                if let Some(views) = this.main_views.as_mut() {
+                    views.channel_composer.sync_submit_on_enter(mode, cx);
+                }
             }),
             cx.observe(&thread_composer.input, |this, _, cx| {
                 let mode = this.advanced_settings().send_on_ctrl_enter;
-                this.thread_composer.sync_submit_on_enter(mode, cx);
+                if let Some(views) = this.main_views.as_mut() {
+                    views.thread_composer.sync_submit_on_enter(mode, cx);
+                }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.record_window_bounds_and_schedule_save(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
-                    this.app_menu_ui.reset_alt_tracker();
+                    if let Some(views) = this.main_views.as_mut() {
+                        views.app_menu_ui.reset_alt_tracker();
+                    }
                     this.clear_url_preview(cx);
                     this.record_and_flush_window_bounds(Some(window));
                 }
             }),
-            cx.on_app_quit(|this, _cx| {
-                this.close_lifecycle.mark_will_quit();
-                this.record_and_flush_window_bounds(None);
-                async {}
-            }),
         ];
-
-        let (notification_click_tx, notification_click_rx) =
-            wake_channel::channel::<notifications::NotificationClickTarget>();
-        let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            while let Some(batch) = notification_click_rx.recv_batch().await {
-                for target in batch {
-                    let entity = this.clone();
-                    let _ = cx.update(|cx| {
-                        cx.activate(true);
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            window.activate_window();
-                            let _ = entity.update(cx, |app, cx| {
-                                app.navigate_to_notification(target, Some(window), cx);
-                            });
-                        });
-                    });
-                }
-            }
-        })
-        .detach();
 
         let self_for_close = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -592,57 +777,18 @@ impl LoginApp {
                 .unwrap_or(true)
         });
 
-        let app = Self {
-            desktop,
+        self.main_views = Some(MainWindowViews {
             server_input,
             login_id_input,
             password_input,
-            password_visible: false,
-            is_loading: false,
-            is_restoring_session: true,
-            error_message: None,
-            login_notice: None,
-            http_client,
-            active_session: None,
-            session: None,
-            teams: Vec::new(),
-            active_team_id: None,
-            preferences: Vec::new(),
-            server_client_config: ServerClientConfig::default(),
-            client_license: ClientLicense::default(),
-            sidebar_data: None,
-            sidebar_loading: false,
-            sidebar_error: None,
-            selected_channel_id: None,
             filter_input,
-            filter_query: String::new(),
-            unread_only: false,
-            workspace_caches: HashMap::new(),
-            message_scroller,
-            thread_scroller: ScrollHandle::new(),
-            pending_jump: None,
             channel_composer,
             thread_composer,
-            channel_composer_key: None,
-            thread_composer_key: None,
-            composer_drafts: HashMap::new(),
-            custom_emojis: Vec::new(),
-            hovered_post_key: None,
-            quick_reaction_emojis: vec![
-                "+1".to_string(),
-                "birthday".to_string(),
-                "tada".to_string(),
-            ],
-            post_overlay: None,
+            search_input,
             post_emoji_query_input,
-            post_emoji_query: String::new(),
-            post_emoji_category: None,
-            forward_modal: None,
             forward_channel_filter_input,
-            forward_channel_filter: String::new(),
             forward_comment_input,
             timezone_search_input,
-            timezone_search_query: String::new(),
             auto_responder_message_input,
             mention_keywords_input,
             highlight_keywords_input,
@@ -655,70 +801,142 @@ impl LoginApp {
             profile_current_password_input,
             profile_new_password_input,
             profile_confirm_password_input,
-            profile_modal: None,
             dnd_custom_date_input,
             dnd_custom_time_input,
-            user_settings_modal: None,
-            account_menu: account::AccountMenuState::default(),
-            custom_status_modal: None,
             custom_status_text_input,
             custom_status_emoji_query_input,
             custom_status_date_input,
             custom_status_time_input,
-            search,
-            toast_message: None,
-            toast_seq: 0,
-            own_status: None,
-            own_dnd_end_time: None,
-            window_is_active: window.is_window_active(),
-            notification_click_tx,
-            server_runtime,
-            ws_handles: HashMap::new(),
-            server_switcher: servers::ServerSwitcherState::default(),
-            tab_drag: None,
-            add_server_form: servers::AddServerFormState::default(),
             add_server_url_input,
             add_server_name_input,
-            add_server_syncing_name: false,
-            edit_server_form: servers::EditServerFormState::default(),
             edit_server_url_input,
             edit_server_name_input,
-            edit_server_syncing_name: false,
-            server_confirm_action: None,
-            pending_server_nav: None,
-            pending_dock_rhs: None,
-            pending_focus_post_id: None,
-            pending_tab_scroll_offset: None,
-            highlighted_post_id: None,
-            highlight_seq: 0,
-            url_preview: links::UrlPreviewState::default(),
-            url_hover_bridge: links::UrlHoverBridge::default(),
-            main_window_handle: window_handle,
-            bounds_tracker: {
-                let snap = snapshot_window_bounds(window);
-                let initial = window_bounds::SavedWindowBounds {
-                    x: snap.x,
-                    y: snap.y,
-                    width: snap.width,
-                    height: snap.height,
-                    maximized: false,
-                };
-                window_bounds::MainWindowBoundsTracker::new(
-                    initial,
-                    window_bounds::StartupWindowMode::Windowed,
-                    None,
-                )
-            },
-            close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
-            desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
             app_menu_bar: gpui_kit::component::menu::AppMenuBar::new(cx),
             app_menu_ui: app_menu::AppMenuUiState::default(),
-            popout_epoch: std::time::Instant::now(),
-            popout_handles: HashMap::new(),
-            closing_all_popouts: false,
             _subscriptions: subscriptions,
-        };
-        app
+        });
+        self.main_window_handle = Some(window.window_handle());
+        self.window_is_active = window.is_window_active();
+        self.shell_coordinator.on_main_window_attached();
+        cx.notify();
+    }
+
+    pub(crate) fn detach_main_window(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
+        if self
+            .main_window_handle
+            .is_some_and(|handle| handle.window_id() != window_id)
+        {
+            return;
+        }
+        self.main_window_handle = None;
+        self.main_views = None;
+        self.window_is_active = false;
+        let _ = self
+            .shell_coordinator
+            .on_main_window_detached(close_lifecycle::ClosePlatform::current());
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_tray_active(&mut self, tray_active: bool, cx: &mut Context<Self>) {
+        self.close_lifecycle.set_tray_active(tray_active);
+        if let Some(next_mode) = self.shell_coordinator.set_tray_active(tray_active) {
+            cx.set_quit_mode(next_mode.to_gpui_quit_mode());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn activate_or_reopen_with<F>(entity: Entity<Self>, cx: &mut App, f: F)
+    where
+        F: FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let (action, existing_handle) = entity.read_with(cx, |app, _| {
+            (
+                app.shell_coordinator.on_activate_requested(),
+                app.main_window_handle,
+            )
+        });
+        let cb = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            Box::new(f) as AfterMainWindowOpen
+        )));
+        match action {
+            shell_runtime::ActivateMainWindowAction::IgnoreQuitting => {}
+            shell_runtime::ActivateMainWindowAction::ActivateExisting => {
+                if let Some(handle) = existing_handle {
+                    cx.activate(true);
+                    let cb_existing = std::rc::Rc::clone(&cb);
+                    let updated = handle.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        if let Some(callback) = cb_existing.borrow_mut().take() {
+                            let _ = entity.update(cx, |app, cx| callback(app, window, cx));
+                        }
+                    });
+                    if updated.is_ok() {
+                        return;
+                    }
+                    let _ = entity.update(cx, |app, cx| {
+                        app.detach_main_window(handle.window_id(), cx);
+                    });
+                }
+                Self::open_main_window_for_app(entity, cx, cb.borrow_mut().take());
+            }
+            shell_runtime::ActivateMainWindowAction::RecreateAndAttach => {
+                Self::open_main_window_for_app(entity, cx, cb.borrow_mut().take());
+            }
+        }
+    }
+
+    fn open_main_window_for_app(
+        app_entity: Entity<Self>,
+        cx: &mut App,
+        after_open: Option<AfterMainWindowOpen>,
+    ) {
+        let (decorations, saved, restore_mode) = app_entity.read_with(cx, |app, _| {
+            (
+                app.desktop.window_decorations(),
+                app.bounds_tracker.to_saved_bounds(),
+                app.bounds_tracker.restore_mode(),
+            )
+        });
+        let initial_rect = Bounds::new(
+            point(px(saved.x as f32), px(saved.y as f32)),
+            size(px(saved.width as f32), px(saved.height as f32)),
+        );
+        let initial_window_bounds = window_bounds_for_mode(initial_rect, restore_mode);
+        let app_for_build = app_entity.clone();
+        open_window(
+            WindowOptions {
+                window_bounds: Some(initial_window_bounds),
+                window_min_size: Some(size(
+                    px(window_bounds::MIN_WINDOW_WIDTH as f32),
+                    px(window_bounds::MIN_WINDOW_HEIGHT as f32),
+                )),
+                app_id: Some(single_instance::APP_ID.to_string()),
+                window_decorations: decorations,
+                ..TitleBar::window_options()
+            },
+            cx,
+            move |window, cx| {
+                let handle = window.window_handle();
+                if cfg!(not(target_os = "windows")) {
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, _| {
+                            apply_post_open_window_mode(window, restore_mode);
+                        });
+                    });
+                }
+                let _ = app_for_build.update(cx, |app, cx| {
+                    app.attach_main_window(window, cx);
+                    if let Some(callback) = after_open {
+                        callback(app, window, cx);
+                    }
+                });
+                window.activate_window();
+                cx.activate(true);
+                app_for_build
+            },
+        )
+        .detach_and_log_err(cx);
     }
 
     fn server_session(&self) -> Option<mattermost::ServerSession> {
@@ -790,24 +1008,29 @@ impl LoginApp {
             let sync_channel = self.channel_composer_key.as_deref() == Some(key.as_str());
             let sync_thread = self.thread_composer_key.as_deref() == Some(key.as_str());
             if sync_channel || sync_thread {
-                let main_win = self.main_window_handle;
-                let main_ent = cx.entity().downgrade();
+                let main_ent = cx.entity().clone();
                 let next_text = draft.text.clone();
                 cx.defer(move |cx| {
+                    let Some(main_win) = main_ent.read(cx).main_window_handle else {
+                        return;
+                    };
                     let _ = main_win.update(cx, |_, window, cx| {
                         let _ = main_ent.update(cx, |app, cx| {
+                            let Some(views) = app.main_views.as_ref() else {
+                                return;
+                            };
                             if sync_channel {
-                                let cur = app.channel_composer.input.read(cx).value().to_string();
+                                let cur = views.channel_composer.input.read(cx).value().to_string();
                                 if cur != next_text {
-                                    app.channel_composer.input.update(cx, |state, cx| {
+                                    views.channel_composer.input.update(cx, |state, cx| {
                                         state.set_value(next_text.clone(), window, cx);
                                     });
                                 }
                             }
                             if sync_thread {
-                                let cur = app.thread_composer.input.read(cx).value().to_string();
+                                let cur = views.thread_composer.input.read(cx).value().to_string();
                                 if cur != next_text {
-                                    app.thread_composer.input.update(cx, |state, cx| {
+                                    views.thread_composer.input.update(cx, |state, cx| {
                                         state.set_value(next_text, window, cx);
                                     });
                                 }
@@ -831,16 +1054,21 @@ impl LoginApp {
             let clear_channel = self.channel_composer_key.as_deref() == Some(key);
             let clear_thread = self.thread_composer_key.as_deref() == Some(key);
             if clear_channel || clear_thread {
-                let main_win = self.main_window_handle;
-                let main_ent = cx.entity().downgrade();
+                let main_ent = cx.entity().clone();
                 cx.defer(move |cx| {
+                    let Some(main_win) = main_ent.read(cx).main_window_handle else {
+                        return;
+                    };
                     let _ = main_win.update(cx, |_, window, cx| {
                         let _ = main_ent.update(cx, |app, cx| {
+                            let Some(views) = app.main_views.as_mut() else {
+                                return;
+                            };
                             if clear_channel {
-                                app.channel_composer.clear_after_send(window, cx);
+                                views.channel_composer.clear_after_send(window, cx);
                             }
                             if clear_thread {
-                                app.thread_composer.clear_after_send(window, cx);
+                                views.thread_composer.clear_after_send(window, cx);
                             }
                         });
                     });
@@ -1118,32 +1346,27 @@ impl LoginApp {
         };
         match links::classify_link(raw_url, &server_url) {
             links::LinkClassification::InternalRoute { route, .. } => {
-                let main_win = self.main_window_handle;
-                let main_ent = cx.entity().downgrade();
+                let main_ent = cx.entity().clone();
                 let target_sid = server_id.clone();
                 cx.defer(move |cx| {
-                    cx.activate(true);
-                    let _ = main_win.update(cx, |_, window, cx| {
-                        window.activate_window();
-                        let _ = main_ent.update(cx, |app, cx| {
-                            if app.server_runtime.active_server_id().as_ref() != Some(&target_sid) {
-                                let leaving =
-                                    app.session.as_ref().map(|_| servers::ActiveSessionContext {
-                                        crt_enabled: app.display_settings().collapsed_reply_threads,
-                                        own_status: app.own_status.clone(),
-                                        navigation: servers::ServerNavigationState {
-                                            active_team_id: app.active_team_id.clone(),
-                                            selected_channel_id: app.selected_channel_id.clone(),
-                                            active_thread_root_id: app.active_thread_root_id(),
-                                            composer_drafts: app.composer_drafts.clone(),
-                                        },
-                                    });
-                                if let Ok(fx) = app.server_runtime.switch_to(&target_sid, leaving) {
-                                    app.apply_runtime_effects(fx, Some(window), cx);
-                                }
+                    Self::activate_or_reopen_with(main_ent, cx, move |app, window, cx| {
+                        if app.server_runtime.active_server_id().as_ref() != Some(&target_sid) {
+                            let leaving =
+                                app.session.as_ref().map(|_| servers::ActiveSessionContext {
+                                    crt_enabled: app.display_settings().collapsed_reply_threads,
+                                    own_status: app.own_status.clone(),
+                                    navigation: servers::ServerNavigationState {
+                                        active_team_id: app.active_team_id.clone(),
+                                        selected_channel_id: app.selected_channel_id.clone(),
+                                        active_thread_root_id: app.active_thread_root_id(),
+                                        composer_drafts: app.composer_drafts.clone(),
+                                    },
+                                });
+                            if let Ok(fx) = app.server_runtime.switch_to(&target_sid, leaving) {
+                                app.apply_runtime_effects(fx, Some(window), cx);
                             }
-                            app.navigate_to_same_server_route(route, open_mode, window, cx);
-                        });
+                        }
+                        app.navigate_to_same_server_route(route, open_mode, window, cx);
                     });
                 });
             }
@@ -1274,32 +1497,27 @@ impl LoginApp {
     ) {
         self.popout_handles.remove(view_id);
         let vid = view_id.clone();
-        let main_win = self.main_window_handle;
-        let main_ent = cx.entity().downgrade();
+        let main_ent = cx.entity().clone();
         cx.defer(move |cx| {
-            cx.activate(true);
-            let _ = main_win.update(cx, |_, window, cx| {
-                window.activate_window();
-                let _ = main_ent.update(cx, |app, cx| {
-                    let leaving = app.session.as_ref().map(|_| servers::ActiveSessionContext {
-                        crt_enabled: app.display_settings().collapsed_reply_threads,
-                        own_status: app.own_status.clone(),
-                        navigation: servers::ServerNavigationState {
-                            active_team_id: app.active_team_id.clone(),
-                            selected_channel_id: app.selected_channel_id.clone(),
-                            active_thread_root_id: app.active_thread_root_id(),
-                            composer_drafts: app.composer_drafts.clone(),
-                        },
-                    });
-                    match app.server_runtime.dock_popout_to_main_window(&vid, leaving) {
-                        Ok(fx) => {
-                            app.apply_runtime_effects(fx, Some(window), cx);
-                        }
-                        Err(err) => {
-                            app.show_toast(err.to_string(), true, cx);
-                        }
-                    }
+            Self::activate_or_reopen_with(main_ent, cx, move |app, window, cx| {
+                let leaving = app.session.as_ref().map(|_| servers::ActiveSessionContext {
+                    crt_enabled: app.display_settings().collapsed_reply_threads,
+                    own_status: app.own_status.clone(),
+                    navigation: servers::ServerNavigationState {
+                        active_team_id: app.active_team_id.clone(),
+                        selected_channel_id: app.selected_channel_id.clone(),
+                        active_thread_root_id: app.active_thread_root_id(),
+                        composer_drafts: app.composer_drafts.clone(),
+                    },
                 });
+                match app.server_runtime.dock_popout_to_main_window(&vid, leaving) {
+                    Ok(fx) => {
+                        app.apply_runtime_effects(fx, Some(window), cx);
+                    }
+                    Err(err) => {
+                        app.show_toast(err.to_string(), true, cx);
+                    }
+                }
             });
         });
     }
@@ -1391,7 +1609,9 @@ impl LoginApp {
     pub(crate) fn refresh_app_menus(&self, cx: &mut Context<Self>) {
         let state = app_menu::AppMenuState::from_runtime(&self.server_runtime);
         app_menu::install_app_menus(&state, app_menu::MenuPlatform::current(), cx);
-        self.app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        if let Some(views) = self.main_views.as_ref() {
+            views.app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        }
     }
 
     fn title_bar_menu_mode(&self, window: &Window) -> app_menu::TitleBarMenuMode {
@@ -1414,12 +1634,9 @@ impl LoginApp {
     }
 
     fn activate_main_window(&self, cx: &mut Context<Self>) {
-        let main_win = self.main_window_handle;
+        let main_ent = cx.entity().clone();
         cx.defer(move |cx| {
-            cx.activate(true);
-            let _ = main_win.update(cx, |_, window, _| {
-                window.activate_window();
-            });
+            Self::activate_or_reopen_with(main_ent, cx, |_, _, _| {});
         });
     }
 
@@ -1450,7 +1667,9 @@ impl LoginApp {
             window.set_rem_size(rem_size);
             window.refresh();
         }
-        let other_handles: Vec<AnyWindowHandle> = std::iter::once(self.main_window_handle)
+        let other_handles: Vec<AnyWindowHandle> = self
+            .main_window_handle
+            .into_iter()
             .chain(self.popout_handles.values().map(|(h, _)| *h))
             .filter(|h| *h != active_handle)
             .collect();
@@ -1513,6 +1732,11 @@ impl LoginApp {
     }
 
     pub(crate) fn quit_immediately(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
+        if self.closing_all_popouts {
+            return;
+        }
+        let open_popouts: Vec<servers::ViewId> = self.popout_handles.keys().cloned().collect();
+        let _ = self.shell_coordinator.begin_explicit_quit(open_popouts);
         self.close_lifecycle.mark_will_quit();
         self.record_and_flush_window_bounds(window);
         self.close_all_popouts_and_quit(cx);
@@ -1538,6 +1762,9 @@ impl LoginApp {
                 true
             }
             close_lifecycle::CloseAction::HideToDock | close_lifecycle::CloseAction::HideToTray => {
+                if let Some(window) = window {
+                    self.flush_composer_drafts_to_runtime(window, cx);
+                }
                 self.record_and_flush_window_bounds(window);
                 cx.hide();
                 false
@@ -1863,14 +2090,18 @@ impl LoginApp {
             }
             servers::PopoutTarget::Search { query, .. } => {
                 self.search.query = query.clone();
-                let main_win = self.main_window_handle;
-                let main_ent = cx.entity().downgrade();
+                let main_ent = cx.entity().clone();
                 cx.defer(move |cx| {
+                    let Some(main_win) = main_ent.read(cx).main_window_handle else {
+                        return;
+                    };
                     let _ = main_win.update(cx, |_, window, cx| {
                         let _ = main_ent.update(cx, |app, cx| {
-                            app.search.input.update(cx, |state, cx| {
-                                state.set_value(query, window, cx);
-                            });
+                            if let Some(views) = app.main_views.as_ref() {
+                                views.search_input.update(cx, |state, cx| {
+                                    state.set_value(query, window, cx);
+                                });
+                            }
                         });
                     });
                 });
@@ -2013,7 +2244,7 @@ impl LoginApp {
                     let user_id = session.user.id.clone();
                     if let Some(w) = window.as_deref_mut() {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.server_input.update(cx, |state, cx| {
+                        self.views().server_input.update(cx, |state, cx| {
                             state.set_value(server_url, w, cx);
                         });
                     }
@@ -2043,7 +2274,7 @@ impl LoginApp {
                     self.pending_server_nav = restore_nav;
                     if let Some(w) = window.as_deref_mut() {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.server_input.update(cx, |state, cx| {
+                        self.views().server_input.update(cx, |state, cx| {
                             state.set_value(server_url, w, cx);
                         });
                     }
@@ -2064,14 +2295,14 @@ impl LoginApp {
                     self.is_restoring_session = false;
                     if let Some(w) = window.as_deref_mut() {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.server_input.update(cx, |state, cx| {
+                        self.views().server_input.update(cx, |state, cx| {
                             state.set_value(server_url, w, cx);
                         });
-                        self.login_id_input.update(cx, |state, cx| {
+                        self.views().login_id_input.update(cx, |state, cx| {
                             state.set_value("", w, cx);
                             state.focus(w, cx);
                         });
-                        self.password_input.update(cx, |state, cx| {
+                        self.views().password_input.update(cx, |state, cx| {
                             state.set_value("", w, cx);
                         });
                     }
@@ -2087,11 +2318,11 @@ impl LoginApp {
                         self.reset_workspace_for_server_switch(w, cx);
                         self.add_server_form.reset_fields();
                         self.add_server_syncing_name = true;
-                        self.add_server_url_input.update(cx, |state, cx| {
+                        self.views().add_server_url_input.update(cx, |state, cx| {
                             state.set_value("", w, cx);
                             state.focus(w, cx);
                         });
-                        self.add_server_name_input.update(cx, |state, cx| {
+                        self.views().add_server_name_input.update(cx, |state, cx| {
                             state.set_value("", w, cx);
                         });
                         self.add_server_syncing_name = false;
@@ -2204,7 +2435,7 @@ impl LoginApp {
                     if self.session.is_none()
                         && let Some(w) = window.as_deref_mut()
                     {
-                        self.server_input.update(cx, |state, cx| {
+                        self.views().server_input.update(cx, |state, cx| {
                             state.set_value(server_url, w, cx);
                         });
                     }
@@ -2935,40 +3166,68 @@ impl LoginApp {
         }
     }
 
-    fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_saved_session(&mut self, cx: &mut Context<Self>) {
         let config_path = self.desktop.config_path();
         let credential_scope = self.desktop.credential_scope();
-        let entity = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| {
-                let opened = cx
-                    .background_executor()
-                    .spawn(async move {
-                        servers::ServerRuntime::open(
-                            servers::RuntimeConfig::with_path(config_path),
-                            Box::new(servers::KeyringCredentialStore::new(credential_scope)),
-                        )
-                    })
-                    .await;
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move {
+                    servers::ServerRuntime::open(
+                        servers::RuntimeConfig::with_path(config_path),
+                        Box::new(servers::KeyringCredentialStore::new(credential_scope)),
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
 
-                let _ = cx.update(|window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.is_restoring_session = false;
-                        match opened {
-                            Ok((rt, effects)) => {
-                                this.server_runtime = rt;
-                                this.apply_runtime_effects(effects, Some(window), cx);
-                            }
-                            Err(err) => {
-                                eprintln!("Warning: failed to load server config: {err}");
-                                this.error_message = Some(err.to_string().into());
-                            }
+            let Some(entity) = this.upgrade() else {
+                return;
+            };
+            let _ = cx.update(|cx| {
+                let main_handle = entity.read(cx).main_window_handle;
+                let opened_cell = std::rc::Rc::new(std::cell::RefCell::new(Some(opened)));
+                if let Some(handle) = main_handle {
+                    let cell_for_win = std::rc::Rc::clone(&opened_cell);
+                    let updated = handle.update(cx, |_, window, cx| {
+                        if let Some(opened) = cell_for_win.borrow_mut().take() {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.finish_restore_saved_session(opened, Some(window), cx);
+                            });
                         }
-                        cx.notify();
                     });
-                });
-            })
-            .detach();
+                    if updated.is_ok() {
+                        return;
+                    }
+                }
+                if let Some(opened) = opened_cell.borrow_mut().take() {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.finish_restore_saved_session(opened, None, cx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_restore_saved_session(
+        &mut self,
+        opened: Result<(servers::ServerRuntime, servers::RuntimeEffects), String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_restoring_session = false;
+        match opened {
+            Ok((rt, effects)) => {
+                self.server_runtime = rt;
+                self.apply_runtime_effects(effects, window, cx);
+            }
+            Err(err) => {
+                eprintln!("Warning: failed to load server config: {err}");
+                self.error_message = Some(err.into());
+            }
+        }
+        cx.notify();
     }
 
     fn on_input_event(
@@ -3116,9 +3375,11 @@ impl LoginApp {
                             if !this.add_server_form.name_manually_edited {
                                 let suggested = this.add_server_form.name_text.clone();
                                 this.add_server_syncing_name = true;
-                                this.add_server_name_input.update(cx, |state, cx| {
-                                    state.set_value(suggested, window, cx);
-                                });
+                                if let Some(views) = this.main_views.as_ref() {
+                                    views.add_server_name_input.update(cx, |state, cx| {
+                                        state.set_value(suggested, window, cx);
+                                    });
+                                }
                                 this.add_server_syncing_name = false;
                             }
                             cx.notify();
@@ -3132,11 +3393,11 @@ impl LoginApp {
     pub(crate) fn open_add_server_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add_server_form.open_modal();
         self.add_server_syncing_name = true;
-        self.add_server_url_input.update(cx, |state, cx| {
+        self.views().add_server_url_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
-        self.add_server_name_input.update(cx, |state, cx| {
+        self.views().add_server_name_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
         self.add_server_syncing_name = false;
@@ -3176,10 +3437,10 @@ impl LoginApp {
         {
             Ok((_saved_id, effects)) => {
                 self.add_server_syncing_name = true;
-                self.add_server_url_input.update(cx, |state, cx| {
+                self.views().add_server_url_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                 });
-                self.add_server_name_input.update(cx, |state, cx| {
+                self.views().add_server_name_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                 });
                 self.add_server_syncing_name = false;
@@ -3296,9 +3557,11 @@ impl LoginApp {
                             if !this.edit_server_form.name_manually_edited {
                                 let suggested = this.edit_server_form.name_text.clone();
                                 this.edit_server_syncing_name = true;
-                                this.edit_server_name_input.update(cx, |state, cx| {
-                                    state.set_value(suggested, window, cx);
-                                });
+                                if let Some(views) = this.main_views.as_ref() {
+                                    views.edit_server_name_input.update(cx, |state, cx| {
+                                        state.set_value(suggested, window, cx);
+                                    });
+                                }
                                 this.edit_server_syncing_name = false;
                             }
                             cx.notify();
@@ -3322,10 +3585,10 @@ impl LoginApp {
         self.edit_server_form
             .open_for_server(&server, remote_info.as_ref());
         self.edit_server_syncing_name = true;
-        self.edit_server_url_input.update(cx, |state, cx| {
+        self.views().edit_server_url_input.update(cx, |state, cx| {
             state.set_value(server.url, window, cx);
         });
-        self.edit_server_name_input.update(cx, |state, cx| {
+        self.views().edit_server_name_input.update(cx, |state, cx| {
             state.set_value(server.name, window, cx);
             state.focus(window, cx);
         });
@@ -3465,8 +3728,8 @@ impl LoginApp {
     pub(crate) fn open_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.search.dropdown_open = true;
         if let Some(window) = window {
-            self.search
-                .input
+            self.views()
+                .search_input
                 .update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
@@ -3489,7 +3752,7 @@ impl LoginApp {
             self.search.query.clear();
             self.search.last_submitted_query = None;
             if let Some(window) = window {
-                self.search.input.update(cx, |state, cx| {
+                self.views().search_input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                 });
             }
@@ -3709,7 +3972,7 @@ impl LoginApp {
         self.search.has_more = false;
         self.search.page = 0;
         self.search.last_submitted_query = None;
-        self.search.input.update(cx, |state, cx| {
+        self.views().search_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
         });
@@ -3724,7 +3987,7 @@ impl LoginApp {
     ) {
         let updated = search::insert_modifier_prefix(&self.search.query, prefix);
         self.search.query = updated.clone();
-        self.search.input.update(cx, |state, cx| {
+        self.views().search_input.update(cx, |state, cx| {
             state.set_value(updated, window, cx);
             state.focus(window, cx);
         });
@@ -3739,7 +4002,7 @@ impl LoginApp {
     ) {
         let updated = search::apply_autocomplete_suggestion(&self.search.query, completed);
         self.search.query = updated.clone();
-        self.search.input.update(cx, |state, cx| {
+        self.views().search_input.update(cx, |state, cx| {
             state.set_value(updated, window, cx);
             state.focus(window, cx);
         });
@@ -3754,7 +4017,7 @@ impl LoginApp {
     ) {
         let updated = search::remove_token_at(&self.search.query, token_index);
         self.search.query = updated.clone();
-        self.search.input.update(cx, |state, cx| {
+        self.views().search_input.update(cx, |state, cx| {
             state.set_value(updated.clone(), window, cx);
             state.focus(window, cx);
         });
@@ -3778,7 +4041,7 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         self.search.query = query.clone();
-        self.search.input.update(cx, |state, cx| {
+        self.views().search_input.update(cx, |state, cx| {
             state.set_value(query, window, cx);
             state.focus(window, cx);
         });
@@ -4015,9 +4278,9 @@ impl LoginApp {
             .server_runtime
             .active_server()
             .map(|s| s.url.clone())
-            .unwrap_or_else(|| self.server_input.read(cx).value().to_string());
-        let login_id = self.login_id_input.read(cx).value().to_string();
-        let password = self.password_input.read(cx).value().to_string();
+            .unwrap_or_else(|| self.views().server_input.read(cx).value().to_string());
+        let login_id = self.views().login_id_input.read(cx).value().to_string();
+        let password = self.views().password_input.read(cx).value().to_string();
 
         self.is_loading = true;
         self.error_message = None;
@@ -4476,7 +4739,8 @@ impl LoginApp {
 
     pub(crate) fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_query.clear();
-        self.filter_input
+        self.views()
+            .filter_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         cx.notify();
     }
@@ -4908,8 +5172,10 @@ impl LoginApp {
             self.unread_only = false;
         }
         let send_mode = self.advanced_settings().send_on_ctrl_enter;
-        self.channel_composer.sync_submit_on_enter(send_mode, cx);
-        self.thread_composer.sync_submit_on_enter(send_mode, cx);
+        if let Some(views) = self.main_views.as_mut() {
+            views.channel_composer.sync_submit_on_enter(send_mode, cx);
+            views.thread_composer.sync_submit_on_enter(send_mode, cx);
+        }
         self.sync_active_runtime_state();
         self.rebuild_active_timeline(true, cx);
         cx.notify();
@@ -5396,7 +5662,8 @@ impl LoginApp {
             error: None,
         });
         if let Some(window) = window {
-            self.thread_composer
+            self.views()
+                .thread_composer
                 .input
                 .update(cx, |state, cx| state.focus(window, cx));
         }
@@ -5510,9 +5777,9 @@ impl LoginApp {
 
     fn composer_for(&self, target: &composer::ComposerTarget) -> &composer::ComposerState {
         if target.is_thread() {
-            &self.thread_composer
+            &self.views().thread_composer
         } else {
-            &self.channel_composer
+            &self.views().channel_composer
         }
     }
 
@@ -5521,9 +5788,9 @@ impl LoginApp {
         target: &composer::ComposerTarget,
     ) -> &mut composer::ComposerState {
         if target.is_thread() {
-            &mut self.thread_composer
+            &mut self.views_mut().thread_composer
         } else {
-            &mut self.channel_composer
+            &mut self.views_mut().channel_composer
         }
     }
 
@@ -5593,7 +5860,7 @@ impl LoginApp {
                 && let Some(server_id) = self.server_runtime.active_server_id()
             {
                 let key = target.draft_key();
-                let draft = self.channel_composer.to_draft(cx);
+                let draft = self.views().channel_composer.to_draft(cx);
                 self.server_runtime
                     .save_draft(&server_id, key.clone(), draft.clone());
                 self.composer_drafts.insert(key.clone(), draft.clone());
@@ -5647,7 +5914,7 @@ impl LoginApp {
                 && let Some(server_id) = self.server_runtime.active_server_id()
             {
                 let key = target.draft_key();
-                let draft = self.thread_composer.to_draft(cx);
+                let draft = self.views().thread_composer.to_draft(cx);
                 self.server_runtime
                     .save_draft(&server_id, key.clone(), draft.clone());
                 self.composer_drafts.insert(key.clone(), draft.clone());
@@ -5691,7 +5958,7 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         if matches!(event, InputEvent::Change) {
-            self.channel_composer.emoji_query = state.read(cx).value().to_string();
+            self.views_mut().channel_composer.emoji_query = state.read(cx).value().to_string();
             cx.notify();
         }
     }
@@ -5704,7 +5971,7 @@ impl LoginApp {
         cx: &mut Context<Self>,
     ) {
         if matches!(event, InputEvent::Change) {
-            self.thread_composer.emoji_query = state.read(cx).value().to_string();
+            self.views_mut().thread_composer.emoji_query = state.read(cx).value().to_string();
             cx.notify();
         }
     }
@@ -5876,9 +6143,9 @@ impl LoginApp {
                     && m.expanded_security_section == Some(profile::SecuritySection::Password)
             });
             if is_password_editor
-                && (state == &self.profile_current_password_input
-                    || state == &self.profile_new_password_input
-                    || state == &self.profile_confirm_password_input)
+                && (state == &self.views().profile_current_password_input
+                    || state == &self.views().profile_new_password_input
+                    || state == &self.views().profile_confirm_password_input)
             {
                 self.save_password_change(window, cx);
             }
@@ -5887,28 +6154,45 @@ impl LoginApp {
         if !matches!(event, InputEvent::Change) {
             return;
         }
+        let Some(views) = self.main_views.as_ref() else {
+            return;
+        };
+        let field = if state == &views.profile_first_name_input {
+            0
+        } else if state == &views.profile_last_name_input {
+            1
+        } else if state == &views.profile_username_input {
+            2
+        } else if state == &views.profile_nickname_input {
+            3
+        } else if state == &views.profile_position_input {
+            4
+        } else if state == &views.profile_email_input {
+            5
+        } else if state == &views.profile_current_password_input {
+            6
+        } else if state == &views.profile_new_password_input {
+            7
+        } else if state == &views.profile_confirm_password_input {
+            8
+        } else {
+            return;
+        };
         let Some(modal) = self.profile_modal.as_mut() else {
             return;
         };
         let value = state.read(cx).value().to_string();
-        if state == &self.profile_first_name_input {
-            modal.draft.first_name = value;
-        } else if state == &self.profile_last_name_input {
-            modal.draft.last_name = value;
-        } else if state == &self.profile_username_input {
-            modal.draft.username = value;
-        } else if state == &self.profile_nickname_input {
-            modal.draft.nickname = value;
-        } else if state == &self.profile_position_input {
-            modal.draft.position = value;
-        } else if state == &self.profile_email_input {
-            modal.draft.email = value;
-        } else if state == &self.profile_current_password_input {
-            modal.password_draft.current_password = value;
-        } else if state == &self.profile_new_password_input {
-            modal.password_draft.new_password = value;
-        } else if state == &self.profile_confirm_password_input {
-            modal.password_draft.confirm_password = value;
+        match field {
+            0 => modal.draft.first_name = value,
+            1 => modal.draft.last_name = value,
+            2 => modal.draft.username = value,
+            3 => modal.draft.nickname = value,
+            4 => modal.draft.position = value,
+            5 => modal.draft.email = value,
+            6 => modal.password_draft.current_password = value,
+            7 => modal.password_draft.new_password = value,
+            8 => modal.password_draft.confirm_password = value,
+            _ => unreachable!(),
         }
         cx.notify();
     }
@@ -5916,9 +6200,9 @@ impl LoginApp {
     fn update_gif_query(&mut self, is_thread: bool, query: String, cx: &mut Context<Self>) {
         {
             let comp = if is_thread {
-                &mut self.thread_composer
+                &mut self.views_mut().thread_composer
             } else {
-                &mut self.channel_composer
+                &mut self.views_mut().channel_composer
             };
             comp.gif_query = query.clone();
             comp.gif_error = None;
@@ -5938,10 +6222,13 @@ impl LoginApp {
                 .spawn(async move { composer::search_gifs(&query) })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let Some(views) = this.main_views.as_mut() else {
+                    return;
+                };
                 let comp = if is_thread {
-                    &mut this.thread_composer
+                    &mut views.thread_composer
                 } else {
-                    &mut this.channel_composer
+                    &mut views.channel_composer
                 };
                 if comp.gif_query != expected_query {
                     return;
@@ -5971,7 +6258,7 @@ impl LoginApp {
             .map(|id| format!("channel:{id}"));
         if self.channel_composer_key != next_channel_key {
             if let Some(prev_key) = self.channel_composer_key.take() {
-                let draft = self.channel_composer.to_draft(cx);
+                let draft = self.views().channel_composer.to_draft(cx);
                 if let Some(sid) = active_server_id.as_ref() {
                     self.server_runtime
                         .save_draft(sid, prev_key.clone(), draft.clone());
@@ -5984,7 +6271,9 @@ impl LoginApp {
                         .as_ref()
                         .and_then(|sid| self.server_runtime.server_drafts(sid).remove(&new_key))
                 });
-                self.channel_composer.apply_draft(draft, window, cx);
+                self.views_mut()
+                    .channel_composer
+                    .apply_draft(draft, window, cx);
                 self.channel_composer_key = Some(new_key);
             }
         }
@@ -5994,7 +6283,7 @@ impl LoginApp {
             .map(|root_id| format!("thread:{root_id}"));
         if self.thread_composer_key != next_thread_key {
             if let Some(prev_key) = self.thread_composer_key.take() {
-                let draft = self.thread_composer.to_draft(cx);
+                let draft = self.views().thread_composer.to_draft(cx);
                 if let Some(sid) = active_server_id.as_ref() {
                     self.server_runtime
                         .save_draft(sid, prev_key.clone(), draft.clone());
@@ -6007,25 +6296,29 @@ impl LoginApp {
                         .as_ref()
                         .and_then(|sid| self.server_runtime.server_drafts(sid).remove(&new_key))
                 });
-                self.thread_composer.apply_draft(draft, window, cx);
+                self.views_mut()
+                    .thread_composer
+                    .apply_draft(draft, window, cx);
                 self.thread_composer_key = Some(new_key);
             }
         }
     }
 
-    fn flush_composer_drafts_to_runtime(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn flush_composer_drafts_to_runtime(&mut self, _window: &Window, cx: &mut Context<Self>) {
         let Some(server_id) = self.server_runtime.active_server_id() else {
             return;
         };
-        if let Some(key) = self.channel_composer_key.clone() {
-            let draft = self.channel_composer.to_draft(cx);
-            self.composer_drafts.insert(key.clone(), draft.clone());
-            self.server_runtime.save_draft(&server_id, key, draft);
-        }
-        if let Some(key) = self.thread_composer_key.clone() {
-            let draft = self.thread_composer.to_draft(cx);
-            self.composer_drafts.insert(key.clone(), draft.clone());
-            self.server_runtime.save_draft(&server_id, key, draft);
+        if let Some(views) = self.main_views.as_ref() {
+            if let Some(key) = self.channel_composer_key.clone() {
+                let draft = views.channel_composer.to_draft(cx);
+                self.composer_drafts.insert(key.clone(), draft.clone());
+                self.server_runtime.save_draft(&server_id, key, draft);
+            }
+            if let Some(key) = self.thread_composer_key.clone() {
+                let draft = views.thread_composer.to_draft(cx);
+                self.composer_drafts.insert(key.clone(), draft.clone());
+                self.server_runtime.save_draft(&server_id, key, draft);
+            }
         }
         for (k, v) in &self.composer_drafts {
             self.server_runtime
@@ -6282,10 +6575,13 @@ impl LoginApp {
                         if current_key != Some(target_key.as_str()) {
                             return;
                         }
+                        let Some(views) = this.main_views.as_mut() else {
+                            return;
+                        };
                         let comp = if is_thread {
-                            &mut this.thread_composer
+                            &mut views.thread_composer
                         } else {
-                            &mut this.channel_composer
+                            &mut views.channel_composer
                         };
                         let id = comp.alloc_attachment_id();
                         let status = match &bytes_res {
@@ -6323,10 +6619,13 @@ impl LoginApp {
                         this.channel_composer_key.as_deref()
                     };
                     let attachments = if current_key == Some(target_key.as_str()) {
+                        let Some(views) = this.main_views.as_mut() else {
+                            return;
+                        };
                         if is_thread {
-                            &mut this.thread_composer.attachments
+                            &mut views.thread_composer.attachments
                         } else {
-                            &mut this.channel_composer.attachments
+                            &mut views.channel_composer.attachments
                         }
                     } else if let Some(draft) = this.composer_drafts.get_mut(&target_key) {
                         &mut draft.attachments
@@ -6406,11 +6705,13 @@ impl LoginApp {
 
                         match result {
                             Ok(post) => {
-                                if current_key == Some(target_key.as_str()) {
+                                if current_key == Some(target_key.as_str())
+                                    && let Some(views) = this.main_views.as_mut()
+                                {
                                     if is_thread {
-                                        this.thread_composer.clear_after_send(window, cx);
+                                        views.thread_composer.clear_after_send(window, cx);
                                     } else {
-                                        this.channel_composer.clear_after_send(window, cx);
+                                        views.channel_composer.clear_after_send(window, cx);
                                     }
                                 }
                                 this.composer_drafts.remove(&target_key);
@@ -6480,11 +6781,13 @@ impl LoginApp {
                                 }
                             }
                             Err(err) => {
-                                if current_key == Some(target_key.as_str()) {
+                                if current_key == Some(target_key.as_str())
+                                    && let Some(views) = this.main_views.as_mut()
+                                {
                                     let comp = if is_thread {
-                                        &mut this.thread_composer
+                                        &mut views.thread_composer
                                     } else {
-                                        &mut this.channel_composer
+                                        &mut views.channel_composer
                                     };
                                     comp.is_sending = false;
                                     comp.error = Some(err);
@@ -6547,20 +6850,27 @@ impl LoginApp {
         self.custom_status_modal = Some(modal);
 
         if let Some(window) = window {
-            self.custom_status_text_input.update(cx, |input, cx| {
-                input.set_value(text_val, window, cx);
-                input.focus(window, cx);
-            });
-            self.custom_status_emoji_query_input
+            self.views()
+                .custom_status_text_input
+                .update(cx, |input, cx| {
+                    input.set_value(text_val, window, cx);
+                    input.focus(window, cx);
+                });
+            self.views()
+                .custom_status_emoji_query_input
                 .update(cx, |input, cx| {
                     input.set_value(String::new(), window, cx);
                 });
-            self.custom_status_date_input.update(cx, |input, cx| {
-                input.set_value(date_val, window, cx);
-            });
-            self.custom_status_time_input.update(cx, |input, cx| {
-                input.set_value(time_val, window, cx);
-            });
+            self.views()
+                .custom_status_date_input
+                .update(cx, |input, cx| {
+                    input.set_value(date_val, window, cx);
+                });
+            self.views()
+                .custom_status_time_input
+                .update(cx, |input, cx| {
+                    input.set_value(time_val, window, cx);
+                });
         }
         cx.notify();
     }
@@ -6583,9 +6893,11 @@ impl LoginApp {
     ) {
         if let Some(modal) = self.custom_status_modal.as_mut() {
             modal.clear_input();
-            self.custom_status_text_input.update(cx, |input, cx| {
-                input.set_value(String::new(), window, cx);
-            });
+            self.views()
+                .custom_status_text_input
+                .update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
             cx.notify();
         }
     }
@@ -6599,9 +6911,11 @@ impl LoginApp {
         if let Some(modal) = self.custom_status_modal.as_mut() {
             modal.select_preset(preset);
             let next_text = modal.text.clone();
-            self.custom_status_text_input.update(cx, |input, cx| {
-                input.set_value(next_text, window, cx);
-            });
+            self.views()
+                .custom_status_text_input
+                .update(cx, |input, cx| {
+                    input.set_value(next_text, window, cx);
+                });
             cx.notify();
         }
     }
@@ -6615,9 +6929,11 @@ impl LoginApp {
         if let Some(modal) = self.custom_status_modal.as_mut() {
             modal.select_recent(status);
             let next_text = modal.text.clone();
-            self.custom_status_text_input.update(cx, |input, cx| {
-                input.set_value(next_text, window, cx);
-            });
+            self.views()
+                .custom_status_text_input
+                .update(cx, |input, cx| {
+                    input.set_value(next_text, window, cx);
+                });
             cx.notify();
         }
     }
@@ -6801,10 +7117,10 @@ impl LoginApp {
         let now_secs = jiff::Timestamp::now().as_second();
         let tz = self.display_settings().timezone;
         let (date_str, time_str) = account::default_custom_dnd_date_time(now_secs, &tz);
-        self.dnd_custom_date_input.update(cx, |state, cx| {
+        self.views().dnd_custom_date_input.update(cx, |state, cx| {
             state.set_value(date_str, window, cx);
         });
-        self.dnd_custom_time_input.update(cx, |state, cx| {
+        self.views().dnd_custom_time_input.update(cx, |state, cx| {
             state.set_value(time_str, window, cx);
         });
         self.account_menu.open_dnd_custom_modal();
@@ -6812,8 +7128,18 @@ impl LoginApp {
     }
 
     pub(crate) fn submit_dnd_custom_time(&mut self, cx: &mut Context<Self>) {
-        let date_str = self.dnd_custom_date_input.read(cx).value().to_string();
-        let time_str = self.dnd_custom_time_input.read(cx).value().to_string();
+        let date_str = self
+            .views()
+            .dnd_custom_date_input
+            .read(cx)
+            .value()
+            .to_string();
+        let time_str = self
+            .views()
+            .dnd_custom_time_input
+            .read(cx)
+            .value()
+            .to_string();
         let now_secs = jiff::Timestamp::now().as_second();
         let tz = self.display_settings().timezone;
         match account::parse_and_validate_custom_dnd_datetime(&date_str, &time_str, now_secs, &tz) {
@@ -7042,18 +7368,26 @@ impl LoginApp {
         self.user_settings_modal = None;
         self.forward_channel_filter.clear();
         self.timezone_search_query.clear();
-        self.timezone_search_input
+        self.views()
+            .timezone_search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.auto_responder_message_input
+        self.views()
+            .auto_responder_message_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.toast_message = None;
-        self.channel_composer.clear_after_send(window, cx);
-        self.thread_composer.clear_after_send(window, cx);
+        self.views_mut()
+            .channel_composer
+            .clear_after_send(window, cx);
+        self.views_mut()
+            .thread_composer
+            .clear_after_send(window, cx);
         self.filter_query.clear();
         self.unread_only = false;
-        self.filter_input
+        self.views()
+            .filter_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.password_input
+        self.views()
+            .password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.clear_profile_password_inputs(window, cx);
     }
@@ -7528,7 +7862,7 @@ impl LoginApp {
                     self.search.mode = mode;
                     self.search.query = next_rhs_query.clone();
                     if let Some(w) = window.as_deref_mut() {
-                        self.search.input.update(cx, |state, cx| {
+                        self.views().search_input.update(cx, |state, cx| {
                             state.set_value(next_rhs_query.clone(), w, cx);
                         });
                     }
@@ -8207,7 +8541,7 @@ impl LoginApp {
             self.post_emoji_query.clear();
             self.post_emoji_category = None;
             if let Some(window) = window {
-                let input = self.post_emoji_query_input.clone();
+                let input = self.views().post_emoji_query_input.clone();
                 input.update(cx, |state, cx| {
                     state.set_value("", window, cx);
                     state.focus(window, cx);
@@ -8689,11 +9023,14 @@ impl LoginApp {
         self.post_overlay = None;
         self.forward_channel_filter.clear();
         if let Some(window) = window {
-            self.forward_channel_filter_input.update(cx, |s, cx| {
-                s.set_value("", window, cx);
-                s.focus(window, cx);
-            });
-            self.forward_comment_input
+            self.views()
+                .forward_channel_filter_input
+                .update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.focus(window, cx);
+                });
+            self.views()
+                .forward_comment_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.forward_modal = Some(chat::ForwardModalState {
@@ -8826,27 +9163,35 @@ impl LoginApp {
         let draft = modal.draft.clone();
         match section {
             profile::ProfileSection::FullName => {
-                self.profile_first_name_input.update(cx, |state, cx| {
-                    state.set_value(&draft.first_name, window, cx)
-                });
-                self.profile_last_name_input.update(cx, |state, cx| {
-                    state.set_value(&draft.last_name, window, cx)
-                });
+                self.views()
+                    .profile_first_name_input
+                    .update(cx, |state, cx| {
+                        state.set_value(&draft.first_name, window, cx)
+                    });
+                self.views()
+                    .profile_last_name_input
+                    .update(cx, |state, cx| {
+                        state.set_value(&draft.last_name, window, cx)
+                    });
             }
             profile::ProfileSection::Username => {
-                self.profile_username_input
+                self.views()
+                    .profile_username_input
                     .update(cx, |state, cx| state.set_value(&draft.username, window, cx));
             }
             profile::ProfileSection::Nickname => {
-                self.profile_nickname_input
+                self.views()
+                    .profile_nickname_input
                     .update(cx, |state, cx| state.set_value(&draft.nickname, window, cx));
             }
             profile::ProfileSection::Position => {
-                self.profile_position_input
+                self.views()
+                    .profile_position_input
                     .update(cx, |state, cx| state.set_value(&draft.position, window, cx));
             }
             profile::ProfileSection::Email => {
-                self.profile_email_input
+                self.views()
+                    .profile_email_input
                     .update(cx, |state, cx| state.set_value(&draft.email, window, cx));
             }
         }
@@ -9093,11 +9438,14 @@ impl LoginApp {
     }
 
     fn clear_profile_password_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.profile_current_password_input
+        self.views()
+            .profile_current_password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_new_password_input
+        self.views()
+            .profile_new_password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_confirm_password_input
+        self.views()
+            .profile_confirm_password_input
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
@@ -9176,6 +9524,7 @@ impl LoginApp {
         if section == profile::SecuritySection::Password {
             self.clear_profile_password_inputs(window, cx);
             let focus = self
+                .views()
                 .profile_current_password_input
                 .read(cx)
                 .focus_handle(cx);
@@ -9200,12 +9549,19 @@ impl LoginApp {
             return;
         };
         let current_password = self
+            .views()
             .profile_current_password_input
             .read(cx)
             .value()
             .to_string();
-        let new_password = self.profile_new_password_input.read(cx).value().to_string();
+        let new_password = self
+            .views()
+            .profile_new_password_input
+            .read(cx)
+            .value()
+            .to_string();
         let confirm_password = self
+            .views()
             .profile_confirm_password_input
             .read(cx)
             .value()
@@ -9430,7 +9786,8 @@ impl LoginApp {
     fn clear_timezone_search(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.timezone_search_query.clear();
         if let Some(window) = window {
-            self.timezone_search_input
+            self.views()
+                .timezone_search_input
                 .update(cx, |state, cx| state.set_value("", window, cx));
         }
     }
@@ -9650,19 +10007,22 @@ impl LoginApp {
                 match &modal.notification_draft {
                     Some(settings::NotificationSectionDraft::MentionKeywords(d)) => {
                         let val = d.custom_keys_input.clone();
-                        self.mention_keywords_input.update(cx, |input, cx| {
+                        self.views().mention_keywords_input.update(cx, |input, cx| {
                             input.set_value(val, win, cx);
                         });
                     }
                     Some(settings::NotificationSectionDraft::HighlightKeywords(d)) => {
                         let val = d.keys_input.clone();
-                        self.highlight_keywords_input.update(cx, |input, cx| {
-                            input.set_value(val, win, cx);
-                        });
+                        self.views()
+                            .highlight_keywords_input
+                            .update(cx, |input, cx| {
+                                input.set_value(val, win, cx);
+                            });
                     }
                     Some(settings::NotificationSectionDraft::AutomaticReplies { .. }) => {
                         let value = resolved.auto_responder_message.clone();
-                        self.auto_responder_message_input
+                        self.views()
+                            .auto_responder_message_input
                             .update(cx, |state, cx| state.set_value(value, win, cx));
                     }
                     _ => {}
@@ -9680,19 +10040,31 @@ impl LoginApp {
         draft: settings::NotificationSectionDraft,
         cx: &mut Context<Self>,
     ) {
-        if let Some(modal) = self.user_settings_modal.as_mut() {
+        if self.user_settings_modal.is_some() {
             let synced = match draft {
                 settings::NotificationSectionDraft::MentionKeywords(mut d) => {
-                    d.custom_keys_input = self.mention_keywords_input.read(cx).value().to_string();
+                    d.custom_keys_input = self
+                        .views()
+                        .mention_keywords_input
+                        .read(cx)
+                        .value()
+                        .to_string();
                     settings::NotificationSectionDraft::MentionKeywords(d)
                 }
                 settings::NotificationSectionDraft::HighlightKeywords(mut d) => {
-                    d.keys_input = self.highlight_keywords_input.read(cx).value().to_string();
+                    d.keys_input = self
+                        .views()
+                        .highlight_keywords_input
+                        .read(cx)
+                        .value()
+                        .to_string();
                     settings::NotificationSectionDraft::HighlightKeywords(d)
                 }
                 other => other,
             };
-            modal.set_notification_draft(synced);
+            if let Some(modal) = self.user_settings_modal.as_mut() {
+                modal.set_notification_draft(synced);
+            }
             cx.notify();
         }
     }
@@ -9754,8 +10126,18 @@ impl LoginApp {
             return;
         };
         let resolved = self.notification_settings();
-        let mention_input_val = self.mention_keywords_input.read(cx).value().to_string();
-        let highlight_input_val = self.highlight_keywords_input.read(cx).value().to_string();
+        let mention_input_val = self
+            .views()
+            .mention_keywords_input
+            .read(cx)
+            .value()
+            .to_string();
+        let highlight_input_val = self
+            .views()
+            .highlight_keywords_input
+            .read(cx)
+            .value()
+            .to_string();
 
         let mut notify_props = session.user.notify_props.clone();
         let Some(modal) = self.user_settings_modal.as_mut() else {
@@ -10064,6 +10446,7 @@ impl LoginApp {
 
         let post_id = modal.post_id.clone();
         let comment = self
+            .views()
             .forward_comment_input
             .read(cx)
             .value()
@@ -10075,7 +10458,8 @@ impl LoginApp {
         } else {
             format!("{comment}\n\n{permalink}")
         };
-        self.forward_comment_input
+        self.views()
+            .forward_comment_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
 
@@ -10128,69 +10512,80 @@ impl LoginApp {
     }
 
     fn is_non_modal_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.server_input
+        self.views()
+            .server_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
             || self
+                .views()
                 .login_id_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .password_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .filter_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .channel_composer
                 .input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .thread_composer
                 .input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .channel_composer
                 .emoji_query_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .thread_composer
                 .emoji_query_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .channel_composer
                 .gif_query_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .thread_composer
                 .gif_query_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .views()
                 .post_emoji_query_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
             || self
-                .search
-                .input
+                .views()
+                .search_input
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
@@ -10233,8 +10628,8 @@ impl LoginApp {
             Some(shortcuts::DismissableSurface::AccountMenu)
         } else if self.post_overlay.is_some() {
             Some(shortcuts::DismissableSurface::PostOverlay)
-        } else if self.channel_composer.active_popover.is_some()
-            || self.thread_composer.active_popover.is_some()
+        } else if self.views().channel_composer.active_popover.is_some()
+            || self.views().thread_composer.active_popover.is_some()
         {
             Some(shortcuts::DismissableSurface::ComposerPopover)
         } else if self.search.dropdown_open {
@@ -10362,7 +10757,8 @@ impl LoginApp {
             KeyAction::ReloadView => self.reload_active_view(cx),
             KeyAction::HardReloadView => self.hard_reload_active_view(cx),
             KeyAction::FocusChannelFilter => {
-                self.filter_input
+                self.views()
+                    .filter_input
                     .update(cx, |state, cx| state.focus(window, cx));
             }
             KeyAction::OpenSearch => self.open_search(Some(window), cx),
@@ -10370,15 +10766,18 @@ impl LoginApp {
             KeyAction::ToggleFormattingBar => {
                 let thread_focused = self.active_thread_root_id().is_some()
                     && self
+                        .views()
                         .thread_composer
                         .input
                         .read(cx)
                         .focus_handle(cx)
                         .is_focused(window);
                 if thread_focused {
-                    self.thread_composer.show_formatting = !self.thread_composer.show_formatting;
+                    self.views_mut().thread_composer.show_formatting =
+                        !self.views().thread_composer.show_formatting;
                 } else {
-                    self.channel_composer.show_formatting = !self.channel_composer.show_formatting;
+                    self.views_mut().channel_composer.show_formatting =
+                        !self.views().channel_composer.show_formatting;
                 }
                 cx.notify();
             }
@@ -10390,8 +10789,8 @@ impl LoginApp {
                 DismissableSurface::AccountMenu => self.close_account_menu(cx),
                 DismissableSurface::PostOverlay => self.close_post_overlay(cx),
                 DismissableSurface::ComposerPopover => {
-                    self.channel_composer.active_popover = None;
-                    self.thread_composer.active_popover = None;
+                    self.views_mut().channel_composer.active_popover = None;
+                    self.views_mut().thread_composer.active_popover = None;
                     cx.notify();
                 }
                 DismissableSurface::SearchDropdown => self.close_search_dropdown(cx),
@@ -10535,7 +10934,9 @@ impl LoginApp {
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.app_menu_ui.reset_alt_tracker();
+                                        if let Some(views) = this.main_views.as_mut() {
+                                            views.app_menu_ui.reset_alt_tracker();
+                                        }
                                         this.open_main_app_menu(window, cx);
                                     }))
                                     .child(icons::icon_px(
@@ -10635,7 +11036,7 @@ impl LoginApp {
                         .v_flex()
                         .gap_1p5()
                         .child(Label::new("Server URL").text_sm().font_medium())
-                        .child(Input::new(&self.server_input).disabled(self.is_loading)),
+                        .child(Input::new(&self.views().server_input).disabled(self.is_loading)),
                 ),
             })
             .child(
@@ -10643,7 +11044,7 @@ impl LoginApp {
                     .v_flex()
                     .gap_1p5()
                     .child(Label::new("Email or Username").text_sm().font_medium())
-                    .child(Input::new(&self.login_id_input).disabled(self.is_loading)),
+                    .child(Input::new(&self.views().login_id_input).disabled(self.is_loading)),
             )
             .child(
                 div()
@@ -10651,7 +11052,7 @@ impl LoginApp {
                     .gap_1p5()
                     .child(Label::new("Password").text_sm().font_medium())
                     .child(
-                        Input::new(&self.password_input)
+                        Input::new(&self.views().password_input)
                             .disabled(self.is_loading)
                             .suffix(
                                 Button::new("toggle-password")
@@ -10665,9 +11066,11 @@ impl LoginApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.password_visible = !this.password_visible;
                                         let masked = !this.password_visible;
-                                        this.password_input.update(cx, |state, cx| {
-                                            state.set_masked(masked, window, cx);
-                                        });
+                                        if let Some(views) = this.main_views.as_ref() {
+                                            views.password_input.update(cx, |state, cx| {
+                                                state.set_masked(masked, window, cx);
+                                            });
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -10734,13 +11137,17 @@ impl LoginApp {
 
 impl Render for LoginApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.main_views.is_none() {
+            return div().into_any_element();
+        }
+        window.set_rem_size(px(self.desktop.rem_size_px()));
         self.window_is_active = window.is_window_active();
         if self.session.is_some() {
             self.sync_composer_drafts(window, cx);
         }
 
         let menu_mode = self.title_bar_menu_mode(window);
-        let show_alt_menu_bar = self.app_menu_ui.is_menu_bar_visible(menu_mode);
+        let show_alt_menu_bar = self.views().app_menu_ui.is_menu_bar_visible(menu_mode);
 
         div()
             .v_flex()
@@ -10753,10 +11160,14 @@ impl Render for LoginApp {
                 move |this, event: &ModifiersChangedEvent, window, cx| {
                     let other_held =
                         event.control || event.shift || event.platform || event.function;
-                    match this
-                        .app_menu_ui
-                        .handle_modifiers_changed(event.alt, other_held, menu_mode)
-                    {
+                    let Some(action) = this.main_views.as_mut().map(|views| {
+                        views
+                            .app_menu_ui
+                            .handle_modifiers_changed(event.alt, other_held, menu_mode)
+                    }) else {
+                        return;
+                    };
+                    match action {
                         app_menu::AltMenuAction::None => {}
                         app_menu::AltMenuAction::OpenPopupMenu => {
                             this.open_main_app_menu(window, cx);
@@ -10769,7 +11180,9 @@ impl Render for LoginApp {
                 },
             ))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                this.app_menu_ui.handle_key_down(&event.keystroke.key);
+                if let Some(views) = this.main_views.as_mut() {
+                    views.app_menu_ui.handle_key_down(&event.keystroke.key);
+                }
                 let ctx = this.build_key_dispatch_context(window, cx);
                 let input = shortcuts::KeyInput::from_gpui(&event.keystroke);
                 if let Some(action) =
@@ -10777,8 +11190,10 @@ impl Render for LoginApp {
                 {
                     this.handle_key_action(action, &event.keystroke, window, cx);
                 } else if event.keystroke.key == "escape"
-                    && this.app_menu_ui.is_menu_bar_visible(menu_mode)
-                    && this.app_menu_ui.dismiss_menu_bar()
+                    && this.main_views.as_mut().is_some_and(|views| {
+                        views.app_menu_ui.is_menu_bar_visible(menu_mode)
+                            && views.app_menu_ui.dismiss_menu_bar()
+                    })
                 {
                     cx.notify();
                 }
@@ -10796,7 +11211,7 @@ impl Render for LoginApp {
                         .bg(cx.theme().title_bar)
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(self.app_menu_bar.clone()),
+                        .child(self.views().app_menu_bar.clone()),
                 ))
             })
             .map(|this| {
@@ -10899,6 +11314,40 @@ impl Render for LoginApp {
             .when_some(self.toast_message.as_ref(), |this, (msg, is_error, _)| {
                 this.child(chat::render_toast(msg.clone(), *is_error, cx))
             })
+            .into_any_element()
+    }
+}
+
+fn window_bounds_for_mode(
+    initial_rect: Bounds<Pixels>,
+    mode: window_bounds::StartupWindowMode,
+) -> WindowBounds {
+    if cfg!(target_os = "windows") {
+        match mode {
+            window_bounds::StartupWindowMode::Windowed => WindowBounds::Windowed(initial_rect),
+            window_bounds::StartupWindowMode::Maximized => WindowBounds::Maximized(initial_rect),
+            window_bounds::StartupWindowMode::Fullscreen => WindowBounds::Fullscreen(initial_rect),
+        }
+    } else {
+        // Wayland/X11 and macOS apply maximize/fullscreen cleanly post-open without
+        // double-toggling X11 hints or hitting pre-orderFront zoom issues on macOS.
+        WindowBounds::Windowed(initial_rect)
+    }
+}
+
+fn apply_post_open_window_mode(window: &mut Window, mode: window_bounds::StartupWindowMode) {
+    match window_bounds::should_apply_post_open_mode(
+        mode,
+        window.is_maximized(),
+        window.is_fullscreen(),
+    ) {
+        Some(window_bounds::PostOpenWindowAction::Maximize) => {
+            window.zoom_window();
+        }
+        Some(window_bounds::PostOpenWindowAction::Fullscreen) => {
+            window.toggle_fullscreen();
+        }
+        None => {}
     }
 }
 
@@ -10992,23 +11441,20 @@ fn main() {
     let instance_guard_slot = std::sync::Arc::new(std::sync::Mutex::new(instance_guard));
     let guard_for_quit = std::sync::Arc::clone(&instance_guard_slot);
 
-    let main_window_slot: std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>> =
+    let shell_app_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<LoginApp>>>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let app = application()
         .with_assets(assets::AllAssets)
         .with_http_client(Arc::new(http_bridge::UreqGpuiHttpClient::new()));
     if cfg!(target_os = "macos") {
-        let reopen_slot = std::rc::Rc::clone(&main_window_slot);
+        let reopen_slot = std::rc::Rc::clone(&shell_app_slot);
         app.on_reopen(move |cx| {
-            cx.activate(true);
-            if let Some(handle) = *reopen_slot.borrow() {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.activate_window();
-                });
+            if let Some(entity) = reopen_slot.borrow().clone() {
+                LoginApp::activate_or_reopen_with(entity, cx, |_, _, _| {});
             }
         });
     }
-    let main_window_slot_for_run = std::rc::Rc::clone(&main_window_slot);
+    let shell_app_slot_for_run = std::rc::Rc::clone(&shell_app_slot);
     app.run(move |cx| {
         init(cx);
 
@@ -11043,21 +11489,6 @@ fn main() {
                 ),
             )
         };
-        let initial_window_bounds = if cfg!(target_os = "windows") {
-            match resolved.mode {
-                window_bounds::StartupWindowMode::Windowed => WindowBounds::Windowed(initial_rect),
-                window_bounds::StartupWindowMode::Maximized => {
-                    WindowBounds::Maximized(initial_rect)
-                }
-                window_bounds::StartupWindowMode::Fullscreen => {
-                    WindowBounds::Fullscreen(initial_rect)
-                }
-            }
-        } else {
-            // Wayland/X11 and macOS apply maximize/fullscreen cleanly post-open without
-            // double-toggling X11 hints or hitting pre-orderFront zoom issues on macOS.
-            WindowBounds::Windowed(initial_rect)
-        };
         let initial_mode = resolved.mode;
         let initial_windowed = window_bounds::SavedWindowBounds {
             x: f32::from(initial_rect.origin.x).round() as i32,
@@ -11071,60 +11502,35 @@ fn main() {
             initial_mode,
             saved_bounds,
         );
-        let main_window_slot_for_open = std::rc::Rc::clone(&main_window_slot_for_run);
-        let desktop_lifecycle = desktop_lifecycle.clone();
-        open_window(
-            WindowOptions {
-                window_bounds: Some(initial_window_bounds),
-                window_min_size: Some(size(
-                    px(window_bounds::MIN_WINDOW_WIDTH as f32),
-                    px(window_bounds::MIN_WINDOW_HEIGHT as f32),
-                )),
-                app_id: Some(single_instance::APP_ID.to_string()),
-                window_decorations: desktop_lifecycle.window_decorations(),
-                ..TitleBar::window_options()
-            },
-            cx,
-            move |window, cx| {
-                let handle = window.window_handle();
-                *main_window_slot_for_open.borrow_mut() = Some(handle);
-                if cfg!(not(target_os = "windows")) {
-                    cx.defer(move |cx| {
-                        let _ = handle.update(cx, |_, window, _| {
-                            match window_bounds::should_apply_post_open_mode(
-                                initial_mode,
-                                window.is_maximized(),
-                                window.is_fullscreen(),
-                            ) {
-                                Some(window_bounds::PostOpenWindowAction::Maximize) => {
-                                    window.zoom_window();
-                                }
-                                Some(window_bounds::PostOpenWindowAction::Fullscreen) => {
-                                    window.toggle_fullscreen();
-                                }
-                                None => {}
-                            }
-                        });
-                    });
-                }
-                let app =
-                    cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx));
-                let weak_app = app.downgrade();
-                app_menu::register_menu_action_handlers(cx, move |command, cx| {
-                    dispatch_global_menu_command(weak_app.clone(), command, cx);
-                });
-                // Register after LoginApp::new so LoginApp's FIFO on_app_quit bounds flush runs
-                // before the single-instance lock and socket are released.
-                cx.on_app_quit(move |_| {
-                    let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
-                    drop(guard);
-                    async {}
-                })
-                .detach();
-                app
-            },
-        )
-        .detach_and_log_err(cx);
+        let hide_on_start = desktop_lifecycle.settings().hide_on_start;
+        let app_entity =
+            cx.new(|cx| LoginApp::new_headless(cx, desktop_lifecycle, tracker, instance_rx));
+        // Keep Entity<LoginApp> strongly owned at the App level so headless runtime state,
+        // WebSockets, notifications, IPC, and Popout Windows survive closing the Main Window.
+        cx.set_global(HeadlessShellGlobal(app_entity.clone()));
+        *shell_app_slot_for_run.borrow_mut() = Some(app_entity.clone());
+
+        let weak_app = app_entity.downgrade();
+        app_menu::register_menu_action_handlers(cx, move |command, cx| {
+            dispatch_global_menu_command(weak_app.clone(), command, cx);
+        });
+
+        // Register after LoginApp::new_headless so LoginApp's FIFO on_app_quit bounds flush runs
+        // before the single-instance lock and socket are released.
+        cx.on_app_quit(move |_| {
+            let guard = guard_for_quit.lock().ok().and_then(|mut slot| slot.take());
+            drop(guard);
+            async {}
+        })
+        .detach();
+
+        let startup_decision = app_entity
+            .read(cx)
+            .shell_coordinator
+            .startup_window_decision(hide_on_start);
+        if startup_decision == shell_runtime::StartupWindowDecision::OpenMainWindow {
+            LoginApp::open_main_window_for_app(app_entity, cx, None);
+        }
     });
     drop(instance_guard_slot);
 }
@@ -11157,7 +11563,10 @@ fn dispatch_global_menu_command(
     }
 
     let active_window = cx.active_window();
-    let main_window = weak_app.read_with(cx, |app, _| app.main_window_handle).ok();
+    let main_window = weak_app
+        .read_with(cx, |app, _| app.main_window_handle)
+        .ok()
+        .flatten();
     let target_window = active_window.or(main_window);
 
     match route {
@@ -11332,25 +11741,23 @@ fn dispatch_global_menu_command(
         | MenuRoute::SwitchTab(_)
         | MenuRoute::SelectNextTab
         | MenuRoute::SelectPreviousTab => {
-            let Some(handle) = main_window else {
+            let Some(entity) = weak_app.upgrade() else {
                 return;
             };
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = weak_app.update(cx, |app, cx| match route {
-                    MenuRoute::SignInToAnotherServer => app.open_add_server_modal(window, cx),
-                    MenuRoute::NewWindow => app.pop_out_active_channel(window, cx),
-                    MenuRoute::NewTab => app.open_new_tab(window, cx),
-                    MenuRoute::CloseTab => app.close_active_tab(window, cx),
-                    MenuRoute::Find => app.open_search(Some(window), cx),
-                    MenuRoute::SwitchServer(server_id) => {
-                        app.server_switcher.close();
-                        app.switch_to_server(server_id, window, cx);
-                    }
-                    MenuRoute::SwitchTab(view_id) => app.switch_to_tab(view_id, window, cx),
-                    MenuRoute::SelectNextTab => app.cycle_tab(1, window, cx),
-                    MenuRoute::SelectPreviousTab => app.cycle_tab(-1, window, cx),
-                    _ => {}
-                });
+            LoginApp::activate_or_reopen_with(entity, cx, move |app, window, cx| match route {
+                MenuRoute::SignInToAnotherServer => app.open_add_server_modal(window, cx),
+                MenuRoute::NewWindow => app.pop_out_active_channel(window, cx),
+                MenuRoute::NewTab => app.open_new_tab(window, cx),
+                MenuRoute::CloseTab => app.close_active_tab(window, cx),
+                MenuRoute::Find => app.open_search(Some(window), cx),
+                MenuRoute::SwitchServer(server_id) => {
+                    app.server_switcher.close();
+                    app.switch_to_server(server_id, window, cx);
+                }
+                MenuRoute::SwitchTab(view_id) => app.switch_to_tab(view_id, window, cx),
+                MenuRoute::SelectNextTab => app.cycle_tab(1, window, cx),
+                MenuRoute::SelectPreviousTab => app.cycle_tab(-1, window, cx),
+                _ => {}
             });
         }
     }
@@ -11981,5 +12388,208 @@ mod tests {
                 .expect("clicking channel message should open thread");
             assert_eq!(thread.root_post_id, "p1");
         });
+    }
+
+    #[gpui_kit::test]
+    fn headless_runtime_survives_main_window_detach_reattach_and_quits_without_window(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::{
+            LoginApp, LoginSuccess, composer, desktop, servers, shell_runtime, window_bounds, zoom,
+        };
+        use gpui_kit::{AnyWindowHandle, AppContext as _};
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+        });
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("chotamatter-headless-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let data_dir = desktop::DataDir::resolve(Some(&temp_dir)).expect("data dir");
+        let cli = desktop::CliArgs::default();
+        let (mut lifecycle, _) = desktop::DesktopLifecycle::load_or_default(Some(data_dir), &cli);
+        let mut settings = lifecycle.settings().clone();
+        settings.zoom_factor = 1.2;
+        lifecycle.update_settings(settings);
+        let bounds_path = lifecycle.bounds_info_path().expect("bounds path");
+
+        let initial_bounds = window_bounds::SavedWindowBounds {
+            x: 120,
+            y: 140,
+            width: 1180,
+            height: 760,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_bounds,
+            window_bounds::StartupWindowMode::Windowed,
+            None,
+        );
+        let runtime = servers::ServerRuntime::empty(
+            servers::RuntimeConfig::with_path(None),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        );
+        let client = mattermost::MattermostClient::new();
+
+        // 1. Create LoginApp headlessly with zero open windows.
+        let app_entity = cx.new(|cx| {
+            let mut app =
+                LoginApp::new_headless_with_runtime(cx, lifecycle, client, runtime, tracker);
+            app.set_tray_active(true, cx);
+            let (server_id, _) = app
+                .server_runtime
+                .add_server(
+                    "HQ".to_string(),
+                    "https://mm.hq.example.com".to_string(),
+                    None,
+                    None,
+                )
+                .expect("add server");
+            let session = LoginSuccess {
+                user: mattermost::MattermostUser {
+                    id: "u1".to_string(),
+                    username: "alice".to_string(),
+                    ..Default::default()
+                },
+                token: Some("tok-hq".to_string()),
+                server_url: "https://mm.hq.example.com".to_string(),
+            };
+            let _ = app
+                .server_runtime
+                .sign_in(Some(&server_id), session.clone());
+            app.session = Some(session);
+            app.workspace_caches.entry(server_id).or_default();
+            app.filter_query = "eng".to_string();
+            app.search.query = "from:alice".to_string();
+            app.selected_channel_id = Some("c1".to_string());
+            app.channel_composer_key = Some("channel:c1".to_string());
+            app.composer_drafts.insert(
+                "channel:c1".to_string(),
+                composer::ComposerDraft {
+                    text: "draft survives detach".to_string(),
+                    ..Default::default()
+                },
+            );
+            app
+        });
+
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(app.main_window_handle.is_none());
+            assert!(app.main_views.is_none());
+            assert_eq!(
+                app.shell_coordinator.quit_mode(),
+                shell_runtime::ShellQuitMode::Explicit
+            );
+            assert!(app.close_lifecycle.tray_active());
+            assert_eq!(app.server_runtime.len(), 1);
+        });
+
+        // 2. Attach first Main Window and verify state restoration + zoom rem_size.
+        let win1 = cx.add_window(|window, cx| {
+            app_entity.update(cx, |app, cx| {
+                app.attach_main_window(window, cx);
+            });
+            gpui_kit::base::Root::new(app_entity.clone(), window, cx)
+        });
+        cx.update_window(win1.into(), |_, window, cx| {
+            let app = app_entity.read(cx);
+            assert_eq!(app.main_window_handle, Some(window.window_handle()));
+            let views = app.views();
+            assert_eq!(
+                views.server_input.read(cx).value().as_ref(),
+                "https://mm.hq.example.com"
+            );
+            assert_eq!(views.filter_input.read(cx).value().as_ref(), "eng");
+            assert_eq!(views.search_input.read(cx).value().as_ref(), "from:alice");
+            assert_eq!(
+                views.channel_composer.input.read(cx).value().as_ref(),
+                "draft survives detach"
+            );
+            assert!((f32::from(window.rem_size()) - zoom::rem_size_px_for(1.2)).abs() < 0.01);
+        })
+        .expect("inspect win1");
+
+        // 3. Detach first Main Window under QuitMode::Explicit and verify headless survival.
+        let win1_id = AnyWindowHandle::from(win1).window_id();
+        app_entity.update(cx, |app, cx| {
+            app.detach_main_window(win1_id, cx);
+            let mut next = app.desktop.settings().clone();
+            next.zoom_factor = 1.4;
+            app.desktop.update_settings(next);
+        });
+
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(app.main_window_handle.is_none());
+            assert!(app.main_views.is_none());
+            assert!(!app.shell_coordinator.is_main_window_attached());
+            assert!(!app.shell_coordinator.will_app_quit());
+            assert_eq!(app.server_runtime.len(), 1);
+            assert!(app.session.is_some());
+            assert_eq!(app.workspace_caches.len(), 1);
+            assert_eq!(app.filter_query, "eng");
+            assert_eq!(app.search.query, "from:alice");
+            assert_eq!(
+                app.composer_drafts
+                    .get("channel:c1")
+                    .map(|d| d.text.as_str()),
+                Some("draft survives detach")
+            );
+        });
+
+        // 4. Re-attach a second Main Window and confirm live state + updated zoom are restored.
+        let win2 = cx.add_window(|window, cx| {
+            app_entity.update(cx, |app, cx| {
+                app.attach_main_window(window, cx);
+            });
+            gpui_kit::base::Root::new(app_entity.clone(), window, cx)
+        });
+        cx.update_window(win2.into(), |_, window, cx| {
+            let app = app_entity.read(cx);
+            assert_eq!(app.main_window_handle, Some(window.window_handle()));
+            let views = app.views();
+            assert_eq!(
+                views.server_input.read(cx).value().as_ref(),
+                "https://mm.hq.example.com"
+            );
+            assert_eq!(views.filter_input.read(cx).value().as_ref(), "eng");
+            assert_eq!(views.search_input.read(cx).value().as_ref(), "from:alice");
+            assert_eq!(
+                views.channel_composer.input.read(cx).value().as_ref(),
+                "draft survives detach"
+            );
+            assert!((f32::from(window.rem_size()) - zoom::rem_size_px_for(1.4)).abs() < 0.01);
+        })
+        .expect("inspect win2");
+
+        // 5. Detach again, flip tray off -> QuitMode returns to Default, then explicit quit works
+        // cleanly with zero Main Windows open and flushes bounds-info.json to disk.
+        let win2_id = AnyWindowHandle::from(win2).window_id();
+        app_entity.update(cx, |app, cx| {
+            app.detach_main_window(win2_id, cx);
+            app.set_tray_active(false, cx);
+            assert_eq!(
+                app.shell_coordinator.quit_mode(),
+                shell_runtime::ShellQuitMode::Default
+            );
+            assert!(!app.close_lifecycle.tray_active());
+            app.quit_immediately(None, cx);
+        });
+
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(app.shell_coordinator.will_app_quit());
+            assert!(app.close_lifecycle.will_app_quit());
+            assert!(app.popout_handles.is_empty());
+        });
+        let saved = window_bounds::load_window_bounds(&bounds_path)
+            .expect("read bounds")
+            .expect("bounds flushed on explicit quit without main window");
+        assert_eq!(saved, initial_bounds);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

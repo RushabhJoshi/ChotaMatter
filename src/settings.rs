@@ -2707,7 +2707,7 @@ fn render_notification_keyword_sections(
             div()
                 .w_full()
                 .pl_6()
-                .child(Input::new(&app.mention_keywords_input).small())
+                .child(Input::new(&app.views().mention_keywords_input).small())
                 .into_any_element(),
         );
     }
@@ -2740,7 +2740,7 @@ fn render_notification_keyword_sections(
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .into_any_element(),
-                Input::new(&app.highlight_keywords_input)
+                Input::new(&app.views().highlight_keywords_input)
                     .small()
                     .into_any_element(),
             ];
@@ -3646,7 +3646,7 @@ fn render_notification_sections(
                 .font_medium()
                 .text_color(cx.theme().foreground)
                 .into_any_element(),
-            Input::new(&app.auto_responder_message_input)
+            Input::new(&app.views().auto_responder_message_input)
                 .small()
                 .into_any_element(),
         ];
@@ -4201,7 +4201,7 @@ pub fn render_user_settings_modal(
                     .into_any_element(),
             );
             tz_controls.push(
-                Input::new(&app.timezone_search_input)
+                Input::new(&app.views().timezone_search_input)
                     .small()
                     .into_any_element(),
             );
