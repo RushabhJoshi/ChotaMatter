@@ -12,11 +12,17 @@ use gpui_kit::{
     WindowButton, WindowButtonLayout, WindowControlArea, div, img, px,
 };
 
+use crate::tray_icons::render_app_icon;
 use crate::zoom::rem;
+
+const CHOTAMATTER_LOGO_JPEG: &[u8] = include_bytes!("../assets/branding/chotamatter-logo.jpg");
 
 thread_local! {
     static ICON_CACHE: RefCell<HashMap<(AssetIconName, u32, bool), Arc<RenderImage>>> =
         RefCell::new(HashMap::new());
+    static APP_EMBLEM_CACHE: RefCell<Option<Arc<RenderImage>>> = const { RefCell::new(None) };
+    static APP_LOGO_CACHE: RefCell<Option<Arc<RenderImage>>> = const { RefCell::new(None) };
+    static WINDOW_ICON_CACHE: RefCell<Option<Arc<image::RgbaImage>>> = const { RefCell::new(None) };
 }
 
 fn channel_u8(v: f32) -> u8 {
@@ -113,6 +119,80 @@ pub fn icon_px(name: AssetIconName, size_px: f32, color: impl Into<Hsla>, cx: &A
     }
 }
 
+/// Returns the cached `64×64` straight-RGBA ChotaMatter icon for `WindowOptions::icon` (X11).
+pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    WINDOW_ICON_CACHE.with(|cache| {
+        if let Some(existing) = cache.borrow().clone() {
+            return Some(existing);
+        }
+        let buf = render_app_icon(64);
+        let rgba = image::RgbaImage::from_raw(buf.width, buf.height, buf.rgba)?;
+        let arc = Arc::new(rgba);
+        *cache.borrow_mut() = Some(arc.clone());
+        Some(arc)
+    })
+}
+
+fn app_emblem_image() -> Option<Arc<RenderImage>> {
+    APP_EMBLEM_CACHE.with(|cache| {
+        if let Some(existing) = cache.borrow().clone() {
+            return Some(existing);
+        }
+        let buf = render_app_icon(128);
+        let mut bgra = buf.rgba;
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let img = image::RgbaImage::from_raw(buf.width, buf.height, bgra)?;
+        let render_img = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
+        *cache.borrow_mut() = Some(render_img.clone());
+        Some(render_img)
+    })
+}
+
+fn app_logo_image(renderer: &SvgRenderer) -> Option<Arc<RenderImage>> {
+    APP_LOGO_CACHE.with(|cache| {
+        if let Some(existing) = cache.borrow().clone() {
+            return Some(existing);
+        }
+        let decoded = gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            CHOTAMATTER_LOGO_JPEG.to_vec(),
+        )
+        .to_image_data(renderer.clone())
+        .ok()?;
+        *cache.borrow_mut() = Some(decoded.clone());
+        Some(decoded)
+    })
+}
+
+/// Renders the rounded blue ChotaMatter emblem at `size_px` (zoom-scaled via `rem`).
+pub fn app_emblem(size_px: f32) -> AnyElement {
+    match app_emblem_image() {
+        Some(image) => img(image)
+            .size(rem(size_px))
+            .object_fit(ObjectFit::Contain)
+            .flex_shrink_0()
+            .into_any_element(),
+        None => div().size(rem(size_px)).flex_shrink_0().into_any_element(),
+    }
+}
+
+/// Renders the embedded ChotaMatter logo banner (`assets/branding/chotamatter-logo.jpg`).
+pub fn app_logo_banner(height_px: f32, cx: &App) -> AnyElement {
+    let renderer = cx.svg_renderer();
+    match app_logo_image(&renderer) {
+        Some(image) => div()
+            .w_full()
+            .h(rem(height_px))
+            .rounded(cx.theme().radius)
+            .overflow_hidden()
+            .child(img(image).size_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None => div().h(rem(height_px)).into_any_element(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowControlSide {
     Left,
@@ -136,28 +216,17 @@ fn window_control_area(button: WindowButton) -> WindowControlArea {
     }
 }
 
-/// Renders rasterized OS-aware window controls for the fixed-`px` title bar.
-///
-/// `gpui_component::TitleBar`'s built-in `WindowControls` draws `gpui::svg()`
-/// icons directly, which render as solid black boxes on `gpui-fast 0.1.23`
-/// Linux and do not re-tint `window-*.svg`'s hardcoded `fill="#000000"`.
-pub fn render_window_controls(
-    side: WindowControlSide,
-    id_prefix: &'static str,
-    window: &Window,
-    cx: &App,
-    on_close: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
+fn visible_window_buttons(side: WindowControlSide, window: &Window, cx: &App) -> Vec<WindowButton> {
     if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
-        let _ = (side, id_prefix, window, cx, on_close);
-        return div().into_any_element();
+        let _ = (side, window, cx);
+        return Vec::new();
     }
 
     #[cfg(target_os = "linux")]
     let raw_buttons = {
         if !matches!(window.window_decorations(), Decorations::Client { .. }) {
-            let _ = (side, id_prefix, cx, on_close);
-            return div().into_any_element();
+            let _ = (side, cx);
+            return Vec::new();
         }
         let layout = cx
             .button_layout()
@@ -174,11 +243,9 @@ pub fn render_window_controls(
             corner_radii: Default::default(),
         };
         let _ = WindowButtonLayout::linux_default;
+        let _ = cx;
         match side {
-            WindowControlSide::Left => {
-                let _ = (id_prefix, window, cx, on_close);
-                return div().into_any_element();
-            }
+            WindowControlSide::Left => return Vec::new(),
             WindowControlSide::Right => [
                 Some(WindowButton::Minimize),
                 Some(WindowButton::Maximize),
@@ -188,7 +255,7 @@ pub fn render_window_controls(
     };
 
     let supported = window.window_controls();
-    let buttons: Vec<WindowButton> = raw_buttons
+    raw_buttons
         .into_iter()
         .flatten()
         .filter(|button| match button {
@@ -196,10 +263,29 @@ pub fn render_window_controls(
             WindowButton::Maximize => supported.maximize,
             WindowButton::Close => true,
         })
-        .collect();
+        .collect()
+}
 
+/// Returns the number of visible OS window-control buttons rendered on `side`.
+pub fn window_control_count(side: WindowControlSide, window: &Window, cx: &App) -> usize {
+    visible_window_buttons(side, window, cx).len()
+}
+
+/// Renders rasterized OS-aware window controls for the fixed-`px` title bar.
+///
+/// `gpui_component::TitleBar`'s built-in `WindowControls` draws `gpui::svg()`
+/// icons directly, which render as solid black boxes on `gpui-fast 0.1.23`
+/// Linux and do not re-tint `window-*.svg`'s hardcoded `fill="#000000"`.
+pub fn render_window_controls(
+    side: WindowControlSide,
+    id_prefix: &'static str,
+    window: &Window,
+    cx: &App,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let buttons = visible_window_buttons(side, window, cx);
     if buttons.is_empty() {
-        let _ = on_close;
+        let _ = (id_prefix, on_close);
         return div().into_any_element();
     }
 
@@ -345,6 +431,7 @@ mod tests {
             AssetIconName::SendHorizontal,
             AssetIconName::X,
             AssetIconName::CornerDownRight,
+            AssetIconName::EllipsisVertical,
         ];
         for name in icons {
             let image = render_icon_image(name, rgb(0xffffff).into(), false, &renderer)

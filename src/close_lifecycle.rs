@@ -79,7 +79,6 @@ impl CloseDialogState {
 
 /// Returns `true` only when `hide_on_start` is enabled **and** a system tray icon is active,
 /// preventing startup from stranding the user with no visible window and no tray icon.
-#[cfg(test)]
 pub const fn should_hide_on_start(hide_on_start: bool, tray_active: bool) -> bool {
     hide_on_start && tray_active
 }
@@ -118,6 +117,16 @@ impl CloseLifecycleState {
 
     pub const fn tray_active(&self) -> bool {
         self.tray_active
+    }
+
+    /// Updates whether the **System Tray** is currently active.
+    /// Returns `true` when the state changed.
+    pub fn set_tray_active(&mut self, tray_active: bool) -> bool {
+        if self.tray_active == tray_active {
+            return false;
+        }
+        self.tray_active = tray_active;
+        true
     }
 
     pub fn set_dialog_checkbox(&mut self, checked: bool) {
@@ -525,6 +534,39 @@ mod tests {
         assert!(!should_hide_on_start(false, true));
         assert!(!should_hide_on_start(true, false));
         assert!(should_hide_on_start(true, true));
+    }
+
+    #[test]
+    fn set_tray_active_toggles_minimize_to_tray_gating_live() {
+        let mut state = CloseLifecycleState::new(false);
+        let settings = DesktopSettings {
+            minimize_to_tray: true,
+            always_minimize: true,
+            always_close: false,
+            ..DesktopSettings::default()
+        };
+
+        assert!(!state.tray_active());
+        assert_eq!(
+            state.request_close(ClosePlatform::Linux, &settings),
+            Some(CloseAction::ShowCloseConfirmDialog)
+        );
+        state.cancel_close();
+
+        assert!(state.set_tray_active(true));
+        assert!(!state.set_tray_active(true));
+        assert!(state.tray_active());
+        assert_eq!(
+            state.request_close(ClosePlatform::Linux, &settings),
+            Some(CloseAction::HideToTray)
+        );
+
+        assert!(state.set_tray_active(false));
+        assert!(!state.tray_active());
+        assert_eq!(
+            state.request_close(ClosePlatform::Windows, &settings),
+            Some(CloseAction::ShowCloseConfirmDialog)
+        );
     }
 
     #[test]

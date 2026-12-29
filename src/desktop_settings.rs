@@ -17,8 +17,9 @@ use crate::LoginApp;
 use crate::autostart::{
     self, AutoLaunchPort, AutostartUpdate, SystemAutoLaunch, is_dev_mode_blocked_now,
 };
-use crate::desktop::{DesktopLifecycle, DesktopSettings};
-use crate::icons::icon;
+use crate::close_lifecycle::ClosePlatform;
+use crate::desktop::{DesktopLifecycle, DesktopSettings, TrayIconTheme};
+use crate::icons::{app_emblem, icon};
 use crate::servers::{RuntimeEffects, ServerRuntime};
 use crate::zoom::{ZoomShortcut, rem};
 
@@ -40,13 +41,14 @@ pub struct DesktopSettingsModalState {
     pub view_limit_floor: usize,
     pub view_limit_error: Option<String>,
     pub settings_error: Option<String>,
-    pub show_native_title_bar_option: bool,
+    pub platform: ClosePlatform,
     pub tray_active: bool,
     pub restart_required: bool,
 }
 
 impl Default for DesktopSettingsModalState {
     fn default() -> Self {
+        let platform = ClosePlatform::current();
         Self {
             is_open: false,
             autostart_dev_mode_blocked: false,
@@ -56,7 +58,7 @@ impl Default for DesktopSettingsModalState {
             view_limit_floor: 1,
             view_limit_error: None,
             settings_error: None,
-            show_native_title_bar_option: cfg!(target_os = "linux"),
+            platform,
             tray_active: false,
             restart_required: false,
         }
@@ -71,16 +73,17 @@ impl DesktopSettingsModalState {
         server_count: usize,
         tray_active: bool,
     ) {
-        self.open_with_env(
+        self.open_with_platform(
             desktop,
             port,
             server_count,
             tray_active,
             is_dev_mode_blocked_now(desktop.disable_dev_mode()),
-            cfg!(target_os = "linux"),
+            ClosePlatform::current(),
         );
     }
 
+    #[cfg(test)]
     pub fn open_with_env(
         &mut self,
         desktop: &mut DesktopLifecycle,
@@ -90,6 +93,30 @@ impl DesktopSettingsModalState {
         autostart_dev_mode_blocked: bool,
         is_linux: bool,
     ) {
+        let platform = if is_linux {
+            ClosePlatform::Linux
+        } else {
+            ClosePlatform::Windows
+        };
+        self.open_with_platform(
+            desktop,
+            port,
+            server_count,
+            tray_active,
+            autostart_dev_mode_blocked,
+            platform,
+        );
+    }
+
+    pub fn open_with_platform(
+        &mut self,
+        desktop: &mut DesktopLifecycle,
+        port: Option<&dyn AutoLaunchPort>,
+        server_count: usize,
+        tray_active: bool,
+        autostart_dev_mode_blocked: bool,
+        platform: ClosePlatform,
+    ) {
         self.is_open = true;
         self.autostart_dev_mode_blocked = autostart_dev_mode_blocked;
         self.autostart_error = None;
@@ -98,7 +125,7 @@ impl DesktopSettingsModalState {
         self.view_limit_value = self.view_limit_value.max(self.view_limit_floor);
         self.view_limit_error = None;
         self.settings_error = None;
-        self.show_native_title_bar_option = is_linux;
+        self.platform = platform;
         self.tray_active = tray_active;
         self.restart_required = desktop.requires_restart_for_title_bar();
 
@@ -142,8 +169,52 @@ impl DesktopSettingsModalState {
         }
     }
 
+    pub fn set_tray_active(&mut self, tray_active: bool) {
+        self.tray_active = tray_active;
+    }
+
+    #[cfg(test)]
+    pub const fn show_system_tray_section(&self) -> bool {
+        true
+    }
+
+    pub const fn show_tray_icon_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::MacOs | ClosePlatform::Linux)
+    }
+
+    pub const fn show_tray_icon_label(&self) -> &'static str {
+        match self.platform {
+            ClosePlatform::MacOs => "Show icon in the menu bar",
+            ClosePlatform::Linux | ClosePlatform::Windows => "Show icon in the notification area",
+        }
+    }
+
+    pub const fn show_tray_icon_theme_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::Windows | ClosePlatform::Linux)
+    }
+
+    pub const fn show_hide_on_start_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::Windows | ClosePlatform::Linux)
+    }
+
+    pub const fn show_minimize_to_tray_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::Windows | ClosePlatform::Linux)
+    }
+
+    pub const fn show_badges_section(&self) -> bool {
+        self.show_unread_badge_option()
+    }
+
+    pub const fn show_unread_badge_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::MacOs | ClosePlatform::Windows)
+    }
+
     pub const fn tray_options_enabled(&self) -> bool {
         self.tray_active
+    }
+
+    pub const fn tray_icon_theme_enabled(&self) -> bool {
+        self.show_tray_icon_theme_option() && self.tray_active
     }
 
     pub const fn tray_note(&self) -> Option<&'static str> {
@@ -158,8 +229,12 @@ impl DesktopSettingsModalState {
         !settings.always_close
     }
 
+    pub const fn show_native_title_bar_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::Linux)
+    }
+
     pub const fn title_bar_restart_notice(&self) -> Option<&'static str> {
-        if self.show_native_title_bar_option && self.restart_required {
+        if self.show_native_title_bar_option() && self.restart_required {
             Some(TITLE_BAR_RESTART_NOTICE)
         } else {
             None
@@ -208,18 +283,43 @@ impl DesktopSettingsModalState {
         }
     }
 
-    pub fn set_hide_on_start(&mut self, enabled: bool, desktop: &mut DesktopLifecycle) -> bool {
-        if !self.tray_active {
+    pub fn set_show_tray_icon(&mut self, enabled: bool, desktop: &mut DesktopLifecycle) -> bool {
+        if !self.show_tray_icon_option() {
             return false;
         }
-        self.apply_and_save_desktop(desktop, |next| next.hide_on_start = enabled)
+        self.persist_change(desktop, |next| next.show_tray_icon = enabled)
+    }
+
+    pub fn set_tray_icon_theme(
+        &mut self,
+        theme: TrayIconTheme,
+        desktop: &mut DesktopLifecycle,
+    ) -> bool {
+        if !self.tray_icon_theme_enabled() {
+            return false;
+        }
+        self.persist_change(desktop, |next| next.tray_icon_theme = theme)
+    }
+
+    pub fn set_show_unread_badge(&mut self, enabled: bool, desktop: &mut DesktopLifecycle) -> bool {
+        if !self.show_unread_badge_option() {
+            return false;
+        }
+        self.persist_change(desktop, |next| next.show_unread_badge = enabled)
+    }
+
+    pub fn set_hide_on_start(&mut self, enabled: bool, desktop: &mut DesktopLifecycle) -> bool {
+        if !self.show_hide_on_start_option() || !self.tray_active {
+            return false;
+        }
+        self.persist_change(desktop, |next| next.hide_on_start = enabled)
     }
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool, desktop: &mut DesktopLifecycle) -> bool {
-        if !self.tray_active {
+        if !self.show_minimize_to_tray_option() || !self.tray_active {
             return false;
         }
-        self.apply_and_save_desktop(desktop, |next| next.minimize_to_tray = enabled)
+        self.persist_change(desktop, |next| next.minimize_to_tray = enabled)
     }
 
     pub fn set_start_in_fullscreen(
@@ -227,7 +327,7 @@ impl DesktopSettingsModalState {
         enabled: bool,
         desktop: &mut DesktopLifecycle,
     ) -> bool {
-        self.apply_and_save_desktop(desktop, |next| next.start_in_fullscreen = enabled)
+        self.persist_change(desktop, |next| next.start_in_fullscreen = enabled)
     }
 
     pub fn set_use_native_title_bar(
@@ -235,11 +335,10 @@ impl DesktopSettingsModalState {
         enabled: bool,
         desktop: &mut DesktopLifecycle,
     ) -> bool {
-        if !self.show_native_title_bar_option {
+        if !self.show_native_title_bar_option() {
             return false;
         }
-        let saved =
-            self.apply_and_save_desktop(desktop, |next| next.use_native_title_bar = enabled);
+        let saved = self.persist_change(desktop, |next| next.use_native_title_bar = enabled);
         self.restart_required = desktop.requires_restart_for_title_bar();
         saved
     }
@@ -249,7 +348,7 @@ impl DesktopSettingsModalState {
         confirm: bool,
         desktop: &mut DesktopLifecycle,
     ) -> bool {
-        self.apply_and_save_desktop(desktop, |next| next.always_close = !confirm)
+        self.persist_change(desktop, |next| next.always_close = !confirm)
     }
 
     pub fn apply_view_limit(
@@ -274,7 +373,7 @@ impl DesktopSettingsModalState {
         }
     }
 
-    fn apply_and_save_desktop(
+    pub fn persist_change(
         &mut self,
         desktop: &mut DesktopLifecycle,
         mutate: impl FnOnce(&mut DesktopSettings),
@@ -479,6 +578,94 @@ fn render_checkbox_row(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_tray_theme_row(
+    active: TrayIconTheme,
+    disabled: bool,
+    note: Option<&'static str>,
+    surface: gpui_kit::Hsla,
+    border: gpui_kit::Hsla,
+    fg: gpui_kit::Hsla,
+    muted: gpui_kit::Hsla,
+    primary: gpui_kit::Hsla,
+    primary_fg: gpui_kit::Hsla,
+    cx: &mut Context<LoginApp>,
+) -> impl IntoElement {
+    let options = [
+        (
+            "desktop-settings-tray-theme-system",
+            "Use system",
+            TrayIconTheme::UseSystem,
+        ),
+        (
+            "desktop-settings-tray-theme-light",
+            "Light",
+            TrayIconTheme::Light,
+        ),
+        (
+            "desktop-settings-tray-theme-dark",
+            "Dark",
+            TrayIconTheme::Dark,
+        ),
+    ];
+
+    div()
+        .v_flex()
+        .gap(rem(4.))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(rem(12.))
+                .child(
+                    Label::new("Tray icon theme")
+                        .text_sm()
+                        .font_medium()
+                        .text_color(if disabled { muted } else { fg }),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(rem(2.))
+                        .p(rem(2.))
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(border)
+                        .bg(surface)
+                        .children(options.into_iter().map(|(id, label, theme)| {
+                            let selected = active == theme;
+                            let entity = cx.entity().downgrade();
+                            div()
+                                .id(id)
+                                .px(rem(8.))
+                                .py(rem(4.))
+                                .rounded(rem(4.))
+                                .text_xs()
+                                .when(selected && !disabled, |this| {
+                                    this.bg(primary).text_color(primary_fg).font_medium()
+                                })
+                                .when(selected && disabled, |this| {
+                                    this.bg(border).text_color(muted).font_medium()
+                                })
+                                .when(!selected, |this| this.text_color(muted))
+                                .when(!disabled, |this| {
+                                    this.cursor_pointer().on_click(move |_, _, cx| {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.set_desktop_tray_icon_theme(theme, cx);
+                                        });
+                                    })
+                                })
+                                .when(disabled, |this| this.opacity(0.6))
+                                .child(label)
+                        })),
+                ),
+        )
+        .when_some(note, |this, text| {
+            this.child(Label::new(text).text_xs().text_color(muted))
+        })
+}
+
 pub(crate) fn render_desktop_settings_modal(
     app: &LoginApp,
     cx: &mut Context<LoginApp>,
@@ -502,7 +689,17 @@ pub(crate) fn render_desktop_settings_modal(
     let autostart_error = modal.autostart_error.clone();
 
     let tray_disabled = !modal.tray_options_enabled();
+    let tray_theme_disabled = !modal.tray_icon_theme_enabled();
     let tray_note = modal.tray_note().map(|note| (note, false));
+    let show_tray_icon_option = modal.show_tray_icon_option();
+    let show_tray_icon_label = modal.show_tray_icon_label();
+    let show_tray_icon_theme_option = modal.show_tray_icon_theme_option();
+    let show_hide_on_start_option = modal.show_hide_on_start_option();
+    let show_minimize_to_tray_option = modal.show_minimize_to_tray_option();
+    let show_badges_section = modal.show_badges_section();
+    let active_tray_theme = settings.tray_icon_theme;
+    let primary = cx.theme().primary;
+    let primary_fg = cx.theme().primary_foreground;
 
     let confirm_checked = DesktopSettingsModalState::confirm_before_closing(settings);
     let title_bar_notice = modal.title_bar_restart_notice();
@@ -565,13 +762,18 @@ pub(crate) fn render_desktop_settings_modal(
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(rem(8.))
-                                .child(icon(AssetIconName::Settings, 16., fg, cx))
+                                .gap(rem(10.))
+                                .child(app_emblem(22.))
                                 .child(
                                     Label::new("Desktop Settings")
                                         .text_base()
                                         .font_semibold()
                                         .text_color(fg),
+                                )
+                                .child(
+                                    Label::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .text_xs()
+                                        .text_color(muted),
                                 ),
                         )
                         .child(
@@ -600,12 +802,39 @@ pub(crate) fn render_desktop_settings_modal(
                         .p(rem(20.))
                         .gap(rem(18.))
                         .overflow_y_scrollbar()
-                        // Startup & Window
+                        // System Tray & Startup
                         .child(
                             div()
                                 .v_flex()
                                 .gap(rem(10.))
-                                .child(section_heading("Startup & Window", cx))
+                                .child(section_heading("System Tray & Startup", cx))
+                                .when(show_tray_icon_option, |this| {
+                                    this.child(render_checkbox_row(
+                                        "desktop-settings-show-tray-icon",
+                                        show_tray_icon_label,
+                                        settings.show_tray_icon,
+                                        false,
+                                        None,
+                                        |this, checked, cx| {
+                                            this.set_desktop_show_tray_icon(checked, cx);
+                                        },
+                                        cx,
+                                    ))
+                                })
+                                .when(show_tray_icon_theme_option, |this| {
+                                    this.child(render_tray_theme_row(
+                                        active_tray_theme,
+                                        tray_theme_disabled,
+                                        tray_note.map(|(text, _)| text),
+                                        surface,
+                                        border,
+                                        fg,
+                                        muted,
+                                        primary,
+                                        primary_fg,
+                                        cx,
+                                    ))
+                                })
                                 .child(render_checkbox_row(
                                     "desktop-settings-autostart",
                                     "Start app on login",
@@ -622,26 +851,32 @@ pub(crate) fn render_desktop_settings_modal(
                                             .child(Label::new(err).text_xs().text_color(danger)),
                                     )
                                 })
-                                .child(render_checkbox_row(
-                                    "desktop-settings-hide-on-start",
-                                    "Launch app minimized",
-                                    settings.hide_on_start,
-                                    tray_disabled,
-                                    tray_note,
-                                    |this, checked, cx| this.set_desktop_hide_on_start(checked, cx),
-                                    cx,
-                                ))
-                                .child(render_checkbox_row(
-                                    "desktop-settings-minimize-to-tray",
-                                    "Minimize to system tray on close",
-                                    settings.minimize_to_tray,
-                                    tray_disabled,
-                                    tray_note,
-                                    |this, checked, cx| {
-                                        this.set_desktop_minimize_to_tray(checked, cx)
-                                    },
-                                    cx,
-                                ))
+                                .when(show_hide_on_start_option, |this| {
+                                    this.child(render_checkbox_row(
+                                        "desktop-settings-hide-on-start",
+                                        "Launch app minimized",
+                                        settings.hide_on_start,
+                                        tray_disabled,
+                                        tray_note,
+                                        |this, checked, cx| {
+                                            this.set_desktop_hide_on_start(checked, cx)
+                                        },
+                                        cx,
+                                    ))
+                                })
+                                .when(show_minimize_to_tray_option, |this| {
+                                    this.child(render_checkbox_row(
+                                        "desktop-settings-minimize-to-tray",
+                                        "Minimize to system tray on close",
+                                        settings.minimize_to_tray,
+                                        tray_disabled,
+                                        tray_note,
+                                        |this, checked, cx| {
+                                            this.set_desktop_minimize_to_tray(checked, cx)
+                                        },
+                                        cx,
+                                    ))
+                                })
                                 .child(render_checkbox_row(
                                     "desktop-settings-start-fullscreen",
                                     "Start in fullscreen",
@@ -653,7 +888,7 @@ pub(crate) fn render_desktop_settings_modal(
                                     },
                                     cx,
                                 ))
-                                .when(modal.show_native_title_bar_option, |this| {
+                                .when(modal.show_native_title_bar_option(), |this| {
                                     this.child(render_checkbox_row(
                                         "desktop-settings-native-title-bar",
                                         "Use native title bar",
@@ -689,6 +924,28 @@ pub(crate) fn render_desktop_settings_modal(
                                     )
                                 }),
                         )
+                        .when(show_badges_section, |this| {
+                            this.child(div().h_px().w_full().bg(border)).child(
+                                div()
+                                    .v_flex()
+                                    .gap(rem(10.))
+                                    .child(section_heading("Badges", cx))
+                                    .child(render_checkbox_row(
+                                        "desktop-settings-show-unread-badge",
+                                        "Show unread badge",
+                                        settings.show_unread_badge,
+                                        false,
+                                        Some((
+                                            "Show a dot on the app icon for unread channels. Mentions always show a badge.",
+                                            false,
+                                        )),
+                                        |this, checked, cx| {
+                                            this.set_desktop_show_unread_badge(checked, cx);
+                                        },
+                                        cx,
+                                    )),
+                            )
+                        })
                         .child(div().h_px().w_full().bg(border))
                         // Close Behavior
                         .child(
@@ -894,10 +1151,19 @@ pub(crate) fn render_desktop_settings_modal(
                                         ),
                                 ),
                         )
-                        .when_some(settings_error, |this, err| {
-                            this.child(Label::new(err).text_xs().text_color(danger))
-                        }),
                 )
+                .when_some(settings_error, |this, err| {
+                    this.child(
+                        div()
+                            .id("desktop-settings-error-banner")
+                            .w_full()
+                            .px(rem(20.))
+                            .py(rem(8.))
+                            .border_t_1()
+                            .border_color(border)
+                            .child(Label::new(err).text_xs().text_color(danger)),
+                    )
+                })
                 // Footer
                 .child(
                     h_flex()
@@ -1076,7 +1342,7 @@ mod tests {
 
         // Non-Linux hides the control and suppresses the banner; fullscreen stays enabled.
         modal.open_with_env(&mut desktop, None, 1, false, false, false);
-        assert!(!modal.show_native_title_bar_option);
+        assert!(!modal.show_native_title_bar_option());
         assert_eq!(modal.title_bar_restart_notice(), None);
         assert!(!modal.set_use_native_title_bar(true, &mut desktop));
         assert!(!desktop.settings().use_native_title_bar);
@@ -1085,7 +1351,7 @@ mod tests {
 
         // Linux shows the control, sets restart-required on change, and clears on revert.
         modal.open_with_env(&mut desktop, None, 1, false, false, true);
-        assert!(modal.show_native_title_bar_option);
+        assert!(modal.show_native_title_bar_option());
         assert_eq!(modal.title_bar_restart_notice(), None);
         assert!(modal.set_use_native_title_bar(true, &mut desktop));
         assert!(desktop.settings().use_native_title_bar);
@@ -1193,5 +1459,130 @@ mod tests {
 
         assert!(desktop.apply_zoom_shortcut(ZoomShortcut::Reset));
         assert_eq!(desktop.zoom_percent(), 100);
+    }
+
+    #[test]
+    fn platform_visibility_and_labels_for_tray_and_badge_sections() {
+        let mut desktop = DesktopLifecycle::empty(None);
+        let mut modal = DesktopSettingsModalState::default();
+
+        // macOS: show_tray_icon ("Show icon in the menu bar") & show_unread_badge visible;
+        // tray_icon_theme, hide_on_start, minimize_to_tray, and native title bar hidden.
+        modal.open_with_platform(&mut desktop, None, 1, true, false, ClosePlatform::MacOs);
+        assert!(modal.show_system_tray_section());
+        assert!(modal.show_tray_icon_option());
+        assert_eq!(modal.show_tray_icon_label(), "Show icon in the menu bar");
+        assert!(!modal.show_tray_icon_theme_option());
+        assert!(!modal.show_hide_on_start_option());
+        assert!(!modal.show_minimize_to_tray_option());
+        assert!(modal.show_badges_section());
+        assert!(modal.show_unread_badge_option());
+        assert!(!modal.show_native_title_bar_option());
+        assert!(!modal.set_tray_icon_theme(TrayIconTheme::Dark, &mut desktop));
+        assert!(!modal.set_hide_on_start(true, &mut desktop));
+        assert!(!modal.set_minimize_to_tray(true, &mut desktop));
+
+        // Windows: tray_icon_theme, hide_on_start, minimize_to_tray, show_unread_badge visible;
+        // show_tray_icon hidden (always forced on) and native title bar hidden.
+        modal.open_with_platform(&mut desktop, None, 1, true, false, ClosePlatform::Windows);
+        assert!(modal.show_system_tray_section());
+        assert!(!modal.show_tray_icon_option());
+        assert!(modal.show_tray_icon_theme_option());
+        assert!(modal.show_hide_on_start_option());
+        assert!(modal.show_minimize_to_tray_option());
+        assert!(modal.show_badges_section());
+        assert!(modal.show_unread_badge_option());
+        assert!(!modal.show_native_title_bar_option());
+        assert!(!modal.set_show_tray_icon(false, &mut desktop));
+        assert!(desktop.settings().show_tray_icon);
+
+        // Linux: show_tray_icon ("Show icon in the notification area"), tray_icon_theme,
+        // hide_on_start, minimize_to_tray, and native title bar visible; show_unread_badge hidden.
+        modal.open_with_platform(&mut desktop, None, 1, true, false, ClosePlatform::Linux);
+        assert!(modal.show_system_tray_section());
+        assert!(modal.show_tray_icon_option());
+        assert_eq!(
+            modal.show_tray_icon_label(),
+            "Show icon in the notification area"
+        );
+        assert!(modal.show_tray_icon_theme_option());
+        assert!(modal.show_hide_on_start_option());
+        assert!(modal.show_minimize_to_tray_option());
+        assert!(!modal.show_badges_section());
+        assert!(!modal.show_unread_badge_option());
+        assert!(modal.show_native_title_bar_option());
+        assert!(!modal.set_show_unread_badge(false, &mut desktop));
+        assert!(desktop.settings().show_unread_badge);
+    }
+
+    #[test]
+    fn dynamic_tray_active_transitions_gate_theme_hide_and_minimize_live() {
+        let root = temp_dir("dynamic-tray-active");
+        let data_dir = DataDir::from_custom(&root);
+        let mut desktop =
+            DesktopLifecycle::load(Some(data_dir), &CliArgs::default()).expect("load");
+        let mut modal = DesktopSettingsModalState::default();
+
+        modal.open_with_platform(&mut desktop, None, 1, false, false, ClosePlatform::Linux);
+        assert!(!modal.tray_options_enabled());
+        assert!(!modal.tray_icon_theme_enabled());
+        assert_eq!(modal.tray_note(), Some(TRAY_REQUIRED_NOTE));
+        assert!(!modal.set_tray_icon_theme(TrayIconTheme::Light, &mut desktop));
+        assert_eq!(desktop.settings().tray_icon_theme, TrayIconTheme::UseSystem);
+        assert!(!modal.set_hide_on_start(true, &mut desktop));
+        assert!(!modal.set_minimize_to_tray(true, &mut desktop));
+
+        // Flip tray_active on live without reopening the modal.
+        modal.set_tray_active(true);
+        assert!(modal.tray_options_enabled());
+        assert!(modal.tray_icon_theme_enabled());
+        assert_eq!(modal.tray_note(), None);
+        assert!(modal.set_tray_icon_theme(TrayIconTheme::Light, &mut desktop));
+        assert_eq!(desktop.settings().tray_icon_theme, TrayIconTheme::Light);
+        assert!(modal.set_hide_on_start(true, &mut desktop));
+        assert!(desktop.settings().hide_on_start);
+        assert!(modal.set_minimize_to_tray(true, &mut desktop));
+        assert!(desktop.settings().minimize_to_tray);
+
+        // Flip tray_active back off live (e.g. show_tray_icon turned off).
+        modal.set_tray_active(false);
+        assert!(!modal.tray_options_enabled());
+        assert!(!modal.tray_icon_theme_enabled());
+        assert_eq!(modal.tray_note(), Some(TRAY_REQUIRED_NOTE));
+        assert!(!modal.set_tray_icon_theme(TrayIconTheme::Dark, &mut desktop));
+        assert_eq!(desktop.settings().tray_icon_theme, TrayIconTheme::Light);
+        assert!(!modal.set_hide_on_start(false, &mut desktop));
+        assert!(desktop.settings().hide_on_start);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tray_and_badge_toggles_roll_back_cleanly_on_save_failure() {
+        let root = temp_dir("rollback");
+        let data_dir = DataDir::from_custom(&root);
+        let mut desktop =
+            DesktopLifecycle::load(Some(data_dir.clone()), &CliArgs::default()).expect("load");
+        // Make config.json unwritable by placing a directory at its path.
+        std::fs::create_dir_all(data_dir.config_path()).expect("create blocking dir");
+
+        let mut modal = DesktopSettingsModalState::default();
+        modal.open_with_platform(&mut desktop, None, 1, true, false, ClosePlatform::Linux);
+
+        assert!(!modal.set_show_tray_icon(false, &mut desktop));
+        assert!(desktop.settings().show_tray_icon);
+        assert!(modal.settings_error.is_some());
+
+        modal.settings_error = None;
+        assert!(!modal.set_tray_icon_theme(TrayIconTheme::Dark, &mut desktop));
+        assert_eq!(desktop.settings().tray_icon_theme, TrayIconTheme::UseSystem);
+        assert!(modal.settings_error.is_some());
+
+        modal.open_with_platform(&mut desktop, None, 1, true, false, ClosePlatform::Windows);
+        assert!(!modal.set_show_unread_badge(false, &mut desktop));
+        assert!(desktop.settings().show_unread_badge);
+        assert!(modal.settings_error.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

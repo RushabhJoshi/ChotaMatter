@@ -17,15 +17,18 @@ pub use popouts::{
     MIN_POPOUT_HEIGHT, MIN_POPOUT_WIDTH, PopoutEffect, PopoutTarget, WindowRect,
     channel_popout_bounds, format_popout_link, rhs_popout_bounds,
 };
+#[cfg(test)]
+pub(crate) use runtime::badge_from_parts;
 pub use runtime::{
     ActiveSessionContext, ConnectionTimerEffect, NavigationTarget, NetworkTask, RuntimeConfig,
     RuntimeEffects, ServerConfirmAction, ServerId, ServerNavigationState, ServerRuntime,
-    ShellSignal, TimerEffect, WebSocketEffect, WorkspaceTransition, WsGeneration,
+    ShellBadgeSnapshot, ShellSignal, TimerEffect, WebSocketEffect, WorkspaceTransition,
+    WsGeneration,
 };
 #[cfg(test)]
 pub use runtime::{
-    ConnectionGeneration, LoadingGeneration, RuntimeError, ServerRowBadge, SyncGeneration,
-    format_mention_badge,
+    BadgeSummary, ConnectionGeneration, LoadingGeneration, RuntimeError, ServerRowBadge,
+    SyncGeneration, format_mention_badge,
 };
 pub use tabs::{
     TabContext, TabScrollOffset, TabSnapshot, ViewId, format_tab_link, format_view_limit_message,
