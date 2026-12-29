@@ -4539,6 +4539,7 @@ dependencies = [
  "auto-launch",
  "clap",
  "gpui-kit",
+ "image",
  "interprocess",
  "jiff 1.1.1",
  "keyring",

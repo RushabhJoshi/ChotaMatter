@@ -1,9 +1,6 @@
 //! OS-boundary port (`DesktopShellPort`), global **System Tray** state projection,
 //! theme resolution, and real/fake shell adapters.
 
-// Public surface consumed by #67 and #68 once the headless shell wires tray/badges in.
-#![allow(dead_code)]
-
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -114,6 +111,7 @@ pub const fn resolve_tray_variant(
 
 /// Parses `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`.
 /// Returns `true` when the Windows taskbar is in dark mode (`0`).
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const fn parse_windows_system_uses_light_theme(value: u32) -> bool {
     value == 0
 }
@@ -375,12 +373,24 @@ pub struct TrayApplyRequest {
 }
 
 /// Maximum mention count rendered verbatim on Windows taskbar overlay badges.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const MAX_WINDOWS_BADGE_COUNT: u64 = 99;
+#[cfg_attr(
+    not(any(test, target_os = "windows", target_os = "macos")),
+    allow(dead_code)
+)]
 pub const BADGE_UNREAD_DOT: &str = "•";
+#[cfg_attr(
+    not(any(test, target_os = "windows", target_os = "macos")),
+    allow(dead_code)
+)]
 pub const BADGE_SESSION_EXPIRED: &str = "!";
 
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const BADGE_DESC_NONE: &str = "You have no unread messages";
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const BADGE_DESC_UNREAD: &str = "You have unread channels";
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const BADGE_DESC_SESSION_EXPIRED: &str =
     "Session Expired: Please sign in to continue receiving notifications.";
 
@@ -392,6 +402,7 @@ pub fn linux_desktop_entry_uri() -> String {
 }
 
 /// Windows taskbar overlay badge projection (`ITaskbarList3::SetOverlayIcon`).
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsBadgePayload {
     pub label: Option<String>,
@@ -427,6 +438,7 @@ pub enum AppBadgePayload {
 impl AppBadgePayload {
     /// Projects this payload for macOS `NSApplication.dockTile.setBadgeLabel`.
     /// Mention counts are uncapped; `Mentions > Unread > SessionExpired`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub fn to_macos_badge(&self) -> Option<String> {
         match self {
             Self::Clear => None,
@@ -438,6 +450,7 @@ impl AppBadgePayload {
 
     /// Projects this payload for Windows `ITaskbarList3::SetOverlayIcon`.
     /// Mention counts above `99` cap to `"99+"` (`small = true`); `Mentions > Unread > SessionExpired`.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     pub fn to_windows_badge(&self) -> WindowsBadgePayload {
         match self {
             Self::Clear => WindowsBadgePayload {
@@ -533,6 +546,7 @@ pub trait DesktopShellPort: Send + Sync {
     fn is_system_dark_mode(&self) -> bool;
 
     /// Attaches or clears the native **Main Window** handle (used by Windows taskbar overlays).
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {}
 
     /// Tears down OS shell resources (tray icon, event handlers, overlay badge) on app quit.
@@ -558,6 +572,7 @@ pub struct DesktopShellCoordinator {
     last_app_badge: AppBadgePayload,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl DesktopShellCoordinator {
     pub fn new(platform: ClosePlatform, app_name: impl Into<String>) -> Self {
         let initial_variant = resolve_tray_variant(platform, TrayIconTheme::UseSystem, false);
@@ -771,12 +786,14 @@ impl OsDesktopShellAdapter {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn last_error(&self) -> Option<String> {
         self.state.lock().ok().and_then(|s| s.last_error.clone())
     }
 
     /// Stores the **Main Window** native `HWND` used for Windows taskbar overlay badges.
     /// No-op on macOS and Linux.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     pub fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {
         #[cfg(target_os = "windows")]
         if let Ok(mut st) = self.state.lock() {

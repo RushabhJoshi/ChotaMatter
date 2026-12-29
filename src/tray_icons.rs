@@ -1,11 +1,8 @@
-//! Pure-Rust RGBA renderer for the ChotaMatter **System Tray** emblem.
+//! Pure-Rust RGBA renderer for the ChotaMatter **System Tray** emblem and app icon.
 //!
 //! Renders the ChotaMatter chat-bubble "C" with its 4-point spark (matching
 //! `assets/branding/chotamatter-icon.jpg`) directly into straight-alpha RGBA8
 //! buffers without requiring any PNG or ICO decoder crates.
-
-// Public surface consumed by #67 and #68 once the headless shell wires tray/badges in.
-#![allow(dead_code)]
 
 use std::f32::consts::PI;
 
@@ -45,6 +42,7 @@ impl RgbaImageBuffer {
     }
 
     /// Converts straight-alpha RGBA8 pixels to premultiplied BGRA8 for Win32 32-bit DIB icons.
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     pub fn to_bgra_premultiplied(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.rgba.len());
         for px in self.rgba.chunks_exact(4) {
@@ -59,13 +57,19 @@ impl RgbaImageBuffer {
 }
 
 /// Default scale factor matching upstream `mattermost/desktop` `badge.ts` (`32×32` / `40×40`).
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub const DEFAULT_OVERLAY_SCALE: u32 = 2;
 
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 const OVERLAY_CIRCLE_R: f32 = 0.47;
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 const OVERLAY_GLYPH_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 const GLYPH_ROWS: usize = 7;
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 const GLYPH_COLS: usize = 5;
 
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 const fn glyph_5x7(ch: char) -> Option<[u8; GLYPH_ROWS]> {
     match ch {
         '0' => Some([
@@ -105,6 +109,7 @@ const fn glyph_5x7(ch: char) -> Option<[u8; GLYPH_ROWS]> {
     }
 }
 
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn hit_overlay_glyph(label: &str, fx: f32, fy: f32) -> bool {
     if label == "•" {
         let dx = fx - 0.5;
@@ -167,11 +172,13 @@ fn hit_overlay_glyph(label: &str, fx: f32, fy: f32) -> bool {
 ///
 /// Produces `32×32` px normally (`small = false`) and `40×40` px for `"99+"` (`small = true`),
 /// transparent outside the circle, with centered crisp white glyphs.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub fn render_overlay_badge(label: &str, small: bool) -> RgbaImageBuffer {
     render_overlay_badge_scaled(label, small, DEFAULT_OVERLAY_SCALE)
 }
 
 /// Renders a circular `#FF1744` overlay badge at an explicit integer scale factor.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub fn render_overlay_badge_scaled(label: &str, small: bool, scale: u32) -> RgbaImageBuffer {
     let base = if small { 20 } else { 16 };
     let dim = (base * scale.max(1)).max(1);
@@ -206,6 +213,87 @@ pub fn render_overlay_badge_scaled(label: &str, small: bool, scale: u32) -> Rgba
                         sum_r += r as f32;
                         sum_g += g as f32;
                         sum_b += b as f32;
+                        sum_a += 1.0;
+                    }
+                }
+            }
+
+            let idx = ((py * dim + px) as usize) * 4;
+            if sum_a > 0.0 {
+                let alpha = ((sum_a / total_samples) * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[idx] = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+
+    RgbaImageBuffer {
+        width: dim,
+        height: dim,
+        rgba,
+    }
+}
+
+/// Renders the rounded blue ChotaMatter app icon (matching `assets/branding/chotamatter-icon.jpg`)
+/// into a square straight-alpha RGBA8 buffer with transparent outer corners.
+///
+/// Reused for Linux X11 window icons (`_NET_WM_ICON`) and crisp in-app emblem branding across
+/// both light and dark themes.
+pub fn render_app_icon(size: u32) -> RgbaImageBuffer {
+    let dim = size.max(1);
+    let mut rgba = vec![0u8; (dim as usize) * (dim as usize) * 4];
+    let inv_size = 1.0 / (dim as f32);
+    let inv_grid = 1.0 / (SUPERSAMPLE_GRID as f32);
+    let total_samples = (SUPERSAMPLE_GRID * SUPERSAMPLE_GRID) as f32;
+
+    // Rounded squircle spanning [0.02, 0.98] with corner radius 0.22.
+    let half = 0.48f32;
+    let radius = 0.22f32;
+    let inner = half - radius;
+
+    // Royal blue top-right (#1E54D8) -> deep navy bottom-left (#0E2465), matching chotamatter-icon.jpg.
+    let bg_bl = [14.0f32, 36.0f32, 101.0f32];
+    let bg_tr = [30.0f32, 84.0f32, 216.0f32];
+
+    // Fit the white emblem comfortably inside the squircle.
+    let emblem_scale = 0.72f32;
+    let emblem_offset = (1.0 - emblem_scale) * 0.5;
+
+    for py in 0..dim {
+        for px in 0..dim {
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
+
+            for sy in 0..SUPERSAMPLE_GRID {
+                let fy = (py as f32 + (sy as f32 + 0.5) * inv_grid) * inv_size;
+                for sx in 0..SUPERSAMPLE_GRID {
+                    let fx = (px as f32 + (sx as f32 + 0.5) * inv_grid) * inv_size;
+                    let qx = (fx - 0.5).abs() - inner;
+                    let qy = (fy - 0.5).abs() - inner;
+                    let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                    if dist <= 0.0 {
+                        let ex = (fx - emblem_offset) / emblem_scale;
+                        let ey = (fy - emblem_offset) / emblem_scale;
+                        let (r, g, b) = if (0.0..=1.0).contains(&ex)
+                            && (0.0..=1.0).contains(&ey)
+                            && hit_emblem(ex, ey)
+                        {
+                            (255.0, 255.0, 255.0)
+                        } else {
+                            let t = ((fx + (1.0 - fy)) * 0.5).clamp(0.0, 1.0);
+                            (
+                                bg_bl[0] + (bg_tr[0] - bg_bl[0]) * t,
+                                bg_bl[1] + (bg_tr[1] - bg_bl[1]) * t,
+                                bg_bl[2] + (bg_tr[2] - bg_bl[2]) * t,
+                            )
+                        };
+                        sum_r += r;
+                        sum_g += g;
+                        sum_b += b;
                         sum_a += 1.0;
                     }
                 }
@@ -648,5 +736,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn renders_chotamatter_app_icon_with_rounded_transparent_corners_and_blue_squircle() {
+        let first = render_app_icon(64);
+        let second = render_app_icon(64);
+        assert_eq!(first, second);
+        assert_eq!(first.width, 64);
+        assert_eq!(first.height, 64);
+        assert_eq!(first.rgba.len(), 64 * 64 * 4);
+
+        // Outer corners outside the rounded squircle stay transparent.
+        for (cx, cy) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
+            assert_eq!(pixel(&first, cx, cy)[3], 0);
+        }
+
+        // Center of the C ring is opaque blue background (b > r and b > g).
+        let center = pixel(&first, 29, 33);
+        assert_eq!(center[3], 255);
+        assert!(center[2] > center[0] && center[2] > center[1]);
+
+        // Upper-right spark region renders opaque white.
+        let spark = pixel(&first, 44, 20);
+        assert_eq!(spark, [255, 255, 255, 255]);
     }
 }

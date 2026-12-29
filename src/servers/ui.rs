@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::LoginApp;
-use crate::icons::icon;
+use crate::icons::{app_emblem, app_logo_banner, icon};
 use crate::mattermost::TlsFailureKind;
 use crate::shortcuts::parse_shortcut_digit;
 use crate::zoom::rem;
@@ -1256,20 +1256,27 @@ fn render_add_server_card(
                 cx.stop_propagation();
             })
         })
+        .when(!is_modal, |this| this.child(app_logo_banner(112., cx)))
         .child(
             h_flex()
                 .items_start()
                 .justify_between()
                 .gap_3()
                 .child(
-                    div()
-                        .v_flex()
-                        .gap_1()
-                        .child(Label::new("Add a Server").text_xl().font_semibold())
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .when(is_modal, |this| this.child(app_emblem(32.)))
                         .child(
-                            Label::new("Enter your Mattermost server URL to get started.")
-                                .text_sm()
-                                .text_color(muted),
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(Label::new("Add a Server").text_xl().font_semibold())
+                                .child(
+                                    Label::new("Enter your Mattermost server URL to get started.")
+                                        .text_sm()
+                                        .text_color(muted),
+                                ),
                         ),
                 )
                 .when(is_modal, |this| {
