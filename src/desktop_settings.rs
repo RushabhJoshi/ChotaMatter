@@ -42,7 +42,6 @@ pub struct DesktopSettingsModalState {
     pub view_limit_error: Option<String>,
     pub settings_error: Option<String>,
     pub platform: ClosePlatform,
-    pub show_native_title_bar_option: bool,
     pub tray_active: bool,
     pub restart_required: bool,
 }
@@ -60,7 +59,6 @@ impl Default for DesktopSettingsModalState {
             view_limit_error: None,
             settings_error: None,
             platform,
-            show_native_title_bar_option: matches!(platform, ClosePlatform::Linux),
             tray_active: false,
             restart_required: false,
         }
@@ -128,7 +126,6 @@ impl DesktopSettingsModalState {
         self.view_limit_error = None;
         self.settings_error = None;
         self.platform = platform;
-        self.show_native_title_bar_option = matches!(platform, ClosePlatform::Linux);
         self.tray_active = tray_active;
         self.restart_required = desktop.requires_restart_for_title_bar();
 
@@ -232,8 +229,12 @@ impl DesktopSettingsModalState {
         !settings.always_close
     }
 
+    pub const fn show_native_title_bar_option(&self) -> bool {
+        matches!(self.platform, ClosePlatform::Linux)
+    }
+
     pub const fn title_bar_restart_notice(&self) -> Option<&'static str> {
-        if self.show_native_title_bar_option && self.restart_required {
+        if self.show_native_title_bar_option() && self.restart_required {
             Some(TITLE_BAR_RESTART_NOTICE)
         } else {
             None
@@ -334,7 +335,7 @@ impl DesktopSettingsModalState {
         enabled: bool,
         desktop: &mut DesktopLifecycle,
     ) -> bool {
-        if !self.show_native_title_bar_option {
+        if !self.show_native_title_bar_option() {
             return false;
         }
         let saved = self.persist_change(desktop, |next| next.use_native_title_bar = enabled);
@@ -887,7 +888,7 @@ pub(crate) fn render_desktop_settings_modal(
                                     },
                                     cx,
                                 ))
-                                .when(modal.show_native_title_bar_option, |this| {
+                                .when(modal.show_native_title_bar_option(), |this| {
                                     this.child(render_checkbox_row(
                                         "desktop-settings-native-title-bar",
                                         "Use native title bar",
@@ -1341,7 +1342,7 @@ mod tests {
 
         // Non-Linux hides the control and suppresses the banner; fullscreen stays enabled.
         modal.open_with_env(&mut desktop, None, 1, false, false, false);
-        assert!(!modal.show_native_title_bar_option);
+        assert!(!modal.show_native_title_bar_option());
         assert_eq!(modal.title_bar_restart_notice(), None);
         assert!(!modal.set_use_native_title_bar(true, &mut desktop));
         assert!(!desktop.settings().use_native_title_bar);
@@ -1350,7 +1351,7 @@ mod tests {
 
         // Linux shows the control, sets restart-required on change, and clears on revert.
         modal.open_with_env(&mut desktop, None, 1, false, false, true);
-        assert!(modal.show_native_title_bar_option);
+        assert!(modal.show_native_title_bar_option());
         assert_eq!(modal.title_bar_restart_notice(), None);
         assert!(modal.set_use_native_title_bar(true, &mut desktop));
         assert!(desktop.settings().use_native_title_bar);
@@ -1476,7 +1477,7 @@ mod tests {
         assert!(!modal.show_minimize_to_tray_option());
         assert!(modal.show_badges_section());
         assert!(modal.show_unread_badge_option());
-        assert!(!modal.show_native_title_bar_option);
+        assert!(!modal.show_native_title_bar_option());
         assert!(!modal.set_tray_icon_theme(TrayIconTheme::Dark, &mut desktop));
         assert!(!modal.set_hide_on_start(true, &mut desktop));
         assert!(!modal.set_minimize_to_tray(true, &mut desktop));
@@ -1491,7 +1492,7 @@ mod tests {
         assert!(modal.show_minimize_to_tray_option());
         assert!(modal.show_badges_section());
         assert!(modal.show_unread_badge_option());
-        assert!(!modal.show_native_title_bar_option);
+        assert!(!modal.show_native_title_bar_option());
         assert!(!modal.set_show_tray_icon(false, &mut desktop));
         assert!(desktop.settings().show_tray_icon);
 
@@ -1509,7 +1510,7 @@ mod tests {
         assert!(modal.show_minimize_to_tray_option());
         assert!(!modal.show_badges_section());
         assert!(!modal.show_unread_badge_option());
-        assert!(modal.show_native_title_bar_option);
+        assert!(modal.show_native_title_bar_option());
         assert!(!modal.set_show_unread_badge(false, &mut desktop));
         assert!(desktop.settings().show_unread_badge);
     }

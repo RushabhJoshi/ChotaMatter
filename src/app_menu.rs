@@ -1,8 +1,9 @@
 use gpui_kit::component::GlobalState;
 use gpui_kit::component::input;
-use gpui_kit::{Action, App, Menu, MenuItem, OsAction, OwnedMenu, actions};
+use gpui_kit::{Action, App, Menu, MenuItem, OsAction, OsMenu, OwnedMenu, OwnedMenuItem, actions};
 use serde::Deserialize;
 
+use crate::close_lifecycle::ClosePlatform;
 use crate::servers::{ServerId, ServerRuntime, ViewId, is_safe_browser_url};
 use crate::zoom::ZoomShortcut;
 
@@ -73,24 +74,7 @@ pub struct CopyText {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuPlatform {
-    MacOs,
-    Windows,
-    Linux,
-}
-
-impl MenuPlatform {
-    pub fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else {
-            Self::Linux
-        }
-    }
-}
+pub type MenuPlatform = ClosePlatform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleBarMenuMode {
@@ -126,7 +110,7 @@ pub enum AltMenuAction {
 fn is_alt_key_name(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
-        "alt" | "alt_l" | "alt_r" | "left_alt" | "right_alt" | "altgraph" | "option"
+        "alt" | "alt_l" | "alt_r" | "left_alt" | "right_alt" | "option"
     )
 }
 
@@ -901,15 +885,40 @@ pub fn build_app_popup_menu(state: &AppMenuState, platform: MenuPlatform) -> Men
     Menu::new(APP_NAME).items(submenus)
 }
 
+fn owned_menu_to_menu(menu: OwnedMenu) -> Menu {
+    let items = menu.items.into_iter().map(|item| match item {
+        OwnedMenuItem::Separator => MenuItem::Separator,
+        OwnedMenuItem::Submenu(sub) => MenuItem::Submenu(owned_menu_to_menu(sub)),
+        OwnedMenuItem::SystemMenu(sys) => MenuItem::SystemMenu(OsMenu {
+            name: sys.name,
+            menu_type: sys.menu_type,
+        }),
+        OwnedMenuItem::Action {
+            name,
+            action,
+            os_action,
+            checked,
+            disabled,
+        } => MenuItem::Action {
+            name: name.into(),
+            action,
+            os_action,
+            checked,
+            disabled,
+        },
+    });
+    Menu::new(menu.name).items(items).disabled(menu.disabled)
+}
+
 /// Installs the **Application Menu** into both GPUI's native menu bar (`App::set_menus`, used
 /// by macOS `NSMenu`) and `gpui-component`'s `GlobalState::app_menus` (read by `AppMenuBar`).
 pub fn install_app_menus(state: &AppMenuState, platform: MenuPlatform, cx: &mut App) {
     let sections = build_app_menu_model(state, platform);
-    let owned: Vec<OwnedMenu> = build_gpui_menus(sections.clone())
+    let owned: Vec<OwnedMenu> = build_gpui_menus(sections)
         .into_iter()
         .map(Menu::owned)
         .collect();
-    cx.set_menus(build_gpui_menus(sections));
+    cx.set_menus(owned.iter().cloned().map(owned_menu_to_menu));
     GlobalState::global_mut(cx).set_app_menus(owned);
 }
 
@@ -1571,8 +1580,13 @@ mod tests {
         // Pressing Alt key event itself does not cancel the tap.
         assert!(!toggle.on_modifiers_changed(true, false));
         toggle.on_key_down("alt");
-        toggle.on_key_down("AltGraph");
+        toggle.on_key_down("option");
         assert!(toggle.on_modifiers_changed(false, false));
+
+        // AltGraph (international AltGr) cancels the gesture instead of toggling the menu.
+        assert!(!toggle.on_modifiers_changed(true, false));
+        toggle.on_key_down("AltGraph");
+        assert!(!toggle.on_modifiers_changed(false, false));
 
         // Alt+Tab / Alt+Left / Alt+f cancel the gesture.
         assert!(!toggle.on_modifiers_changed(true, false));

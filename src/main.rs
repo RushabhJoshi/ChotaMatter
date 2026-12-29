@@ -770,6 +770,9 @@ impl LoginApp {
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.record_window_bounds_and_schedule_save(window, cx);
             }),
+            cx.observe_window_appearance(window, |this, _window, cx| {
+                this.handle_system_appearance_changed(cx);
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     if let Some(views) = this.main_views.as_mut() {
@@ -915,7 +918,15 @@ impl LoginApp {
             .switcher_snapshot()
             .rows
             .into_iter()
-            .map(|row| (row.id, row.name))
+            .map(|row| {
+                let name = row.name.trim();
+                let label = if name.is_empty() {
+                    row.url.trim().to_string()
+                } else {
+                    name.to_string()
+                };
+                (row.id, label)
+            })
             .collect();
         desktop_shell::build_tray_menu_spec(&servers, close_lifecycle::ClosePlatform::current())
     }
@@ -962,18 +973,28 @@ impl LoginApp {
         self.set_tray_active(tray_active, cx);
     }
 
-    /// Toggles `show_tray_icon` live without requiring a restart on macOS/Linux.
-    /// Windows forces the **System Tray** enabled via `should_show_tray_icon`.
-    /// Rolls back cleanly without mutating shell state if persistence fails.
-    pub(crate) fn set_desktop_show_tray_icon(
+    pub(crate) fn handle_system_appearance_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.desktop_shell_port.clone() else {
+            return;
+        };
+        let is_dark = port.is_system_dark_mode();
+        let tray_active = self.desktop_shell_coordinator.on_system_theme_changed(
+            self.desktop.settings(),
+            is_dark,
+            port.as_ref(),
+        );
+        self.set_tray_active(tray_active, cx);
+    }
+
+    fn apply_tray_settings_change(
         &mut self,
-        enabled: bool,
+        update: impl FnOnce(
+            &mut desktop_settings::DesktopSettingsModalState,
+            &mut desktop::DesktopLifecycle,
+        ) -> bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self
-            .desktop_settings_modal
-            .set_show_tray_icon(enabled, &mut self.desktop)
-        {
+        if !update(&mut self.desktop_settings_modal, &mut self.desktop) {
             cx.notify();
             return self.close_lifecycle.tray_active();
         }
@@ -987,6 +1008,20 @@ impl LoginApp {
         tray_active
     }
 
+    /// Toggles `show_tray_icon` live without requiring a restart on macOS/Linux.
+    /// Windows forces the **System Tray** enabled via `should_show_tray_icon`.
+    /// Rolls back cleanly without mutating shell state if persistence fails.
+    pub(crate) fn set_desktop_show_tray_icon(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_tray_settings_change(
+            |modal, desktop| modal.set_show_tray_icon(enabled, desktop),
+            cx,
+        )
+    }
+
     /// Updates `tray_icon_theme` live without requiring a restart.
     /// Rolls back cleanly without mutating shell state if persistence fails.
     pub(crate) fn set_desktop_tray_icon_theme(
@@ -994,21 +1029,10 @@ impl LoginApp {
         theme: desktop::TrayIconTheme,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self
-            .desktop_settings_modal
-            .set_tray_icon_theme(theme, &mut self.desktop)
-        {
-            cx.notify();
-            return self.close_lifecycle.tray_active();
-        }
-        let tray_active = if let Some(port) = self.desktop_shell_port.clone() {
-            self.desktop_shell_coordinator
-                .on_settings_changed(self.desktop.settings(), port.as_ref())
-        } else {
-            self.close_lifecycle.tray_active()
-        };
-        self.set_tray_active(tray_active, cx);
-        tray_active
+        self.apply_tray_settings_change(
+            |modal, desktop| modal.set_tray_icon_theme(theme, desktop),
+            cx,
+        )
     }
 
     /// Updates `show_unread_badge` live without requiring a restart.
@@ -1026,6 +1050,29 @@ impl LoginApp {
                 .set_show_unread_badge(enabled, port.as_ref());
         }
         cx.notify();
+    }
+
+    pub(crate) fn quit_via_main_or_headless(weak_app: &WeakEntity<Self>, cx: &mut App) {
+        let main_window = weak_app
+            .read_with(cx, |app, _| app.main_window_handle)
+            .ok()
+            .flatten();
+        let handled = if let Some(handle) = main_window {
+            handle
+                .update(cx, |_, window, cx| {
+                    let _ = weak_app.update(cx, |app, cx| {
+                        app.quit_immediately(Some(window), cx);
+                    });
+                })
+                .is_ok()
+        } else {
+            false
+        };
+        if !handled {
+            let _ = weak_app.update(cx, |app, cx| {
+                app.quit_immediately(None, cx);
+            });
+        }
     }
 
     pub(crate) fn dispatch_tray_event(
@@ -1051,24 +1098,7 @@ impl LoginApp {
                 });
             }
             desktop_shell::TrayAction::Quit => {
-                let main_window = entity.read(cx).main_window_handle;
-                let handled = if let Some(handle) = main_window {
-                    let entity_for_quit = entity.clone();
-                    handle
-                        .update(cx, |_, window, cx| {
-                            let _ = entity_for_quit.update(cx, |app, cx| {
-                                app.quit_immediately(Some(window), cx);
-                            });
-                        })
-                        .is_ok()
-                } else {
-                    false
-                };
-                if !handled {
-                    let _ = entity.update(cx, |app, cx| {
-                        app.quit_immediately(None, cx);
-                    });
-                }
+                Self::quit_via_main_or_headless(&entity.downgrade(), cx);
             }
         }
     }
@@ -1972,6 +2002,40 @@ impl LoginApp {
         self.close_all_popouts_and_quit(cx);
     }
 
+    fn hide_main_window_to_tray(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(window) = window {
+            self.flush_composer_drafts_to_runtime(window, cx);
+        }
+        self.record_and_flush_window_bounds(window);
+        #[cfg(target_os = "macos")]
+        {
+            cx.hide();
+            false
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(window) = window {
+                desktop_shell::hide_window_native(window);
+            }
+            false
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // On Linux (`ADR-0007`), hide-to-tray destroys the Main Window while keeping
+            // headless LoginApp, WebSockets, notifications, tray, and Popout Windows live.
+            true
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            cx.hide();
+            false
+        }
+    }
+
     /// Routes a **Main Window** close request through [`close_lifecycle::CloseLifecycleState`].
     ///
     /// Returns `true` when the caller should allow the native window to close now.
@@ -1999,35 +2063,7 @@ impl LoginApp {
                 cx.hide();
                 false
             }
-            close_lifecycle::CloseAction::HideToTray => {
-                if let Some(window) = window {
-                    self.flush_composer_drafts_to_runtime(window, cx);
-                }
-                self.record_and_flush_window_bounds(window);
-                #[cfg(target_os = "macos")]
-                {
-                    cx.hide();
-                    false
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if let Some(window) = window {
-                        desktop_shell::hide_window_native(window);
-                    }
-                    false
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    // On Linux (`ADR-0007`), hide-to-tray destroys the Main Window while keeping
-                    // headless LoginApp, WebSockets, notifications, tray, and Popout Windows live.
-                    true
-                }
-                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-                {
-                    cx.hide();
-                    false
-                }
-            }
+            close_lifecycle::CloseAction::HideToTray => self.hide_main_window_to_tray(window, cx),
             close_lifecycle::CloseAction::ShowMinimizeToTrayDialog
             | close_lifecycle::CloseAction::ShowCloseConfirmDialog => {
                 cx.notify();
@@ -2083,20 +2119,9 @@ impl LoginApp {
                 eprintln!("Warning: failed to save desktop settings: {err}");
             }
         }
-        self.flush_composer_drafts_to_runtime(window, cx);
-        self.record_and_flush_window_bounds(Some(window));
-        #[cfg(target_os = "macos")]
-        cx.hide();
-        #[cfg(target_os = "windows")]
-        {
-            desktop_shell::hide_window_native(window);
-        }
-        #[cfg(target_os = "linux")]
-        {
+        if self.hide_main_window_to_tray(Some(window), cx) {
             window.remove_window();
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        cx.hide();
         cx.notify();
     }
 
@@ -2514,11 +2539,15 @@ impl LoginApp {
                     restore_nav,
                 } => {
                     let user_id = session.user.id.clone();
-                    if let Some(w) = window.as_deref_mut() {
+                    if let Some(w) = window.as_deref_mut()
+                        && self.main_views.is_some()
+                    {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.views().server_input.update(cx, |state, cx| {
-                            state.set_value(server_url, w, cx);
-                        });
+                        if let Some(views) = self.main_views.as_ref() {
+                            views.server_input.update(cx, |state, cx| {
+                                state.set_value(server_url, w, cx);
+                            });
+                        }
                     }
                     self.workspace_caches.entry(server_id).or_default();
                     self.pending_server_nav = restore_nav;
@@ -2544,11 +2573,15 @@ impl LoginApp {
                     self.active_session = None;
                     self.session = None;
                     self.pending_server_nav = restore_nav;
-                    if let Some(w) = window.as_deref_mut() {
+                    if let Some(w) = window.as_deref_mut()
+                        && self.main_views.is_some()
+                    {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.views().server_input.update(cx, |state, cx| {
-                            state.set_value(server_url, w, cx);
-                        });
+                        if let Some(views) = self.main_views.as_ref() {
+                            views.server_input.update(cx, |state, cx| {
+                                state.set_value(server_url, w, cx);
+                            });
+                        }
                     }
                     if let Some(nav) = self.pending_server_nav.as_ref() {
                         self.composer_drafts = nav.composer_drafts.clone();
@@ -2565,18 +2598,22 @@ impl LoginApp {
                     self.session = None;
                     self.pending_server_nav = None;
                     self.is_restoring_session = false;
-                    if let Some(w) = window.as_deref_mut() {
+                    if let Some(w) = window.as_deref_mut()
+                        && self.main_views.is_some()
+                    {
                         self.reset_workspace_for_server_switch(w, cx);
-                        self.views().server_input.update(cx, |state, cx| {
-                            state.set_value(server_url, w, cx);
-                        });
-                        self.views().login_id_input.update(cx, |state, cx| {
-                            state.set_value("", w, cx);
-                            state.focus(w, cx);
-                        });
-                        self.views().password_input.update(cx, |state, cx| {
-                            state.set_value("", w, cx);
-                        });
+                        if let Some(views) = self.main_views.as_ref() {
+                            views.server_input.update(cx, |state, cx| {
+                                state.set_value(server_url, w, cx);
+                            });
+                            views.login_id_input.update(cx, |state, cx| {
+                                state.set_value("", w, cx);
+                                state.focus(w, cx);
+                            });
+                            views.password_input.update(cx, |state, cx| {
+                                state.set_value("", w, cx);
+                            });
+                        }
                     }
                     self.login_notice = notice.map(Into::into);
                     self.error_message = error.map(Into::into);
@@ -2586,17 +2623,21 @@ impl LoginApp {
                     self.session = None;
                     self.pending_server_nav = None;
                     self.is_restoring_session = false;
-                    if let Some(w) = window.as_deref_mut() {
+                    if let Some(w) = window.as_deref_mut()
+                        && self.main_views.is_some()
+                    {
                         self.reset_workspace_for_server_switch(w, cx);
                         self.add_server_form.reset_fields();
                         self.add_server_syncing_name = true;
-                        self.views().add_server_url_input.update(cx, |state, cx| {
-                            state.set_value("", w, cx);
-                            state.focus(w, cx);
-                        });
-                        self.views().add_server_name_input.update(cx, |state, cx| {
-                            state.set_value("", w, cx);
-                        });
+                        if let Some(views) = self.main_views.as_ref() {
+                            views.add_server_url_input.update(cx, |state, cx| {
+                                state.set_value("", w, cx);
+                                state.focus(w, cx);
+                            });
+                            views.add_server_name_input.update(cx, |state, cx| {
+                                state.set_value("", w, cx);
+                            });
+                        }
                         self.add_server_syncing_name = false;
                     }
                 }
@@ -2706,8 +2747,9 @@ impl LoginApp {
                 servers::ShellSignal::ActiveServerUrlChanged { server_url, .. } => {
                     if self.session.is_none()
                         && let Some(w) = window.as_deref_mut()
+                        && let Some(views) = self.main_views.as_ref()
                     {
-                        self.views().server_input.update(cx, |state, cx| {
+                        views.server_input.update(cx, |state, cx| {
                             state.set_value(server_url, w, cx);
                         });
                     }
@@ -11930,22 +11972,7 @@ fn dispatch_global_menu_command(
             }
         }
         MenuRoute::Quit => {
-            let handled = if let Some(handle) = main_window {
-                handle
-                    .update(cx, |_, window, cx| {
-                        let _ = weak_app.update(cx, |app, cx| {
-                            app.quit_immediately(Some(window), cx);
-                        });
-                    })
-                    .is_ok()
-            } else {
-                false
-            };
-            if !handled {
-                let _ = weak_app.update(cx, |app, cx| {
-                    app.quit_immediately(None, cx);
-                });
-            }
+            LoginApp::quit_via_main_or_headless(&weak_app, cx);
         }
         MenuRoute::CloseWindow => {
             if let Some(handle) = active_window
@@ -12004,31 +12031,13 @@ fn dispatch_global_menu_command(
                 });
             }
         }
-        MenuRoute::OpenSettings => {
-            let _ = weak_app.update(cx, |app, cx| app.open_desktop_settings(cx));
-        }
-        MenuRoute::ClearCurrentServerData => {
-            let _ = weak_app.update(cx, |app, cx| app.prompt_clear_active_server_data(cx));
-        }
-        MenuRoute::ClearAllData => {
-            let _ = weak_app.update(cx, |app, cx| app.prompt_clear_all_data(cx));
-        }
-        MenuRoute::Reload => {
-            let _ = weak_app.update(cx, |app, cx| app.reload_active_view(cx));
-        }
-        MenuRoute::HardReload => {
-            let _ = weak_app.update(cx, |app, cx| app.hard_reload_active_view(cx));
-        }
-        MenuRoute::ShowServers => {
-            let _ = weak_app.update(cx, |app, cx| {
-                app.server_switcher.toggle_with_active(
-                    app.server_runtime.active_server_index(),
-                    app.server_runtime.len(),
-                );
-                cx.notify();
-            });
-        }
-        MenuRoute::SignInToAnotherServer
+        MenuRoute::OpenSettings
+        | MenuRoute::ClearCurrentServerData
+        | MenuRoute::ClearAllData
+        | MenuRoute::Reload
+        | MenuRoute::HardReload
+        | MenuRoute::ShowServers
+        | MenuRoute::SignInToAnotherServer
         | MenuRoute::NewWindow
         | MenuRoute::NewTab
         | MenuRoute::CloseTab
@@ -12041,6 +12050,18 @@ fn dispatch_global_menu_command(
                 return;
             };
             LoginApp::activate_or_reopen_with(entity, cx, move |app, window, cx| match route {
+                MenuRoute::OpenSettings => app.open_desktop_settings(cx),
+                MenuRoute::ClearCurrentServerData => app.prompt_clear_active_server_data(cx),
+                MenuRoute::ClearAllData => app.prompt_clear_all_data(cx),
+                MenuRoute::Reload => app.reload_active_view(cx),
+                MenuRoute::HardReload => app.hard_reload_active_view(cx),
+                MenuRoute::ShowServers => {
+                    app.server_switcher.toggle_with_active(
+                        app.server_runtime.active_server_index(),
+                        app.server_runtime.len(),
+                    );
+                    cx.notify();
+                }
                 MenuRoute::SignInToAnotherServer => app.open_add_server_modal(window, cx),
                 MenuRoute::NewWindow => app.pop_out_active_channel(window, cx),
                 MenuRoute::NewTab => app.open_new_tab(window, cx),
@@ -13381,5 +13402,163 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[gpui_kit::test]
+    fn review_fixes_tray_fallback_appearance_change_and_global_menu_restore(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use crate::{
+            LoginApp, app_menu, desktop, desktop_shell, dispatch_global_menu_command, mattermost,
+            servers, tray_icons, window_bounds,
+        };
+        use gpui_kit::AppContext as _;
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+        });
+        let initial_bounds = window_bounds::SavedWindowBounds {
+            x: 100,
+            y: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_bounds,
+            window_bounds::StartupWindowMode::Windowed,
+            Some(initial_bounds),
+        );
+        let runtime = servers::ServerRuntime::empty(
+            servers::RuntimeConfig::with_path(None),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        );
+        let client = mattermost::MattermostClient::new();
+        let (lifecycle, err) =
+            desktop::DesktopLifecycle::load_or_default(None, &desktop::CliArgs::default());
+        assert_eq!(err, None);
+
+        let port = desktop_shell::RecordingDesktopShellPort::new(true, false);
+        let port_arc: Arc<dyn desktop_shell::DesktopShellPort> = Arc::new(port.clone());
+
+        let app_entity = cx.new(|cx| {
+            let mut app =
+                LoginApp::new_headless_with_runtime(cx, lifecycle, client, runtime, tracker);
+            assert!(app.install_desktop_shell(port_arc.clone(), None, cx));
+            app
+        });
+
+        // 1. Empty-server tray menu omits leading separator; blank server name falls back to URL.
+        app_entity.read_with(cx, |app, _| {
+            let empty_menu = app.build_tray_menu_spec();
+            assert!(
+                !matches!(
+                    empty_menu.first(),
+                    Some(desktop_shell::TrayMenuItemSpec::Separator)
+                ),
+                "empty tray menu must not start with a separator"
+            );
+        });
+        let blank_cfg_dir = std::env::temp_dir().join(format!(
+            "chotamatter-review-fix-blank-name-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&blank_cfg_dir);
+        std::fs::create_dir_all(&blank_cfg_dir).expect("create blank cfg dir");
+        let blank_cfg_path = blank_cfg_dir.join("config.json");
+        let blank_servers = [servers::ServerConfigEntry {
+            id: "srv-blank".to_string(),
+            name: "   ".to_string(),
+            url: "https://fallback.example.com".to_string(),
+            order: 0,
+        }];
+        servers::save_config(&blank_cfg_path, &blank_servers, 0, 15).expect("save blank config");
+        let (blank_rt, _) = servers::ServerRuntime::open(
+            servers::RuntimeConfig::with_path(Some(blank_cfg_path)),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        )
+        .expect("open blank runtime");
+        app_entity.update(cx, |app, cx| {
+            app.server_runtime = blank_rt;
+            app.refresh_tray_menu(cx);
+        });
+        app_entity.read_with(cx, |app, _| {
+            assert_eq!(
+                app.build_tray_menu_spec()[0],
+                desktop_shell::TrayMenuItemSpec::Server {
+                    id: "srv-blank".to_string(),
+                    label: "https://fallback.example.com".to_string(),
+                }
+            );
+        });
+        let _ = std::fs::remove_dir_all(&blank_cfg_dir);
+
+        // 2. handle_system_appearance_changed reads port.is_system_dark_mode() and updates variant.
+        if !cfg!(target_os = "macos") {
+            port.set_system_dark(true);
+            app_entity.update(cx, |app, cx| {
+                app.handle_system_appearance_changed(cx);
+            });
+            assert_eq!(
+                port.last_tray_request().expect("dark theme req").variant,
+                tray_icons::TrayIconVariant::Light
+            );
+
+            port.set_system_dark(false);
+            app_entity.update(cx, |app, cx| {
+                app.handle_system_appearance_changed(cx);
+            });
+            assert_eq!(
+                port.last_tray_request().expect("light theme req").variant,
+                tray_icons::TrayIconVariant::Dark
+            );
+        } else {
+            port.set_system_dark(true);
+            app_entity.update(cx, |app, cx| {
+                app.handle_system_appearance_changed(cx);
+            });
+            assert_eq!(
+                port.last_tray_request()
+                    .expect("macos template req")
+                    .variant,
+                tray_icons::TrayIconVariant::Template
+            );
+        }
+
+        // 3. Global menu commands restore/recreate the detached Main Window.
+        let restore_commands = [
+            app_menu::MenuCommand::OpenSettings,
+            app_menu::MenuCommand::ShowServers,
+            app_menu::MenuCommand::ClearCurrentServerData,
+            app_menu::MenuCommand::ClearAllData,
+            app_menu::MenuCommand::Reload,
+            app_menu::MenuCommand::HardReload,
+        ];
+        for command in restore_commands {
+            app_entity.read_with(cx, |app, _| {
+                assert!(
+                    app.main_window_handle.is_none(),
+                    "expected detached Main Window before dispatching {command:?}"
+                );
+            });
+            let weak = app_entity.downgrade();
+            cx.update(|cx| {
+                dispatch_global_menu_command(weak, command.clone(), cx);
+            });
+            cx.run_until_parked();
+            let recreated_handle = app_entity.read_with(cx, |app, _| {
+                app.main_window_handle
+                    .unwrap_or_else(|| panic!("{command:?} must restore/recreate Main Window"))
+            });
+            let _ = cx.update_window(recreated_handle, |_, window, _| {
+                window.remove_window();
+            });
+            app_entity.update(cx, |app, cx| {
+                app.detach_main_window(recreated_handle.window_id(), cx);
+            });
+            cx.run_until_parked();
+        }
     }
 }
