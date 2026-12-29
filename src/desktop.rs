@@ -357,6 +357,26 @@ pub const fn default_minimize_to_tray() -> bool {
     cfg!(not(target_os = "linux"))
 }
 
+pub const fn default_show_tray_icon() -> bool {
+    true
+}
+
+/// Preferred icon color theme for the **System Tray** icon.
+///
+/// Matches upstream `mattermost/desktop` values (`use_system`, `light`, `dark`).
+/// On macOS, template rendering ignores this preference and lets AppKit tint the icon.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayIconTheme {
+    #[default]
+    #[serde(alias = "useSystem", alias = "UseSystem")]
+    UseSystem,
+    #[serde(alias = "Light")]
+    Light,
+    #[serde(alias = "Dark")]
+    Dark,
+}
+
 pub const fn default_zoom_factor() -> f64 {
     DEFAULT_ZOOM_FACTOR
 }
@@ -390,6 +410,10 @@ pub struct DesktopSettings {
     pub use_native_title_bar: bool,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_show_tray_icon")]
+    pub show_tray_icon: bool,
+    #[serde(default)]
+    pub tray_icon_theme: TrayIconTheme,
     #[serde(default)]
     pub always_minimize: bool,
     #[serde(default)]
@@ -409,6 +433,8 @@ impl Default for DesktopSettings {
             start_in_fullscreen: false,
             use_native_title_bar: false,
             minimize_to_tray: default_minimize_to_tray(),
+            show_tray_icon: default_show_tray_icon(),
+            tray_icon_theme: TrayIconTheme::UseSystem,
             always_minimize: false,
             always_close: false,
             zoom_factor: DEFAULT_ZOOM_FACTOR,
@@ -420,6 +446,13 @@ impl DesktopSettings {
     pub fn normalized(mut self) -> Self {
         self.zoom_factor = clamp_zoom_factor(self.zoom_factor);
         self
+    }
+
+    /// Returns whether the **System Tray** icon should be shown on the current OS.
+    /// Windows always forces the tray icon on (matching upstream `shouldShowTrayIcon()`).
+    #[allow(dead_code)]
+    pub const fn effective_show_tray_icon(&self) -> bool {
+        self.show_tray_icon || cfg!(target_os = "windows")
     }
 }
 
@@ -810,6 +843,8 @@ mod tests {
                 always_minimize: false,
                 always_close: false,
                 zoom_factor: 1.0,
+                show_tray_icon: true,
+                tray_icon_theme: TrayIconTheme::UseSystem,
             }
         );
         assert!(lifecycle.disable_dev_mode());
@@ -829,6 +864,8 @@ mod tests {
             always_minimize: true,
             always_close: true,
             zoom_factor: 9.0,
+            show_tray_icon: false,
+            tray_icon_theme: TrayIconTheme::Dark,
         });
         assert_eq!(lifecycle.settings().zoom_factor, 2.0);
         lifecycle.save_settings().expect("save settings");
@@ -853,6 +890,32 @@ mod tests {
             DesktopLifecycle::load(Some(DataDir::from_custom(&root)), &CliArgs::default())
                 .expect("reload lifecycle");
         assert_eq!(reloaded.settings(), lifecycle.settings());
+
+        // Tray icon theme serde roundtrip and alias support.
+        let use_sys: DesktopSettings =
+            serde_json::from_str(r#"{"tray_icon_theme": "use_system"}"#).expect("parse use_system");
+        assert_eq!(use_sys.tray_icon_theme, TrayIconTheme::UseSystem);
+        assert!(use_sys.show_tray_icon);
+        let camel_alias: DesktopSettings =
+            serde_json::from_str(r#"{"tray_icon_theme": "useSystem"}"#).expect("parse useSystem");
+        assert_eq!(camel_alias.tray_icon_theme, TrayIconTheme::UseSystem);
+        let light: DesktopSettings =
+            serde_json::from_str(r#"{"tray_icon_theme": "light", "show_tray_icon": false}"#)
+                .expect("parse light");
+        assert_eq!(light.tray_icon_theme, TrayIconTheme::Light);
+        assert!(!light.show_tray_icon);
+        assert_eq!(
+            serde_json::to_value(TrayIconTheme::UseSystem).expect("serialize use_system"),
+            serde_json::json!("use_system")
+        );
+        assert_eq!(
+            serde_json::to_value(TrayIconTheme::Light).expect("serialize light"),
+            serde_json::json!("light")
+        );
+        assert_eq!(
+            serde_json::to_value(TrayIconTheme::Dark).expect("serialize dark"),
+            serde_json::json!("dark")
+        );
 
         // Out-of-range zoom values clamp cleanly on deserialization.
         let raw_low = r#"{"zoom_factor": 0.1}"#;
