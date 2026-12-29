@@ -2620,15 +2620,14 @@ impl Render for PopoutWindowApp {
                     }
                     KeyAction::OpenDesktopSettings => {
                         let main_app = this.main_app.clone();
-                        let main_handle = main_app.read(cx).main_window_handle;
                         cx.defer(move |cx| {
-                            cx.activate(true);
-                            let _ = main_handle.update(cx, |_, main_window, _| {
-                                main_window.activate_window();
-                            });
-                            let _ = main_app.update(cx, |app, cx| {
-                                app.open_desktop_settings(cx);
-                            });
+                            crate::LoginApp::activate_or_reopen_with(
+                                main_app,
+                                cx,
+                                |app, _window, cx| {
+                                    app.open_desktop_settings(cx);
+                                },
+                            );
                         });
                     }
                     KeyAction::ClosePopoutWindow => {

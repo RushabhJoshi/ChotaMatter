@@ -3875,7 +3875,7 @@ fn render_thread_panel(
         )
         .child(render_composer(
             app,
-            &app.thread_composer,
+            &app.views().thread_composer,
             ComposerTarget::Thread {
                 channel_id: thread.channel_id.clone(),
                 root_id: thread.root_post_id.clone(),
@@ -4139,7 +4139,7 @@ pub fn render_chat_session(
         .child({
             let composer_el = render_composer(
                 app,
-                &app.channel_composer,
+                &app.views().channel_composer,
                 ComposerTarget::Channel {
                     channel_id: channel_id.clone(),
                 },
@@ -4539,7 +4539,7 @@ pub fn render_post_overlay(
                                 })),
                         ),
                 )
-                .child(Input::new(&app.post_emoji_query_input).small())
+                .child(Input::new(&app.views().post_emoji_query_input).small())
                 .child(
                     div()
                         .h_flex()
@@ -4751,7 +4751,7 @@ pub fn render_forward_modal(
                                 })),
                         ),
                 )
-                .child(Input::new(&app.forward_channel_filter_input).small())
+                .child(Input::new(&app.views().forward_channel_filter_input).small())
                 .child(
                     div()
                         .id("forward-channel-list")
@@ -4840,7 +4840,7 @@ pub fn render_forward_modal(
                             ),
                     )
                 })
-                .child(Input::new(&app.forward_comment_input).small())
+                .child(Input::new(&app.views().forward_comment_input).small())
                 .when_some(modal.error.clone(), |this, err| {
                     this.child(Label::new(err).text_xs().text_color(cx.theme().danger))
                 })
