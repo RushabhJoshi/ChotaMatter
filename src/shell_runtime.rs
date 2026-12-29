@@ -86,22 +86,17 @@ impl HeadlessShellCoordinator {
         }
     }
 
-    #[allow(dead_code)]
-    pub const fn tray_active(&self) -> bool {
-        self.tray_active
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn quit_mode(&self) -> ShellQuitMode {
         self.quit_mode
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn is_main_window_attached(&self) -> bool {
         self.main_window_attached
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn will_app_quit(&self) -> bool {
         self.will_app_quit
     }

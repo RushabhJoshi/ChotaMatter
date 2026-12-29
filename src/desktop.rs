@@ -454,13 +454,6 @@ impl DesktopSettings {
         self.zoom_factor = clamp_zoom_factor(self.zoom_factor);
         self
     }
-
-    /// Returns whether the **System Tray** icon should be shown on the current OS.
-    /// Windows always forces the tray icon on (matching upstream `shouldShowTrayIcon()`).
-    #[allow(dead_code)]
-    pub const fn effective_show_tray_icon(&self) -> bool {
-        self.show_tray_icon || cfg!(target_os = "windows")
-    }
 }
 
 /// Sans-I/O coordinator foundation for Section 3.3 window management and app lifecycle.

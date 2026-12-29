@@ -189,14 +189,17 @@ pub fn build_tray_menu_spec(
     servers: &[(ServerId, String)],
     platform: ClosePlatform,
 ) -> Vec<TrayMenuItemSpec> {
-    let mut items = Vec::with_capacity(servers.len().min(MAX_TRAY_SERVERS) + 4);
+    let server_count = servers.len().min(MAX_TRAY_SERVERS);
+    let mut items = Vec::with_capacity(server_count + usize::from(server_count > 0) + 3);
     for (id, name) in servers.iter().take(MAX_TRAY_SERVERS) {
         items.push(TrayMenuItemSpec::Server {
             id: id.0.clone(),
             label: truncate_tray_server_label(name),
         });
     }
-    items.push(TrayMenuItemSpec::Separator);
+    if server_count > 0 {
+        items.push(TrayMenuItemSpec::Separator);
+    }
     items.push(TrayMenuItemSpec::Settings {
         label: tray_settings_label(platform).to_string(),
     });
@@ -546,7 +549,7 @@ pub trait DesktopShellPort: Send + Sync {
     fn is_system_dark_mode(&self) -> bool;
 
     /// Attaches or clears the native **Main Window** handle (used by Windows taskbar overlays).
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {}
 
     /// Tears down OS shell resources (tray icon, event handlers, overlay badge) on app quit.
@@ -560,11 +563,8 @@ pub trait DesktopShellPort: Send + Sync {
 pub struct DesktopShellCoordinator {
     platform: ClosePlatform,
     app_name: String,
-    icon_size: u32,
     tray_active: bool,
-    last_visible: bool,
     last_status: TrayStatus,
-    last_variant: TrayIconVariant,
     last_system_dark: bool,
     last_menu: Vec<TrayMenuItemSpec>,
     last_badges: ShellBadgeSnapshot,
@@ -572,18 +572,13 @@ pub struct DesktopShellCoordinator {
     last_app_badge: AppBadgePayload,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl DesktopShellCoordinator {
     pub fn new(platform: ClosePlatform, app_name: impl Into<String>) -> Self {
-        let initial_variant = resolve_tray_variant(platform, TrayIconTheme::UseSystem, false);
         Self {
             platform,
             app_name: app_name.into(),
-            icon_size: DEFAULT_TRAY_ICON_SIZE,
             tray_active: false,
-            last_visible: false,
             last_status: TrayStatus::Normal,
-            last_variant: initial_variant,
             last_system_dark: false,
             last_menu: Vec::new(),
             last_badges: ShellBadgeSnapshot::default(),
@@ -592,35 +587,22 @@ impl DesktopShellCoordinator {
         }
     }
 
-    pub const fn with_icon_size(mut self, size: u32) -> Self {
-        self.icon_size = size;
-        self
-    }
-
+    #[cfg(test)]
     pub const fn tray_active(&self) -> bool {
         self.tray_active
     }
 
+    #[cfg(test)]
     pub const fn status(&self) -> TrayStatus {
         self.last_status
     }
 
-    pub const fn variant(&self) -> TrayIconVariant {
-        self.last_variant
-    }
-
-    pub const fn system_is_dark(&self) -> bool {
-        self.last_system_dark
-    }
-
-    pub const fn visible(&self) -> bool {
-        self.last_visible
-    }
-
+    #[cfg(test)]
     pub const fn app_badge(&self) -> &AppBadgePayload {
         &self.last_app_badge
     }
 
+    #[cfg(test)]
     pub const fn show_unread_badge(&self) -> bool {
         self.last_show_unread_badge
     }
@@ -724,7 +706,11 @@ impl DesktopShellCoordinator {
             settings.tray_icon_theme,
             self.last_system_dark,
         );
-        let icon = render_tray_icon(self.icon_size, variant, self.last_status.visual_state());
+        let icon = render_tray_icon(
+            DEFAULT_TRAY_ICON_SIZE,
+            variant,
+            self.last_status.visual_state(),
+        );
         let request = TrayApplyRequest {
             visible,
             status: self.last_status,
@@ -734,8 +720,6 @@ impl DesktopShellCoordinator {
             is_template: matches!(variant, TrayIconVariant::Template),
             menu: self.last_menu.clone(),
         };
-        self.last_visible = visible;
-        self.last_variant = variant;
         self.tray_active = port.apply_tray(&request);
         self.tray_active
     }
@@ -786,18 +770,21 @@ impl OsDesktopShellAdapter {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn last_error(&self) -> Option<String> {
         self.state.lock().ok().and_then(|s| s.last_error.clone())
     }
 
     /// Stores the **Main Window** native `HWND` used for Windows taskbar overlay badges.
-    /// No-op on macOS and Linux.
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
-    pub fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {
-        #[cfg(target_os = "windows")]
+    #[cfg(target_os = "windows")]
+    pub fn set_main_window_hwnd(&self, hwnd: Option<isize>) {
+        if hwnd.is_none() && std::thread::current().id() == self.owner_thread {
+            LIVE_WINDOWS_BADGE.with(|slot| {
+                slot.borrow_mut().clear();
+            });
+        }
         if let Ok(mut st) = self.state.lock() {
-            st.main_window_hwnd = _hwnd;
+            st.main_window_hwnd = hwnd;
         }
     }
 
@@ -943,9 +930,15 @@ impl OsDesktopShellAdapter {
                 true
             }
             Err(err) => {
+                // Drop any live tray handle so visible state stays aligned with `tray_active`
+                // and `QuitMode`, and clear cached menu so a later retry rebuilds it.
+                LIVE_TRAY_ICON.with(|slot| {
+                    slot.borrow_mut().take();
+                });
                 if let Ok(mut st) = self.state.lock() {
                     st.last_active = false;
                     st.last_error = Some(err);
+                    st.last_applied_menu.clear();
                 }
                 false
             }
@@ -1009,7 +1002,11 @@ impl DesktopShellPort for OsDesktopShellAdapter {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = emit_linux_launcher_badge(payload);
+            if let Err(err) = emit_linux_launcher_badge(payload)
+                && let Ok(mut st) = self.state.lock()
+            {
+                st.last_error = Some(err);
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
@@ -1021,6 +1018,7 @@ impl DesktopShellPort for OsDesktopShellAdapter {
         query_os_system_dark_mode()
     }
 
+    #[cfg(target_os = "windows")]
     fn set_main_window_hwnd(&self, hwnd: Option<isize>) {
         OsDesktopShellAdapter::set_main_window_hwnd(self, hwnd);
     }
@@ -1280,7 +1278,31 @@ mod windows_badge {
 }
 
 #[cfg(target_os = "linux")]
-fn emit_linux_launcher_badge(payload: &AppBadgePayload) -> bool {
+fn with_linux_session_bus<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&zbus::blocking::Connection) -> Result<T, String>,
+{
+    LINUX_SESSION_BUS.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            let conn = zbus::blocking::Connection::session()
+                .map_err(|e| format!("failed to connect to Linux session bus: {e}"))?;
+            *borrow = Some(conn);
+        }
+        let conn = borrow.as_ref().expect("session bus initialized");
+        match f(conn) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                // Drop stale connection so future D-Bus calls can reconnect cleanly.
+                *borrow = None;
+                Err(err)
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn emit_linux_launcher_badge(payload: &AppBadgePayload) -> Result<(), String> {
     let badge = payload.to_linux_badge();
     let mut props = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
     props.insert("count", zbus::zvariant::Value::I64(badge.count));
@@ -1290,68 +1312,65 @@ fn emit_linux_launcher_badge(payload: &AppBadgePayload) -> bool {
     );
     props.insert("urgent", zbus::zvariant::Value::Bool(badge.urgent));
 
-    LINUX_SESSION_BUS.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        if borrow.is_none() {
-            let Ok(conn) = zbus::blocking::Connection::session() else {
-                return false;
-            };
-            *borrow = Some(conn);
-        }
-        let Some(conn) = borrow.as_ref() else {
-            return false;
-        };
-        let sent = conn.emit_signal(
+    with_linux_session_bus(|conn| {
+        conn.emit_signal(
             None::<&str>,
             LINUX_LAUNCHER_OBJECT_PATH,
             LINUX_LAUNCHER_INTERFACE,
             "Update",
             &(badge.app_uri.as_str(), props),
-        );
-        if sent.is_err() {
-            // Drop stale connection so future badge updates can reconnect cleanly.
-            *borrow = None;
-            return false;
-        }
-        true
+        )
+        .map_err(|e| format!("failed to emit Unity LauncherEntry.Update signal: {e}"))
     })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_status_notifier_available() -> bool {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        return false;
-    };
-    let Ok(proxy) = zbus::blocking::fdo::DBusProxy::new(&conn) else {
-        return false;
-    };
-    let Ok(name) = "org.kde.StatusNotifierWatcher".try_into() else {
-        return false;
-    };
-    proxy.name_has_owner(name).unwrap_or(false)
+    with_linux_session_bus(|conn| {
+        let proxy = zbus::blocking::fdo::DBusProxy::new(conn)
+            .map_err(|e| format!("failed to create DBusProxy: {e}"))?;
+        let name = "org.kde.StatusNotifierWatcher"
+            .try_into()
+            .map_err(|e| format!("invalid StatusNotifierWatcher bus name: {e}"))?;
+        proxy
+            .name_has_owner(name)
+            .map_err(|e| format!("StatusNotifierWatcher lookup failed: {e}"))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn unwrap_portal_color_scheme_value(value: &zbus::zvariant::Value<'_>) -> Option<u32> {
+    let mut current = value;
+    while let zbus::zvariant::Value::Value(inner) = current {
+        current = inner.as_ref();
+    }
+    match current {
+        zbus::zvariant::Value::U32(code) => Some(*code),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn query_linux_portal_dark_mode() -> Option<bool> {
-    let conn = zbus::blocking::Connection::session().ok()?;
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.portal.Desktop"),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.portal.Settings"),
-            "Read",
-            &("org.freedesktop.appearance", "color-scheme"),
-        )
-        .ok()?;
-    let body = reply.body();
-    let outer: zbus::zvariant::OwnedValue = body.deserialize().ok()?;
-    // `Settings.Read` returns `v(v(u32))` per the XDG Desktop Portal spec.
-    let val_u32 = u32::try_from(&outer).ok().or_else(|| {
-        let inner: zbus::zvariant::Value<'_> =
-            outer.downcast_ref::<zbus::zvariant::Value<'_>>().ok()?;
-        u32::try_from(&inner).ok()
-    })?;
-    parse_portal_color_scheme(val_u32)
+    with_linux_session_bus(|conn| {
+        let reply = conn
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Settings"),
+                "Read",
+                &("org.freedesktop.appearance", "color-scheme"),
+            )
+            .map_err(|e| format!("XDG portal Settings.Read failed: {e}"))?;
+        let outer: zbus::zvariant::OwnedValue = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("failed to deserialize portal color-scheme: {e}"))?;
+        Ok(unwrap_portal_color_scheme_value(&outer).and_then(parse_portal_color_scheme))
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(target_os = "linux")]
@@ -1424,6 +1443,7 @@ struct RecordingShellState {
     system_dark: bool,
     tray_requests: Vec<TrayApplyRequest>,
     badge_payloads: Vec<AppBadgePayload>,
+    #[cfg(target_os = "windows")]
     main_window_hwnds: Vec<Option<isize>>,
     shutdown_calls: usize,
 }
@@ -1436,6 +1456,7 @@ impl Default for RecordingShellState {
             system_dark: false,
             tray_requests: Vec::new(),
             badge_payloads: Vec::new(),
+            #[cfg(target_os = "windows")]
             main_window_hwnds: Vec::new(),
             shutdown_calls: 0,
         }
@@ -1451,6 +1472,7 @@ impl RecordingDesktopShellPort {
                 system_dark,
                 tray_requests: Vec::new(),
                 badge_payloads: Vec::new(),
+                #[cfg(target_os = "windows")]
                 main_window_hwnds: Vec::new(),
                 shutdown_calls: 0,
             })),
@@ -1507,6 +1529,7 @@ impl DesktopShellPort for RecordingDesktopShellPort {
         self.inner.lock().expect("lock").system_dark
     }
 
+    #[cfg(target_os = "windows")]
     fn set_main_window_hwnd(&self, hwnd: Option<isize>) {
         self.inner
             .lock()
@@ -1994,11 +2017,10 @@ mod tests {
 
     #[test]
     fn tray_menu_spec_caps_at_nine_servers_truncates_utf8_at_50_chars_and_localizes_settings() {
-        // 0 servers still includes both separators, Settings/Preferences, and Quit.
+        // 0 servers omits the dangling leading separator and still includes Settings/Preferences + Quit.
         assert_eq!(
             build_tray_menu_spec(&[], ClosePlatform::MacOs),
             vec![
-                TrayMenuItemSpec::Separator,
                 TrayMenuItemSpec::Settings {
                     label: "Preferences…".to_string(),
                 },
@@ -2011,7 +2033,6 @@ mod tests {
         assert_eq!(
             build_tray_menu_spec(&[], ClosePlatform::Windows),
             vec![
-                TrayMenuItemSpec::Separator,
                 TrayMenuItemSpec::Settings {
                     label: "Settings…".to_string(),
                 },
@@ -2188,5 +2209,24 @@ mod tests {
         ];
         let spec = build_tray_menu_spec(&servers, ClosePlatform::Linux);
         assert!(build_muda_tray_menu(&spec).is_ok());
+        assert_eq!(OsDesktopShellAdapter::new().last_error(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_portal_color_scheme_unwrap_handles_nested_variants() {
+        use zbus::zvariant::Value;
+
+        let direct = Value::U32(1);
+        assert_eq!(unwrap_portal_color_scheme_value(&direct), Some(1));
+
+        let single_wrapped = Value::Value(Box::new(Value::U32(2)));
+        assert_eq!(unwrap_portal_color_scheme_value(&single_wrapped), Some(2));
+
+        let double_wrapped = Value::Value(Box::new(Value::Value(Box::new(Value::U32(1)))));
+        assert_eq!(unwrap_portal_color_scheme_value(&double_wrapped), Some(1));
+
+        let wrong_type = Value::Value(Box::new(Value::Bool(true)));
+        assert_eq!(unwrap_portal_color_scheme_value(&wrong_type), None);
     }
 }
