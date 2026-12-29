@@ -168,15 +168,150 @@ pub struct TrayApplyRequest {
     pub menu: Vec<TrayMenuItemSpec>,
 }
 
-/// OS-agnostic **App Badge** payload delivered across [`DesktopShellPort`] (wired in #67).
+/// Maximum mention count rendered verbatim on Windows taskbar overlay badges.
+pub const MAX_WINDOWS_BADGE_COUNT: u64 = 99;
+pub const BADGE_UNREAD_DOT: &str = "•";
+pub const BADGE_SESSION_EXPIRED: &str = "!";
+
+pub const BADGE_DESC_NONE: &str = "You have no unread messages";
+pub const BADGE_DESC_UNREAD: &str = "You have unread channels";
+pub const BADGE_DESC_SESSION_EXPIRED: &str =
+    "Session Expired: Please sign in to continue receiving notifications.";
+
+pub const LINUX_LAUNCHER_OBJECT_PATH: &str = "/com/chotamatter/desktop";
+pub const LINUX_LAUNCHER_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
+
+pub fn linux_desktop_entry_uri() -> String {
+    format!("application://{}.desktop", crate::single_instance::APP_ID)
+}
+
+/// Windows taskbar overlay badge projection (`ITaskbarList3::SetOverlayIcon`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsBadgePayload {
+    pub label: Option<String>,
+    /// `true` when `mentions > 99` so `"99+"` renders on a `40×40` overlay canvas instead of `32×32`.
+    pub small: bool,
+    pub description: String,
+}
+
+/// Linux Unity `LauncherEntry` D-Bus signal projection (`com.canonical.Unity.LauncherEntry.Update`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxLauncherBadgePayload {
+    pub app_uri: String,
+    pub count: i64,
+    pub count_visible: bool,
+    pub urgent: bool,
+}
+
+/// OS-agnostic **App Badge** payload delivered across [`DesktopShellPort`].
+///
+/// Preserves `has_session_expired` alongside unread/mention states so macOS/Windows can apply
+/// `Mentions > Unread > SessionExpired` while Linux computes `mentions + (has_session_expired ? 1 : 0)`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AppBadgePayload {
     #[default]
     Clear,
     UnreadDot,
+    UnreadDotAndExpired,
     MentionCount(u64),
     SessionExpired,
     MentionCountAndExpired(u64),
+}
+
+impl AppBadgePayload {
+    /// Projects this payload for macOS `NSApplication.dockTile.setBadgeLabel`.
+    /// Mention counts are uncapped; `Mentions > Unread > SessionExpired`.
+    pub fn to_macos_badge(&self) -> Option<String> {
+        match self {
+            Self::Clear => None,
+            Self::UnreadDot | Self::UnreadDotAndExpired => Some(BADGE_UNREAD_DOT.to_string()),
+            Self::SessionExpired => Some(BADGE_SESSION_EXPIRED.to_string()),
+            Self::MentionCount(n) | Self::MentionCountAndExpired(n) => Some(n.to_string()),
+        }
+    }
+
+    /// Projects this payload for Windows `ITaskbarList3::SetOverlayIcon`.
+    /// Mention counts above `99` cap to `"99+"` (`small = true`); `Mentions > Unread > SessionExpired`.
+    pub fn to_windows_badge(&self) -> WindowsBadgePayload {
+        match self {
+            Self::Clear => WindowsBadgePayload {
+                label: None,
+                small: false,
+                description: BADGE_DESC_NONE.to_string(),
+            },
+            Self::UnreadDot | Self::UnreadDotAndExpired => WindowsBadgePayload {
+                label: Some(BADGE_UNREAD_DOT.to_string()),
+                small: false,
+                description: BADGE_DESC_UNREAD.to_string(),
+            },
+            Self::SessionExpired => WindowsBadgePayload {
+                label: Some(BADGE_SESSION_EXPIRED.to_string()),
+                small: false,
+                description: BADGE_DESC_SESSION_EXPIRED.to_string(),
+            },
+            Self::MentionCount(n) | Self::MentionCountAndExpired(n) => {
+                let small = *n > MAX_WINDOWS_BADGE_COUNT;
+                let label = if small {
+                    "99+".to_string()
+                } else {
+                    n.to_string()
+                };
+                WindowsBadgePayload {
+                    label: Some(label),
+                    small,
+                    description: format!("You have unread mentions ({n})"),
+                }
+            }
+        }
+    }
+
+    /// Projects this payload for Linux `com.canonical.Unity.LauncherEntry.Update`.
+    /// Ignores `show_unread_badge`; `count = mentions + (has_session_expired ? 1 : 0)`.
+    pub fn to_linux_badge(&self) -> LinuxLauncherBadgePayload {
+        let (mentions, expired) = match self {
+            Self::Clear | Self::UnreadDot => (0u64, false),
+            Self::SessionExpired | Self::UnreadDotAndExpired => (0u64, true),
+            Self::MentionCount(n) => (*n, false),
+            Self::MentionCountAndExpired(n) => (*n, true),
+        };
+        let count_u64 = mentions.saturating_add(u64::from(expired));
+        let count = count_u64.min(i64::MAX as u64) as i64;
+        LinuxLauncherBadgePayload {
+            app_uri: linux_desktop_entry_uri(),
+            count,
+            count_visible: count > 0,
+            urgent: mentions > 0,
+        }
+    }
+}
+
+/// Projects aggregate server badges and `show_unread_badge` into an OS-agnostic [`AppBadgePayload`].
+///
+/// `show_unread_badge` gates **only** the unread dot (`•`); mention counts and session expiry
+/// always surface. When `show_unread_badge` is `false` and both `has_unreads` and
+/// `has_session_expired` are set (with `mentions == 0`), macOS/Windows fall through to `"!"`.
+pub fn project_app_badge(badges: &ShellBadgeSnapshot, show_unread_badge: bool) -> AppBadgePayload {
+    let mentions = badges.total.mentions.max(0) as u64;
+    let expired = badges.total.has_session_expired;
+    let show_unread = badges.total.has_unreads && show_unread_badge;
+
+    if mentions > 0 {
+        if expired {
+            AppBadgePayload::MentionCountAndExpired(mentions)
+        } else {
+            AppBadgePayload::MentionCount(mentions)
+        }
+    } else if show_unread {
+        if expired {
+            AppBadgePayload::UnreadDotAndExpired
+        } else {
+            AppBadgePayload::UnreadDot
+        }
+    } else if expired {
+        AppBadgePayload::SessionExpired
+    } else {
+        AppBadgePayload::Clear
+    }
 }
 
 /// Single OS-boundary trait seam isolating **System Tray**, **App Badge**, and OS theme queries.
@@ -206,6 +341,9 @@ pub struct DesktopShellCoordinator {
     last_variant: TrayIconVariant,
     last_system_dark: bool,
     last_menu: Vec<TrayMenuItemSpec>,
+    last_badges: ShellBadgeSnapshot,
+    last_show_unread_badge: bool,
+    last_app_badge: AppBadgePayload,
 }
 
 impl DesktopShellCoordinator {
@@ -221,6 +359,9 @@ impl DesktopShellCoordinator {
             last_variant: initial_variant,
             last_system_dark: false,
             last_menu: Vec::new(),
+            last_badges: ShellBadgeSnapshot::default(),
+            last_show_unread_badge: true,
+            last_app_badge: AppBadgePayload::Clear,
         }
     }
 
@@ -249,6 +390,43 @@ impl DesktopShellCoordinator {
         self.last_visible
     }
 
+    pub const fn app_badge(&self) -> &AppBadgePayload {
+        &self.last_app_badge
+    }
+
+    pub const fn show_unread_badge(&self) -> bool {
+        self.last_show_unread_badge
+    }
+
+    /// Recomputes and pushes the OS **App Badge** immediately from aggregate badges and
+    /// `show_unread_badge`.
+    pub fn update_badge(
+        &mut self,
+        badges: &ShellBadgeSnapshot,
+        show_unread_badge: bool,
+        port: &dyn DesktopShellPort,
+    ) -> AppBadgePayload {
+        self.last_badges = badges.clone();
+        self.last_show_unread_badge = show_unread_badge;
+        let payload = project_app_badge(badges, show_unread_badge);
+        self.last_app_badge = payload.clone();
+        port.apply_app_badge(&payload);
+        payload
+    }
+
+    /// Updates `show_unread_badge` immediately without restart and re-applies the **App Badge**.
+    pub fn set_show_unread_badge(
+        &mut self,
+        show_unread_badge: bool,
+        port: &dyn DesktopShellPort,
+    ) -> AppBadgePayload {
+        self.last_show_unread_badge = show_unread_badge;
+        let payload = project_app_badge(&self.last_badges, show_unread_badge);
+        self.last_app_badge = payload.clone();
+        port.apply_app_badge(&payload);
+        payload
+    }
+
     /// Performs a full sync against OS dark mode, settings, aggregate badges, and menu spec.
     pub fn sync(
         &mut self,
@@ -260,10 +438,11 @@ impl DesktopShellCoordinator {
         self.last_system_dark = port.is_system_dark_mode();
         self.last_status = project_tray_status(badges);
         self.last_menu = menu;
+        self.update_badge(badges, settings.show_unread_badge, port);
         self.apply_current(settings, port)
     }
 
-    /// Updates tray state when aggregate server badges change.
+    /// Updates tray and **App Badge** state when aggregate server badges change.
     pub fn on_badges_changed(
         &mut self,
         settings: &DesktopSettings,
@@ -271,16 +450,20 @@ impl DesktopShellCoordinator {
         port: &dyn DesktopShellPort,
     ) -> bool {
         self.last_status = project_tray_status(badges);
+        self.update_badge(badges, settings.show_unread_badge, port);
         self.apply_current(settings, port)
     }
 
-    /// Updates tray state when Desktop Settings (`show_tray_icon`, `tray_icon_theme`) change.
+    /// Updates tray and **App Badge** state when Desktop Settings change.
     pub fn on_settings_changed(
         &mut self,
         settings: &DesktopSettings,
         port: &dyn DesktopShellPort,
     ) -> bool {
         self.last_system_dark = port.is_system_dark_mode();
+        if settings.show_unread_badge != self.last_show_unread_badge {
+            self.set_show_unread_badge(settings.show_unread_badge, port);
+        }
         self.apply_current(settings, port)
     }
 
@@ -345,10 +528,18 @@ pub struct OsDesktopShellAdapter {
 struct OsTrayState {
     last_active: bool,
     last_error: Option<String>,
+    #[cfg(target_os = "windows")]
+    main_window_hwnd: Option<isize>,
 }
 
 thread_local! {
     static LIVE_TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(target_os = "windows")]
+    static LIVE_WINDOWS_BADGE: std::cell::RefCell<windows_badge::WindowsBadgeState> =
+        const { std::cell::RefCell::new(windows_badge::WindowsBadgeState::new()) };
+    #[cfg(target_os = "linux")]
+    static LINUX_SESSION_BUS: std::cell::RefCell<Option<zbus::blocking::Connection>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -369,6 +560,25 @@ impl OsDesktopShellAdapter {
 
     pub fn last_error(&self) -> Option<String> {
         self.state.lock().ok().and_then(|s| s.last_error.clone())
+    }
+
+    /// Stores the **Main Window** native `HWND` used for Windows taskbar overlay badges.
+    /// No-op on macOS and Linux.
+    pub fn set_main_window_hwnd(&self, _hwnd: Option<isize>) {
+        #[cfg(target_os = "windows")]
+        if let Ok(mut st) = self.state.lock() {
+            st.main_window_hwnd = _hwnd;
+        }
+    }
+
+    /// Extracts and stores the Win32 `HWND` from any window implementing `HasWindowHandle`.
+    #[cfg(target_os = "windows")]
+    pub fn attach_window<W: raw_window_handle::HasWindowHandle>(&self, window: &W) {
+        let hwnd = window.window_handle().ok().and_then(|h| match h.as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+            _ => None,
+        });
+        self.set_main_window_hwnd(hwnd);
     }
 
     fn apply_tray_on_owner_thread(&self, request: &TrayApplyRequest) -> bool {
@@ -485,6 +695,10 @@ impl Drop for OsDesktopShellAdapter {
             LIVE_TRAY_ICON.with(|slot| {
                 slot.borrow_mut().take();
             });
+            #[cfg(target_os = "windows")]
+            LIVE_WINDOWS_BADGE.with(|slot| {
+                slot.borrow_mut().clear();
+            });
         }
     }
 }
@@ -502,9 +716,286 @@ impl DesktopShellPort for OsDesktopShellAdapter {
         self.apply_tray_on_owner_thread(request)
     }
 
+    fn apply_app_badge(&self, payload: &AppBadgePayload) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(err) = apply_macos_app_badge(payload)
+                && let Ok(mut st) = self.state.lock()
+            {
+                st.last_error = Some(err);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if std::thread::current().id() != self.owner_thread {
+                if let Ok(mut st) = self.state.lock() {
+                    st.last_error =
+                        Some("apply_app_badge called off owning UI thread; ignoring".to_string());
+                }
+                return;
+            }
+            let hwnd = self.state.lock().ok().and_then(|st| st.main_window_hwnd);
+            if let Some(hwnd_raw) = hwnd
+                && let Err(err) =
+                    LIVE_WINDOWS_BADGE.with(|slot| slot.borrow_mut().apply(hwnd_raw, payload))
+                && let Ok(mut st) = self.state.lock()
+            {
+                st.last_error = Some(err);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = emit_linux_launcher_badge(payload);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = payload;
+        }
+    }
+
     fn is_system_dark_mode(&self) -> bool {
         query_os_system_dark_mode()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_app_badge(payload: &AppBadgePayload) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| "apply_app_badge called off main thread".to_string())?;
+    let app = NSApplication::sharedApplication(mtm);
+    let dock_tile = app.dockTile();
+    match payload.to_macos_badge() {
+        Some(label) => {
+            let ns_label = NSString::from_str(&label);
+            dock_tile.setBadgeLabel(Some(&ns_label));
+        }
+        None => {
+            dock_tile.setBadgeLabel(None);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod windows_badge {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject, HGDIOBJ,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, HICON, ICONINFO,
+    };
+    use windows::core::{BOOL, HSTRING};
+
+    use super::AppBadgePayload;
+    use crate::tray_icons::{RgbaImageBuffer, render_overlay_badge};
+
+    pub struct WindowsBadgeState {
+        com_attempted: bool,
+        taskbar: Option<ITaskbarList3>,
+        active_hicon: Option<HICON>,
+    }
+
+    impl WindowsBadgeState {
+        pub const fn new() -> Self {
+            Self {
+                com_attempted: false,
+                taskbar: None,
+                active_hicon: None,
+            }
+        }
+
+        fn ensure_taskbar(&mut self) -> Result<&ITaskbarList3, String> {
+            if let Some(ref tb) = self.taskbar {
+                return Ok(tb);
+            }
+            if !self.com_attempted {
+                self.com_attempted = true;
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("CoInitializeEx failed: 0x{:08x}", hr.0 as u32));
+                }
+            }
+            let taskbar: ITaskbarList3 =
+                unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| format!("CoCreateInstance(TaskbarList) failed: {e}"))?;
+            unsafe { taskbar.HrInit() }
+                .map_err(|e| format!("ITaskbarList3::HrInit failed: {e}"))?;
+            self.taskbar = Some(taskbar);
+            Ok(self.taskbar.as_ref().expect("taskbar initialized"))
+        }
+
+        pub fn apply(&mut self, hwnd_raw: isize, payload: &AppBadgePayload) -> Result<(), String> {
+            let win = payload.to_windows_badge();
+            let new_hicon = match win.label.as_deref() {
+                Some(label) => {
+                    let img = render_overlay_badge(label, win.small);
+                    Some(create_hicon_from_rgba(&img)?)
+                }
+                None => None,
+            };
+
+            let taskbar = match self.ensure_taskbar() {
+                Ok(tb) => tb,
+                Err(err) => {
+                    if let Some(hicon) = new_hicon {
+                        unsafe {
+                            let _ = DestroyIcon(hicon);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            let desc = HSTRING::from(win.description.as_str());
+            let set_res =
+                unsafe { taskbar.SetOverlayIcon(hwnd, new_hicon.unwrap_or_default(), &desc) };
+
+            if let Err(err) = set_res {
+                if let Some(hicon) = new_hicon {
+                    unsafe {
+                        let _ = DestroyIcon(hicon);
+                    }
+                }
+                return Err(format!("ITaskbarList3::SetOverlayIcon failed: {err}"));
+            }
+
+            if let Some(prev) = self.active_hicon.replace(new_hicon.unwrap_or_default())
+                && !prev.is_invalid()
+            {
+                unsafe {
+                    let _ = DestroyIcon(prev);
+                }
+            }
+            if new_hicon.is_none() {
+                self.active_hicon = None;
+            }
+            Ok(())
+        }
+
+        pub fn clear(&mut self) {
+            if let Some(prev) = self.active_hicon.take()
+                && !prev.is_invalid()
+            {
+                unsafe {
+                    let _ = DestroyIcon(prev);
+                }
+            }
+            self.taskbar = None;
+        }
+    }
+
+    fn create_hicon_from_rgba(img: &RgbaImageBuffer) -> Result<HICON, String> {
+        let w = img.width as i32;
+        let h = img.height as i32;
+        let bgra = img.to_bgra_premultiplied();
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB matching RGBA buffer row order
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        let color_bmp =
+            unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) }
+                .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+
+        if bits_ptr.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            }
+            return Err("CreateDIBSection returned null pixel buffer".to_string());
+        }
+
+        unsafe {
+            ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
+        }
+
+        let mask_bmp = unsafe { CreateBitmap(w, h, 1, 1, None) };
+        if mask_bmp.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            }
+            return Err("CreateBitmap mask failed".to_string());
+        }
+
+        let icon_info = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+
+        let hicon = unsafe { CreateIconIndirect(&icon_info) }
+            .map_err(|e| format!("CreateIconIndirect failed: {e}"));
+
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
+            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+        }
+
+        hicon
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn emit_linux_launcher_badge(payload: &AppBadgePayload) -> bool {
+    let badge = payload.to_linux_badge();
+    let mut props = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+    props.insert("count", zbus::zvariant::Value::I64(badge.count));
+    props.insert(
+        "count-visible",
+        zbus::zvariant::Value::Bool(badge.count_visible),
+    );
+    props.insert("urgent", zbus::zvariant::Value::Bool(badge.urgent));
+
+    LINUX_SESSION_BUS.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            let Ok(conn) = zbus::blocking::Connection::session() else {
+                return false;
+            };
+            *borrow = Some(conn);
+        }
+        let Some(conn) = borrow.as_ref() else {
+            return false;
+        };
+        let sent = conn.emit_signal(
+            None::<&str>,
+            LINUX_LAUNCHER_OBJECT_PATH,
+            LINUX_LAUNCHER_INTERFACE,
+            "Update",
+            &(badge.app_uri.as_str(), props),
+        );
+        if sent.is_err() {
+            // Drop stale connection so future badge updates can reconnect cleanly.
+            *borrow = None;
+            return false;
+        }
+        true
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -888,11 +1379,15 @@ mod tests {
         assert!(!coord.tray_active());
         assert!(!port.last_tray_request().expect("hidden req").visible);
 
-        // App badge recording fake works; default trait impl is a safe no-op.
+        // App badge recording fake received live payloads from sync/on_badges_changed and direct calls.
         port.apply_app_badge(&AppBadgePayload::MentionCount(7));
         assert_eq!(
             port.badge_payloads(),
-            vec![AppBadgePayload::MentionCount(7)]
+            vec![
+                AppBadgePayload::Clear,
+                AppBadgePayload::MentionCount(2),
+                AppBadgePayload::MentionCount(7),
+            ]
         );
 
         struct NoopBadgePort;
@@ -936,5 +1431,223 @@ mod tests {
             &port,
         ));
         assert!(coord.tray_active());
+    }
+
+    #[test]
+    fn app_badge_projection_computes_exact_per_os_payloads_and_gates_only_unread_dot() {
+        // Clear state
+        let clear = project_app_badge(&shell_badges(0, false, false), true);
+        assert_eq!(clear, AppBadgePayload::Clear);
+        assert_eq!(clear.to_macos_badge(), None);
+        assert_eq!(
+            clear.to_windows_badge(),
+            WindowsBadgePayload {
+                label: None,
+                small: false,
+                description: "You have no unread messages".to_string(),
+            }
+        );
+        assert_eq!(
+            clear.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 0,
+                count_visible: false,
+                urgent: false,
+            }
+        );
+
+        // Unread only with show_unread_badge = true
+        let unread_on = project_app_badge(&shell_badges(0, true, false), true);
+        assert_eq!(unread_on, AppBadgePayload::UnreadDot);
+        assert_eq!(unread_on.to_macos_badge(), Some("•".to_string()));
+        assert_eq!(
+            unread_on.to_windows_badge(),
+            WindowsBadgePayload {
+                label: Some("•".to_string()),
+                small: false,
+                description: "You have unread channels".to_string(),
+            }
+        );
+        assert_eq!(
+            unread_on.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 0,
+                count_visible: false,
+                urgent: false,
+            }
+        );
+
+        // Unread only with show_unread_badge = false -> cleared
+        let unread_off = project_app_badge(&shell_badges(0, true, false), false);
+        assert_eq!(unread_off, AppBadgePayload::Clear);
+        assert_eq!(unread_off.to_macos_badge(), None);
+        assert_eq!(unread_off.to_windows_badge().label, None);
+        assert_eq!(unread_off.to_linux_badge().count, 0);
+
+        // SessionExpired only (unaffected by show_unread_badge = false)
+        let expired = project_app_badge(&shell_badges(0, false, true), false);
+        assert_eq!(expired, AppBadgePayload::SessionExpired);
+        assert_eq!(expired.to_macos_badge(), Some("!".to_string()));
+        assert_eq!(
+            expired.to_windows_badge(),
+            WindowsBadgePayload {
+                label: Some("!".to_string()),
+                small: false,
+                description: "Session Expired: Please sign in to continue receiving notifications."
+                    .to_string(),
+            }
+        );
+        assert_eq!(
+            expired.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 1,
+                count_visible: true,
+                urgent: false,
+            }
+        );
+
+        // Unread + SessionExpired: Unread beats SessionExpired on macOS/Windows when enabled,
+        // Linux still counts expired (+1). When show_unread_badge = false, macOS/Windows fall
+        // through to SessionExpired ("!").
+        let unread_and_exp_on = project_app_badge(&shell_badges(0, true, true), true);
+        assert_eq!(unread_and_exp_on, AppBadgePayload::UnreadDotAndExpired);
+        assert_eq!(unread_and_exp_on.to_macos_badge(), Some("•".to_string()));
+        assert_eq!(
+            unread_and_exp_on.to_windows_badge().label,
+            Some("•".to_string())
+        );
+        assert_eq!(
+            unread_and_exp_on.to_windows_badge().description,
+            "You have unread channels"
+        );
+        assert_eq!(unread_and_exp_on.to_linux_badge().count, 1);
+        assert!(unread_and_exp_on.to_linux_badge().count_visible);
+        assert!(!unread_and_exp_on.to_linux_badge().urgent);
+
+        let unread_and_exp_off = project_app_badge(&shell_badges(0, true, true), false);
+        assert_eq!(unread_and_exp_off, AppBadgePayload::SessionExpired);
+        assert_eq!(unread_and_exp_off.to_macos_badge(), Some("!".to_string()));
+        assert_eq!(
+            unread_and_exp_off.to_windows_badge().label,
+            Some("!".to_string())
+        );
+        assert_eq!(unread_and_exp_off.to_linux_badge().count, 1);
+
+        // Mentions <= 99 (unaffected by show_unread_badge = false)
+        let m99 = project_app_badge(&shell_badges(99, true, false), false);
+        assert_eq!(m99, AppBadgePayload::MentionCount(99));
+        assert_eq!(m99.to_macos_badge(), Some("99".to_string()));
+        assert_eq!(
+            m99.to_windows_badge(),
+            WindowsBadgePayload {
+                label: Some("99".to_string()),
+                small: false,
+                description: "You have unread mentions (99)".to_string(),
+            }
+        );
+        assert_eq!(
+            m99.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 99,
+                count_visible: true,
+                urgent: true,
+            }
+        );
+
+        // Mentions > 99: Windows caps at "99+" with small = true; macOS & Linux stay uncapped.
+        let m150 = project_app_badge(&shell_badges(150, false, false), false);
+        assert_eq!(m150, AppBadgePayload::MentionCount(150));
+        assert_eq!(m150.to_macos_badge(), Some("150".to_string()));
+        assert_eq!(
+            m150.to_windows_badge(),
+            WindowsBadgePayload {
+                label: Some("99+".to_string()),
+                small: true,
+                description: "You have unread mentions (150)".to_string(),
+            }
+        );
+        assert_eq!(
+            m150.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 150,
+                count_visible: true,
+                urgent: true,
+            }
+        );
+
+        // Mentions + SessionExpired: Mentions win on macOS/Windows; Linux adds +1.
+        let m5_exp = project_app_badge(&shell_badges(5, true, true), false);
+        assert_eq!(m5_exp, AppBadgePayload::MentionCountAndExpired(5));
+        assert_eq!(m5_exp.to_macos_badge(), Some("5".to_string()));
+        assert_eq!(
+            m5_exp.to_windows_badge(),
+            WindowsBadgePayload {
+                label: Some("5".to_string()),
+                small: false,
+                description: "You have unread mentions (5)".to_string(),
+            }
+        );
+        assert_eq!(
+            m5_exp.to_linux_badge(),
+            LinuxLauncherBadgePayload {
+                app_uri: "application://com.chotamatter.desktop.desktop".to_string(),
+                count: 6,
+                count_visible: true,
+                urgent: true,
+            }
+        );
+    }
+
+    #[test]
+    fn coordinator_pushes_live_app_badge_updates_and_toggles_show_unread_badge() {
+        let mut settings = DesktopSettings::default();
+        let port = RecordingDesktopShellPort::new(true, false);
+        let mut coord = DesktopShellCoordinator::new(ClosePlatform::MacOs, DEFAULT_APP_NAME);
+
+        // Unread badges push UnreadDot immediately when show_unread_badge = true.
+        let p1 = coord.update_badge(&shell_badges(0, true, false), true, &port);
+        assert_eq!(p1, AppBadgePayload::UnreadDot);
+        assert_eq!(coord.app_badge(), &AppBadgePayload::UnreadDot);
+
+        // Toggling show_unread_badge off immediately clears the unread dot without restart.
+        let p2 = coord.set_show_unread_badge(false, &port);
+        assert_eq!(p2, AppBadgePayload::Clear);
+        assert!(!coord.show_unread_badge());
+
+        // Toggling back on restores the unread dot immediately.
+        let p3 = coord.set_show_unread_badge(true, &port);
+        assert_eq!(p3, AppBadgePayload::UnreadDot);
+
+        // Mentions ignore show_unread_badge = false.
+        let p4 = coord.update_badge(&shell_badges(3, true, true), false, &port);
+        assert_eq!(p4, AppBadgePayload::MentionCountAndExpired(3));
+        assert_eq!(
+            coord.set_show_unread_badge(false, &port),
+            AppBadgePayload::MentionCountAndExpired(3)
+        );
+
+        // on_settings_changed picks up show_unread_badge changes immediately.
+        coord.update_badge(&shell_badges(0, true, false), true, &port);
+        settings.show_unread_badge = false;
+        coord.on_settings_changed(&settings, &port);
+        assert_eq!(coord.app_badge(), &AppBadgePayload::Clear);
+
+        assert_eq!(
+            port.badge_payloads(),
+            vec![
+                AppBadgePayload::UnreadDot,
+                AppBadgePayload::Clear,
+                AppBadgePayload::UnreadDot,
+                AppBadgePayload::MentionCountAndExpired(3),
+                AppBadgePayload::MentionCountAndExpired(3),
+                AppBadgePayload::UnreadDot,
+                AppBadgePayload::Clear,
+            ]
+        );
     }
 }
