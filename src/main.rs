@@ -252,6 +252,8 @@ pub(crate) struct LoginApp {
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
     pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
     pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
+    app_menu_bar: Entity<gpui_kit::component::menu::AppMenuBar>,
+    app_menu_ui: app_menu::AppMenuUiState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
     closing_all_popouts: bool,
@@ -548,6 +550,7 @@ impl LoginApp {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
+                    this.app_menu_ui.reset_alt_tracker();
                     this.clear_url_preview(cx);
                     this.record_and_flush_window_bounds(Some(window));
                 }
@@ -708,6 +711,8 @@ impl LoginApp {
             },
             close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
             desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
+            app_menu_bar: gpui_kit::component::menu::AppMenuBar::new(cx),
+            app_menu_ui: app_menu::AppMenuUiState::default(),
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
             closing_all_popouts: false,
@@ -1299,6 +1304,30 @@ impl LoginApp {
         });
     }
 
+    pub(crate) fn can_copy_popout_link(&self, view_id: &servers::ViewId) -> bool {
+        let Some(snap) = self.server_runtime.popout_snapshot(view_id) else {
+            return false;
+        };
+        let Some(entry) = self.server_runtime.server_by_id(&snap.server_id) else {
+            return false;
+        };
+        let (_, team_slug) =
+            self.team_display_and_slug_for_server(&snap.server_id, snap.target.team_id());
+        let (_, _, ch_slug, ch_type, dm_user) = match snap.target.channel_id() {
+            Some(ch_id) => self.channel_title_and_kind(&snap.server_id, ch_id),
+            None => (None, false, None, None, None),
+        };
+        let link = servers::format_popout_link(
+            &entry.url,
+            &snap.target,
+            team_slug.as_deref(),
+            ch_slug.as_deref(),
+            ch_type.as_deref(),
+            dm_user.as_deref(),
+        );
+        servers::is_safe_browser_url(&link)
+    }
+
     pub(crate) fn copy_popout_link(&mut self, view_id: &servers::ViewId, cx: &mut Context<Self>) {
         let Some(snap) = self.server_runtime.popout_snapshot(view_id) else {
             return;
@@ -1362,6 +1391,26 @@ impl LoginApp {
     pub(crate) fn refresh_app_menus(&self, cx: &mut Context<Self>) {
         let state = app_menu::AppMenuState::from_runtime(&self.server_runtime);
         app_menu::install_app_menus(&state, app_menu::MenuPlatform::current(), cx);
+        self.app_menu_bar.update(cx, |bar, cx| bar.reload(cx));
+    }
+
+    fn title_bar_menu_mode(&self, window: &Window) -> app_menu::TitleBarMenuMode {
+        let use_server_decorations = matches!(window.window_decorations(), Decorations::Server);
+        app_menu::TitleBarMenuMode::for_window(
+            app_menu::MenuPlatform::current(),
+            use_server_decorations,
+        )
+    }
+
+    fn open_main_app_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = app_menu::AppMenuState::from_runtime(&self.server_runtime);
+        let menu = app_menu::build_app_popup_menu(&state, app_menu::MenuPlatform::current());
+        let left_count = icons::window_control_count(icons::WindowControlSide::Left, window, cx);
+        let origin = point(
+            TITLE_BAR_HEIGHT * left_count as f32 + px(2.),
+            TITLE_BAR_HEIGHT,
+        );
+        gpui_kit::component::native_menu::NativeMenu::from(menu).show(origin, window, cx);
     }
 
     fn activate_main_window(&self, cx: &mut Context<Self>) {
@@ -10429,6 +10478,10 @@ impl LoginApp {
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main_for_close_left = cx.entity().downgrade();
         let main_for_close_right = cx.entity().downgrade();
+        let show_app_menu_button =
+            self.title_bar_menu_mode(window) == app_menu::TitleBarMenuMode::CustomTitleBarButton;
+        let muted = cx.theme().muted_foreground;
+        let hover_bg = cx.theme().secondary_hover;
         let close_action = |weak: WeakEntity<Self>| {
             move |window: &mut Window, cx: &mut App| {
                 let should_close = weak
@@ -10464,6 +10517,35 @@ impl LoginApp {
                             cx,
                             close_action(main_for_close_left),
                         ))
+                        .when(show_app_menu_button, |this| {
+                            this.child(
+                                div()
+                                    .id("app-menu-button")
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .w(TITLE_BAR_HEIGHT)
+                                    .h_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.app_menu_ui.reset_alt_tracker();
+                                        this.open_main_app_menu(window, cx);
+                                    }))
+                                    .child(icons::icon_px(
+                                        gpui_kit::assets::IconName::EllipsisVertical,
+                                        15.,
+                                        muted,
+                                        cx,
+                                    )),
+                            )
+                        })
                         .child(servers::render_server_switcher_button(self, cx))
                         .when(self.session.is_some(), |this| {
                             this.child(servers::render_tab_bar(self, cx))
@@ -10657,6 +10739,9 @@ impl Render for LoginApp {
             self.sync_composer_drafts(window, cx);
         }
 
+        let menu_mode = self.title_bar_menu_mode(window);
+        let show_alt_menu_bar = self.app_menu_ui.is_menu_bar_visible(menu_mode);
+
         div()
             .v_flex()
             .size_full()
@@ -10664,16 +10749,56 @@ impl Render for LoginApp {
             .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, window, cx| {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_modifiers_changed(cx.listener(
+                move |this, event: &ModifiersChangedEvent, window, cx| {
+                    let other_held =
+                        event.control || event.shift || event.platform || event.function;
+                    match this
+                        .app_menu_ui
+                        .handle_modifiers_changed(event.alt, other_held, menu_mode)
+                    {
+                        app_menu::AltMenuAction::None => {}
+                        app_menu::AltMenuAction::OpenPopupMenu => {
+                            this.open_main_app_menu(window, cx);
+                        }
+                        app_menu::AltMenuAction::ShowMenuBar
+                        | app_menu::AltMenuAction::HideMenuBar => {
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.app_menu_ui.handle_key_down(&event.keystroke.key);
                 let ctx = this.build_key_dispatch_context(window, cx);
                 let input = shortcuts::KeyInput::from_gpui(&event.keystroke);
                 if let Some(action) =
                     shortcuts::resolve_key(&input, shortcuts::KeyDispatchContext::Main(ctx))
                 {
                     this.handle_key_action(action, &event.keystroke, window, cx);
+                } else if event.keystroke.key == "escape"
+                    && this.app_menu_ui.is_menu_bar_visible(menu_mode)
+                    && this.app_menu_ui.dismiss_menu_bar()
+                {
+                    cx.notify();
                 }
             }))
             .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
+            .when(show_alt_menu_bar, |this| {
+                this.child(zoom::fixed_rem_size(
+                    div()
+                        .id("alt-app-menu-bar")
+                        .h_flex()
+                        .w_full()
+                        .h(px(28.))
+                        .px_1()
+                        .items_center()
+                        .bg(cx.theme().title_bar)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(self.app_menu_bar.clone()),
+                ))
+            })
             .map(|this| {
                 if let Some(incompat) = self.server_runtime.incompatible_active_view() {
                     this.child(servers::render_incompatible_error_view(self, &incompat, cx))
@@ -11004,6 +11129,21 @@ fn main() {
     drop(instance_guard_slot);
 }
 
+fn find_popout_by_window(
+    weak_app: &WeakEntity<LoginApp>,
+    handle: AnyWindowHandle,
+    cx: &App,
+) -> Option<(servers::ViewId, Entity<popout::PopoutWindowApp>)> {
+    weak_app
+        .read_with(cx, |app, _| {
+            app.popout_handles
+                .iter()
+                .find_map(|(id, (h, entity))| (*h == handle).then(|| (id.clone(), entity.clone())))
+        })
+        .ok()
+        .flatten()
+}
+
 fn dispatch_global_menu_command(
     weak_app: WeakEntity<LoginApp>,
     command: app_menu::MenuCommand,
@@ -11106,16 +11246,12 @@ fn dispatch_global_menu_command(
             if let Some(handle) = active_window
                 && Some(handle) != main_window
             {
-                let closed_view_id = weak_app
-                    .read_with(cx, |app, _| {
-                        app.popout_handles
-                            .iter()
-                            .find_map(|(id, (h, _))| (*h == handle).then(|| id.clone()))
-                    })
-                    .ok()
-                    .flatten();
-                if let Some(view_id) = closed_view_id {
+                let popout = find_popout_by_window(&weak_app, handle, cx);
+                if let Some((view_id, popout_entity)) = popout {
                     let _ = handle.update(cx, |_, window, cx| {
+                        let _ = popout_entity.update(cx, |p, cx| {
+                            p.flush_draft_to_main(cx);
+                        });
                         let _ = weak_app.update(cx, |app, cx| {
                             app.handle_popout_window_closed(&view_id, cx);
                         });
@@ -11134,6 +11270,32 @@ fn dispatch_global_menu_command(
                     if should_close {
                         window.remove_window();
                     }
+                });
+            }
+        }
+        MenuRoute::PopoutCopyLink => {
+            if let Some(handle) = active_window
+                && Some(handle) != main_window
+                && let Some((view_id, _)) = find_popout_by_window(&weak_app, handle, cx)
+            {
+                let _ = weak_app.update(cx, |app, cx| {
+                    app.copy_popout_link(&view_id, cx);
+                });
+            }
+        }
+        MenuRoute::PopoutMoveToMainWindow => {
+            if let Some(handle) = active_window
+                && Some(handle) != main_window
+                && let Some((view_id, popout_entity)) = find_popout_by_window(&weak_app, handle, cx)
+            {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = popout_entity.update(cx, |p, cx| {
+                        p.flush_draft_to_main(cx);
+                    });
+                    let _ = weak_app.update(cx, |app, cx| {
+                        app.dock_popout_to_main(&view_id, cx);
+                    });
+                    window.remove_window();
                 });
             }
         }
