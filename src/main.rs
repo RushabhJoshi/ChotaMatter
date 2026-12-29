@@ -271,6 +271,8 @@ pub(crate) struct LoginApp {
     bounds_tracker: window_bounds::MainWindowBoundsTracker,
     pub(crate) close_lifecycle: close_lifecycle::CloseLifecycleState,
     pub(crate) shell_coordinator: shell_runtime::HeadlessShellCoordinator,
+    pub(crate) desktop_shell_coordinator: desktop_shell::DesktopShellCoordinator,
+    desktop_shell_port: Option<Arc<dyn desktop_shell::DesktopShellPort>>,
     pub(crate) desktop_settings_modal: desktop_settings::DesktopSettingsModalState,
     popout_epoch: std::time::Instant,
     popout_handles: HashMap<servers::ViewId, (AnyWindowHandle, Entity<popout::PopoutWindowApp>)>,
@@ -355,16 +357,22 @@ impl LoginApp {
             cx.on_app_quit(|this, _cx| {
                 this.close_lifecycle.mark_will_quit();
                 this.record_and_flush_window_bounds(None);
+                this.teardown_desktop_shell();
                 async {}
             }),
             cx.on_window_closed(move |cx, window_id| {
-                let _ = self_for_close.update(cx, |app, cx| {
-                    if app
-                        .main_window_handle
-                        .is_some_and(|handle| handle.window_id() == window_id)
-                    {
-                        app.detach_main_window(window_id, cx);
-                    }
+                // Defer to avoid re-entering `LoginApp` when `window.remove_window()` runs
+                // synchronously inside `close_all_popouts_and_quit` during explicit Quit.
+                let entity = self_for_close.clone();
+                cx.defer(move |cx| {
+                    let _ = entity.update(cx, |app, cx| {
+                        if app
+                            .main_window_handle
+                            .is_some_and(|handle| handle.window_id() == window_id)
+                        {
+                            app.detach_main_window(window_id, cx);
+                        }
+                    });
                 });
             }),
         ];
@@ -461,6 +469,11 @@ impl LoginApp {
             bounds_tracker,
             close_lifecycle: close_lifecycle::CloseLifecycleState::new(false),
             shell_coordinator: shell_runtime::HeadlessShellCoordinator::new(false),
+            desktop_shell_coordinator: desktop_shell::DesktopShellCoordinator::new(
+                close_lifecycle::ClosePlatform::current(),
+                desktop_shell::DEFAULT_APP_NAME,
+            ),
+            desktop_shell_port: None,
             desktop_settings_modal: desktop_settings::DesktopSettingsModalState::default(),
             popout_epoch: std::time::Instant::now(),
             popout_handles: HashMap::new(),
@@ -811,6 +824,21 @@ impl LoginApp {
         self.main_window_handle = Some(window.window_handle());
         self.window_is_active = window.is_window_active();
         self.shell_coordinator.on_main_window_attached();
+        #[cfg(target_os = "windows")]
+        if let Some(port) = self.desktop_shell_port.clone() {
+            let hwnd = raw_window_handle::HasWindowHandle::window_handle(window)
+                .ok()
+                .and_then(|h| match h.as_raw() {
+                    raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+                    _ => None,
+                });
+            port.set_main_window_hwnd(hwnd);
+            self.desktop_shell_coordinator.update_badge(
+                &self.server_runtime.shell_badges(),
+                self.desktop.settings().show_unread_badge,
+                port.as_ref(),
+            );
+        }
         cx.notify();
     }
 
@@ -821,6 +849,10 @@ impl LoginApp {
         {
             return;
         }
+        #[cfg(target_os = "windows")]
+        if let Some(port) = self.desktop_shell_port.as_ref() {
+            port.set_main_window_hwnd(None);
+        }
         self.main_window_handle = None;
         self.main_views = None;
         self.window_is_active = false;
@@ -830,13 +862,205 @@ impl LoginApp {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_tray_active(&mut self, tray_active: bool, cx: &mut Context<Self>) {
         self.close_lifecycle.set_tray_active(tray_active);
+        self.desktop_settings_modal.tray_active = tray_active;
         if let Some(next_mode) = self.shell_coordinator.set_tray_active(tray_active) {
             cx.set_quit_mode(next_mode.to_gpui_quit_mode());
         }
         cx.notify();
+    }
+
+    pub(crate) fn install_desktop_shell(
+        &mut self,
+        port: Arc<dyn desktop_shell::DesktopShellPort>,
+        event_rx: Option<wake_channel::Receiver<desktop_shell::TrayEvent>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.desktop_shell_port = Some(port);
+        if let Some(rx) = event_rx {
+            cx.spawn(async move |this, cx| {
+                while let Some(batch) = rx.recv_batch().await {
+                    for event in batch {
+                        let Some(entity) = this.upgrade() else {
+                            return;
+                        };
+                        let _ = cx.update(|cx| {
+                            Self::dispatch_tray_event(entity, event, cx);
+                        });
+                    }
+                }
+            })
+            .detach();
+        }
+        self.sync_desktop_shell(cx)
+    }
+
+    pub(crate) fn teardown_desktop_shell(&mut self) {
+        if let Some(port) = self.desktop_shell_port.take() {
+            port.shutdown();
+        }
+    }
+
+    pub(crate) fn build_tray_menu_spec(&self) -> Vec<desktop_shell::TrayMenuItemSpec> {
+        let servers: Vec<(servers::ServerId, String)> = self
+            .server_runtime
+            .switcher_snapshot()
+            .rows
+            .into_iter()
+            .map(|row| (row.id, row.name))
+            .collect();
+        desktop_shell::build_tray_menu_spec(&servers, close_lifecycle::ClosePlatform::current())
+    }
+
+    pub(crate) fn sync_desktop_shell(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(port) = self.desktop_shell_port.clone() else {
+            return self.close_lifecycle.tray_active();
+        };
+        let badges = self.server_runtime.shell_badges();
+        let menu = self.build_tray_menu_spec();
+        let tray_active = self.desktop_shell_coordinator.sync(
+            self.desktop.settings(),
+            &badges,
+            menu,
+            port.as_ref(),
+        );
+        self.set_tray_active(tray_active, cx);
+        tray_active
+    }
+
+    pub(crate) fn refresh_tray_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.desktop_shell_port.clone() else {
+            return;
+        };
+        let menu = self.build_tray_menu_spec();
+        let tray_active = self.desktop_shell_coordinator.on_menu_changed(
+            self.desktop.settings(),
+            menu,
+            port.as_ref(),
+        );
+        self.set_tray_active(tray_active, cx);
+    }
+
+    pub(crate) fn refresh_shell_badges(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.desktop_shell_port.clone() else {
+            return;
+        };
+        let badges = self.server_runtime.shell_badges();
+        let tray_active = self.desktop_shell_coordinator.on_badges_changed(
+            self.desktop.settings(),
+            &badges,
+            port.as_ref(),
+        );
+        self.set_tray_active(tray_active, cx);
+    }
+
+    /// Toggles `show_tray_icon` live without requiring a restart on macOS/Linux.
+    /// Windows forces the **System Tray** enabled via `should_show_tray_icon`.
+    #[allow(dead_code)]
+    pub(crate) fn set_desktop_show_tray_icon(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut next = self.desktop.settings().clone();
+        next.show_tray_icon = enabled;
+        self.desktop.update_settings(next);
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to save desktop settings: {err}");
+        }
+        let tray_active = if let Some(port) = self.desktop_shell_port.clone() {
+            self.desktop_shell_coordinator
+                .on_settings_changed(self.desktop.settings(), port.as_ref())
+        } else {
+            false
+        };
+        self.set_tray_active(tray_active, cx);
+        tray_active
+    }
+
+    /// Updates `tray_icon_theme` live without requiring a restart.
+    #[allow(dead_code)]
+    pub(crate) fn set_desktop_tray_icon_theme(
+        &mut self,
+        theme: desktop::TrayIconTheme,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut next = self.desktop.settings().clone();
+        next.tray_icon_theme = theme;
+        self.desktop.update_settings(next);
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to save desktop settings: {err}");
+        }
+        let tray_active = if let Some(port) = self.desktop_shell_port.clone() {
+            self.desktop_shell_coordinator
+                .on_settings_changed(self.desktop.settings(), port.as_ref())
+        } else {
+            self.close_lifecycle.tray_active()
+        };
+        self.set_tray_active(tray_active, cx);
+        tray_active
+    }
+
+    /// Updates `show_unread_badge` live without requiring a restart.
+    #[allow(dead_code)]
+    pub(crate) fn set_desktop_show_unread_badge(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut next = self.desktop.settings().clone();
+        next.show_unread_badge = enabled;
+        self.desktop.update_settings(next);
+        if let Err(err) = self.desktop.save_settings() {
+            eprintln!("Warning: failed to save desktop settings: {err}");
+        }
+        if let Some(port) = self.desktop_shell_port.clone() {
+            self.desktop_shell_coordinator
+                .set_show_unread_badge(enabled, port.as_ref());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dispatch_tray_event(
+        entity: Entity<Self>,
+        event: desktop_shell::TrayEvent,
+        cx: &mut App,
+    ) {
+        let close_dialog_open = entity.read(cx).close_lifecycle.dialog().is_some();
+        match desktop_shell::resolve_tray_event(event, close_dialog_open) {
+            desktop_shell::TrayAction::Ignore => {}
+            desktop_shell::TrayAction::RestoreMainWindow => {
+                Self::activate_or_reopen_with(entity, cx, |_, _, _| {});
+            }
+            desktop_shell::TrayAction::SwitchServer(server_id) => {
+                Self::activate_or_reopen_with(entity, cx, move |app, window, cx| {
+                    app.server_switcher.close();
+                    app.switch_to_server(server_id, window, cx);
+                });
+            }
+            desktop_shell::TrayAction::OpenSettings => {
+                Self::activate_or_reopen_with(entity, cx, |app, _window, cx| {
+                    app.open_desktop_settings(cx);
+                });
+            }
+            desktop_shell::TrayAction::Quit => {
+                let main_window = entity.read(cx).main_window_handle;
+                let handled = if let Some(handle) = main_window {
+                    let entity_for_quit = entity.clone();
+                    handle
+                        .update(cx, |_, window, cx| {
+                            let _ = entity_for_quit.update(cx, |app, cx| {
+                                app.quit_immediately(Some(window), cx);
+                            });
+                        })
+                        .is_ok()
+                } else {
+                    false
+                };
+                if !handled {
+                    let _ = entity.update(cx, |app, cx| {
+                        app.quit_immediately(None, cx);
+                    });
+                }
+            }
+        }
     }
 
     pub(crate) fn activate_or_reopen_with<F>(entity: Entity<Self>, cx: &mut App, f: F)
@@ -859,6 +1083,8 @@ impl LoginApp {
                     cx.activate(true);
                     let cb_existing = std::rc::Rc::clone(&cb);
                     let updated = handle.update(cx, |_, window, cx| {
+                        #[cfg(target_os = "windows")]
+                        desktop_shell::show_window_native(window);
                         window.activate_window();
                         if let Some(callback) = cb_existing.borrow_mut().take() {
                             let _ = entity.update(cx, |app, cx| callback(app, window, cx));
@@ -1708,13 +1934,42 @@ impl LoginApp {
                 self.quit_immediately(window, cx);
                 true
             }
-            close_lifecycle::CloseAction::HideToDock | close_lifecycle::CloseAction::HideToTray => {
+            close_lifecycle::CloseAction::HideToDock => {
                 if let Some(window) = window {
                     self.flush_composer_drafts_to_runtime(window, cx);
                 }
                 self.record_and_flush_window_bounds(window);
                 cx.hide();
                 false
+            }
+            close_lifecycle::CloseAction::HideToTray => {
+                if let Some(window) = window {
+                    self.flush_composer_drafts_to_runtime(window, cx);
+                }
+                self.record_and_flush_window_bounds(window);
+                #[cfg(target_os = "macos")]
+                {
+                    cx.hide();
+                    false
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(window) = window {
+                        desktop_shell::hide_window_native(window);
+                    }
+                    false
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // On Linux (`ADR-0007`), hide-to-tray destroys the Main Window while keeping
+                    // headless LoginApp, WebSockets, notifications, tray, and Popout Windows live.
+                    true
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+                {
+                    cx.hide();
+                    false
+                }
             }
             close_lifecycle::CloseAction::ShowMinimizeToTrayDialog
             | close_lifecycle::CloseAction::ShowCloseConfirmDialog => {
@@ -1754,7 +2009,7 @@ impl LoginApp {
 
     pub(crate) fn confirm_minimize_to_tray_dialog(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let dont_show_again = self
@@ -1771,7 +2026,19 @@ impl LoginApp {
                 eprintln!("Warning: failed to save desktop settings: {err}");
             }
         }
+        self.flush_composer_drafts_to_runtime(window, cx);
         self.record_and_flush_window_bounds(Some(window));
+        #[cfg(target_os = "macos")]
+        cx.hide();
+        #[cfg(target_os = "windows")]
+        {
+            desktop_shell::hide_window_native(window);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            window.remove_window();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         cx.hide();
         cx.notify();
     }
@@ -2389,15 +2656,22 @@ impl LoginApp {
                     self.refresh_app_menus(cx);
                     cx.notify();
                 }
-                servers::ShellSignal::ServersChanged
-                | servers::ShellSignal::TabsChanged
+                servers::ShellSignal::ServersChanged => {
+                    self.refresh_app_menus(cx);
+                    self.refresh_tray_menu(cx);
+                    cx.notify();
+                }
+                servers::ShellSignal::TabsChanged
                 | servers::ShellSignal::ServerSessionExpired { .. }
                 | servers::ShellSignal::ActiveServerCompatibilityChanged => {
                     self.refresh_app_menus(cx);
                     cx.notify();
                 }
-                servers::ShellSignal::BadgesChanged(_)
-                | servers::ShellSignal::ActiveServerConnectionChanged => cx.notify(),
+                servers::ShellSignal::BadgesChanged(_) => {
+                    self.refresh_shell_badges(cx);
+                    cx.notify();
+                }
+                servers::ShellSignal::ActiveServerConnectionChanged => cx.notify(),
             }
         }
     }
@@ -10693,7 +10967,9 @@ impl LoginApp {
                 }
             }
             KeyAction::CloseMainWindow => {
-                self.request_main_window_close(Some(window), cx);
+                if self.request_main_window_close(Some(window), cx) {
+                    window.remove_window();
+                }
             }
             KeyAction::NewTab => self.open_new_tab(window, cx),
             KeyAction::NewWindow => self.pop_out_active_channel(window, cx),
@@ -11370,6 +11646,14 @@ fn main() {
         // WebSockets, notifications, IPC, and Popout Windows survive closing the Main Window.
         cx.set_global(HeadlessShellGlobal(app_entity.clone()));
         *shell_app_slot_for_run.borrow_mut() = Some(app_entity.clone());
+
+        let (tray_event_tx, tray_event_rx) = wake_channel::channel::<desktop_shell::TrayEvent>();
+        desktop_shell::install_tray_event_handlers(tray_event_tx);
+        let shell_port: Arc<dyn desktop_shell::DesktopShellPort> =
+            Arc::new(desktop_shell::OsDesktopShellAdapter::new());
+        app_entity.update(cx, |app, cx| {
+            app.install_desktop_shell(shell_port, Some(tray_event_rx), cx);
+        });
 
         let weak_app = app_entity.downgrade();
         app_menu::register_menu_action_handlers(cx, move |command, cx| {
@@ -12413,6 +12697,344 @@ mod tests {
             .expect("read bounds")
             .expect("bounds flushed on explicit quit without main window");
         assert_eq!(saved, initial_bounds);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[gpui_kit::test]
+    fn tray_shell_wiring_handles_hide_on_start_live_toggle_guards_hide_restore_and_quit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use crate::{
+            LoginApp, close_lifecycle, desktop, desktop_shell, mattermost, popout, servers,
+            shell_runtime, wake_channel, window_bounds,
+        };
+        use gpui_kit::{AnyWindowHandle, AppContext as _};
+
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "chotamatter-tray-wiring-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let data_dir = desktop::DataDir::resolve(Some(&temp_dir)).expect("data dir");
+        let cli = desktop::CliArgs::default();
+        let (mut lifecycle, _) = desktop::DesktopLifecycle::load_or_default(Some(data_dir), &cli);
+        let bounds_path = lifecycle.bounds_info_path().expect("bounds path");
+        let initial_bounds = window_bounds::SavedWindowBounds {
+            x: 100,
+            y: 120,
+            width: 1100,
+            height: 760,
+            maximized: false,
+        };
+
+        let mut settings = lifecycle.settings().clone();
+        settings.hide_on_start = true;
+        settings.minimize_to_tray = true;
+        settings.always_minimize = true;
+        settings.always_close = false;
+        settings.show_tray_icon = true;
+        lifecycle.update_settings(settings);
+
+        let tracker = window_bounds::MainWindowBoundsTracker::new(
+            initial_bounds,
+            window_bounds::StartupWindowMode::Windowed,
+            Some(initial_bounds),
+        );
+        let runtime = servers::ServerRuntime::empty(
+            servers::RuntimeConfig::with_path(None),
+            Box::new(servers::InMemoryCredentialStore::default()),
+        );
+        let client = mattermost::MattermostClient::new();
+
+        // 1. Without an available tray host (e.g. Linux without StatusNotifierWatcher),
+        // `hide_on_start` MUST open the Main Window instead of stranding the app headless.
+        let port = desktop_shell::RecordingDesktopShellPort::new(false, false);
+        let port_arc: Arc<dyn desktop_shell::DesktopShellPort> = Arc::new(port.clone());
+        let (_tray_tx, tray_rx) = wake_channel::channel::<desktop_shell::TrayEvent>();
+
+        let app_entity = cx.new(|cx| {
+            let mut app =
+                LoginApp::new_headless_with_runtime(cx, lifecycle, client, runtime, tracker);
+            let active = app.install_desktop_shell(port_arc.clone(), Some(tray_rx), cx);
+            assert!(!active);
+            assert_eq!(
+                app.shell_coordinator.startup_window_decision(true),
+                shell_runtime::StartupWindowDecision::OpenMainWindow
+            );
+            assert!(!app.close_lifecycle.tray_active());
+            assert!(!app.desktop_settings_modal.tray_active);
+            assert_eq!(
+                app.shell_coordinator.quit_mode(),
+                shell_runtime::ShellQuitMode::Default
+            );
+            app
+        });
+
+        // 2. When a tray host IS available, sync flips tray_active = true, QuitMode = Explicit,
+        // and hide_on_start chooses StartHeadless.
+        port.set_tray_host_available(true);
+        app_entity.update(cx, |app, cx| {
+            assert!(app.sync_desktop_shell(cx));
+            assert!(app.close_lifecycle.tray_active());
+            assert!(app.desktop_settings_modal.tray_active);
+            assert_eq!(
+                app.shell_coordinator.quit_mode(),
+                shell_runtime::ShellQuitMode::Explicit
+            );
+            assert_eq!(
+                app.shell_coordinator.startup_window_decision(true),
+                shell_runtime::StartupWindowDecision::StartHeadless
+            );
+        });
+
+        // 3. Toggling show_tray_icon off on non-Windows destroys tray & flips QuitMode live.
+        if !cfg!(target_os = "windows") {
+            app_entity.update(cx, |app, cx| {
+                assert!(!app.set_desktop_show_tray_icon(false, cx));
+                assert!(!app.close_lifecycle.tray_active());
+                assert!(!app.desktop_settings_modal.tray_active);
+                assert_eq!(
+                    app.shell_coordinator.quit_mode(),
+                    shell_runtime::ShellQuitMode::Default
+                );
+                assert!(!port.last_tray_request().expect("hide request").visible);
+
+                assert!(app.set_desktop_show_tray_icon(true, cx));
+                assert!(app.close_lifecycle.tray_active());
+                assert!(app.desktop_settings_modal.tray_active);
+                assert_eq!(
+                    app.shell_coordinator.quit_mode(),
+                    shell_runtime::ShellQuitMode::Explicit
+                );
+                assert!(port.last_tray_request().expect("show request").visible);
+            });
+        }
+
+        // 4. Add two servers and verify tray menu refreshes with ordered entries.
+        let (s1, s2) = app_entity.update(cx, |app, cx| {
+            let (s1, _) = app
+                .server_runtime
+                .add_server(
+                    "Alpha".to_string(),
+                    "https://alpha.example.com".to_string(),
+                    None,
+                    None,
+                )
+                .expect("add alpha");
+            let (s2, _) = app
+                .server_runtime
+                .add_server(
+                    "Beta".to_string(),
+                    "https://beta.example.com".to_string(),
+                    None,
+                    None,
+                )
+                .expect("add beta");
+            let _ = app.server_runtime.switch_to(&s1, None);
+            app.refresh_tray_menu(cx);
+            app.refresh_shell_badges(cx);
+            (s1, s2)
+        });
+        let menu_req = port.last_tray_request().expect("menu tray req");
+        assert_eq!(
+            menu_req.menu[0],
+            desktop_shell::TrayMenuItemSpec::Server {
+                id: s1.0.clone(),
+                label: "Alpha".to_string(),
+            }
+        );
+        assert_eq!(
+            menu_req.menu[1],
+            desktop_shell::TrayMenuItemSpec::Server {
+                id: s2.0.clone(),
+                label: "Beta".to_string(),
+            }
+        );
+
+        // 5. Attach Main Window, open a close-confirmation dialog, and verify BOTH
+        // OpenSettings and SwitchServer tray events are ignored.
+        let win = cx.add_window(|window, cx| {
+            app_entity.update(cx, |app, cx| {
+                app.attach_main_window(window, cx);
+            });
+            gpui_kit::base::Root::new(app_entity.clone(), window, cx)
+        });
+
+        app_entity.update(cx, |app, cx| {
+            let mut next = app.desktop.settings().clone();
+            next.minimize_to_tray = false;
+            next.always_close = false;
+            app.desktop.update_settings(next);
+            let action = app.close_lifecycle.request_close(
+                close_lifecycle::ClosePlatform::Linux,
+                app.desktop.settings(),
+            );
+            assert_eq!(
+                action,
+                Some(close_lifecycle::CloseAction::ShowCloseConfirmDialog)
+            );
+            assert!(app.close_lifecycle.dialog().is_some());
+            cx.notify();
+        });
+
+        cx.update(|cx| {
+            LoginApp::dispatch_tray_event(
+                app_entity.clone(),
+                desktop_shell::TrayEvent::OpenSettings,
+                cx,
+            );
+            LoginApp::dispatch_tray_event(
+                app_entity.clone(),
+                desktop_shell::TrayEvent::SwitchServer(s2.clone()),
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(
+                !app.desktop_settings_modal.is_open,
+                "OpenSettings tray click must be ignored while close dialog is open"
+            );
+            assert_eq!(
+                app.server_runtime.active_server_id(),
+                Some(s1.clone()),
+                "SwitchServer tray click must be ignored while close dialog is open"
+            );
+        });
+
+        // 6. Dismiss close dialog, verify OpenSettings and SwitchServer work normally.
+        app_entity.update(cx, |app, cx| {
+            app.cancel_close_dialog(cx);
+            let mut next = app.desktop.settings().clone();
+            next.minimize_to_tray = true;
+            next.always_minimize = true;
+            app.desktop.update_settings(next);
+        });
+        cx.update(|cx| {
+            LoginApp::dispatch_tray_event(
+                app_entity.clone(),
+                desktop_shell::TrayEvent::OpenSettings,
+                cx,
+            );
+            LoginApp::dispatch_tray_event(
+                app_entity.clone(),
+                desktop_shell::TrayEvent::SwitchServer(s2.clone()),
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(app.desktop_settings_modal.is_open);
+            assert_eq!(app.server_runtime.active_server_id(), Some(s2));
+        });
+
+        // 7. Open a real Popout Window, hide Main Window to tray on Linux, and verify the
+        // Popout Window stays open & tracked while Main Window detaches.
+        let popout_view_id = servers::ViewId("popout-live-1".to_string());
+        let main_for_popout = app_entity.clone();
+        let vid_for_popout = popout_view_id.clone();
+        let sid_for_popout = s1.clone();
+        let mut popout_entity_slot = None;
+        let popout_win = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| {
+                popout::PopoutWindowApp::new(
+                    main_for_popout,
+                    vid_for_popout,
+                    sid_for_popout,
+                    servers::PopoutTarget::Channel {
+                        team_id: Some("t1".to_string()),
+                        channel_id: "c1".to_string(),
+                    },
+                    "General".to_string(),
+                    window,
+                    cx,
+                )
+            });
+            popout_entity_slot = Some(entity.clone());
+            gpui_kit::base::Root::new(entity, window, cx)
+        });
+        let popout_handle: AnyWindowHandle = popout_win.into();
+        let popout_entity = popout_entity_slot.expect("popout entity created");
+        app_entity.update(cx, |app, _| {
+            app.popout_handles
+                .insert(popout_view_id.clone(), (popout_handle, popout_entity));
+        });
+
+        let win_id = AnyWindowHandle::from(win).window_id();
+        let expected_bounds = cx
+            .update_window(win.into(), |_, window, cx| {
+                let snap = crate::snapshot_window_bounds(window);
+                let should_close = app_entity.update(cx, |app, cx| {
+                    app.request_main_window_close(Some(window), cx)
+                });
+                if cfg!(target_os = "linux") {
+                    assert!(
+                        should_close,
+                        "Linux HideToTray must allow closing Main Window"
+                    );
+                } else {
+                    assert!(!should_close);
+                }
+                window_bounds::SavedWindowBounds {
+                    x: snap.x,
+                    y: snap.y,
+                    width: snap.width,
+                    height: snap.height,
+                    maximized: snap.is_maximized,
+                }
+            })
+            .expect("request hide to tray");
+
+        if cfg!(target_os = "linux") {
+            app_entity.update(cx, |app, cx| {
+                app.detach_main_window(win_id, cx);
+            });
+            cx.read(|cx| {
+                let app = app_entity.read(cx);
+                assert!(app.main_window_handle.is_none());
+                assert!(!app.shell_coordinator.will_app_quit());
+                assert_eq!(
+                    app.shell_coordinator.on_activate_requested(),
+                    shell_runtime::ActivateMainWindowAction::RecreateAndAttach
+                );
+                assert!(
+                    app.popout_handles.contains_key(&popout_view_id),
+                    "open Popout Window must stay live when Main Window hides to tray"
+                );
+            });
+        }
+
+        // 8. Explicit Quit from tray closes all Popout Windows, flushes bounds, and shuts down tray port.
+        cx.update(|cx| {
+            LoginApp::dispatch_tray_event(app_entity.clone(), desktop_shell::TrayEvent::Quit, cx);
+        });
+        app_entity.update(cx, |app, _| {
+            app.teardown_desktop_shell();
+        });
+        cx.read(|cx| {
+            let app = app_entity.read(cx);
+            assert!(app.shell_coordinator.will_app_quit());
+            assert!(app.close_lifecycle.will_app_quit());
+            assert!(
+                app.popout_handles.is_empty(),
+                "explicit Quit from tray must close all open Popout Windows"
+            );
+        });
+        assert_eq!(port.shutdown_calls(), 1);
+        let saved = window_bounds::load_window_bounds(&bounds_path)
+            .expect("read bounds")
+            .expect("bounds flushed on tray quit");
+        assert_eq!(saved, expected_bounds);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
