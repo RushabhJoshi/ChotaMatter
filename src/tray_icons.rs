@@ -43,6 +43,190 @@ impl RgbaImageBuffer {
     pub fn to_tray_icon(&self) -> Result<tray_icon::Icon, tray_icon::BadIcon> {
         tray_icon::Icon::from_rgba(self.rgba.clone(), self.width, self.height)
     }
+
+    /// Converts straight-alpha RGBA8 pixels to premultiplied BGRA8 for Win32 32-bit DIB icons.
+    pub fn to_bgra_premultiplied(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.rgba.len());
+        for px in self.rgba.chunks_exact(4) {
+            let a = u16::from(px[3]);
+            let r = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + 127) / 255) as u8;
+            out.extend_from_slice(&[b, g, r, px[3]]);
+        }
+        out
+    }
+}
+
+/// Default scale factor matching upstream `mattermost/desktop` `badge.ts` (`32×32` / `40×40`).
+pub const DEFAULT_OVERLAY_SCALE: u32 = 2;
+
+const OVERLAY_CIRCLE_R: f32 = 0.47;
+const OVERLAY_GLYPH_RGB: [u8; 3] = [0xFF, 0xFF, 0xFF];
+const GLYPH_ROWS: usize = 7;
+const GLYPH_COLS: usize = 5;
+
+const fn glyph_5x7(ch: char) -> Option<[u8; GLYPH_ROWS]> {
+    match ch {
+        '0' => Some([
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ]),
+        '1' => Some([
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ]),
+        '2' => Some([
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ]),
+        '3' => Some([
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
+        ]),
+        '4' => Some([
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ]),
+        '5' => Some([
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ]),
+        '6' => Some([
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ]),
+        '7' => Some([
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ]),
+        '8' => Some([
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ]),
+        '9' => Some([
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ]),
+        '+' => Some([
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ]),
+        _ => None,
+    }
+}
+
+fn hit_overlay_glyph(label: &str, fx: f32, fy: f32) -> bool {
+    if label == "•" {
+        let dx = fx - 0.5;
+        let dy = fy - 0.5;
+        return (dx * dx + dy * dy).sqrt() <= 0.20;
+    }
+    if label == "!" {
+        let dx = (fx - 0.5).abs();
+        let bar_r = 0.072;
+        if (0.23..=0.56).contains(&fy) && dx <= bar_r {
+            return true;
+        }
+        let top_cap = (fx - 0.5).hypot(fy - 0.23) <= bar_r;
+        let bot_cap = (fx - 0.5).hypot(fy - 0.56) <= bar_r;
+        let dot = (fx - 0.5).hypot(fy - 0.74) <= 0.082;
+        return top_cap || bot_cap || dot;
+    }
+
+    let chars: Vec<char> = label.chars().take(3).collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let gap_cols = 1usize;
+    let total_cols = chars.len() * GLYPH_COLS + (chars.len() - 1) * gap_cols;
+    let (cell_w, cell_h) = match chars.len() {
+        1 => (0.095f32, 0.088f32),
+        2 => (0.060f32, 0.068f32),
+        _ => (0.044f32, 0.056f32),
+    };
+    let text_w = total_cols as f32 * cell_w;
+    let text_h = GLYPH_ROWS as f32 * cell_h;
+    let x0 = (1.0 - text_w) * 0.5;
+    let y0 = (1.0 - text_h) * 0.5;
+
+    let lx = fx - x0;
+    let ly = fy - y0;
+    if lx < 0.0 || ly < 0.0 || lx >= text_w || ly >= text_h {
+        return false;
+    }
+
+    let col = (lx / cell_w).floor() as usize;
+    let row = (ly / cell_h).floor() as usize;
+    if row >= GLYPH_ROWS {
+        return false;
+    }
+    let stride = GLYPH_COLS + gap_cols;
+    let char_idx = col / stride;
+    let local_col = col % stride;
+    if char_idx >= chars.len() || local_col >= GLYPH_COLS {
+        return false;
+    }
+    let Some(bitmap) = glyph_5x7(chars[char_idx]) else {
+        return false;
+    };
+    let bit = 1u8 << (GLYPH_COLS - 1 - local_col);
+    (bitmap[row] & bit) != 0
+}
+
+/// Renders a circular `#FF1744` overlay badge for the Windows taskbar at default scale (`2×`).
+///
+/// Produces `32×32` px normally (`small = false`) and `40×40` px for `"99+"` (`small = true`),
+/// transparent outside the circle, with centered crisp white glyphs.
+pub fn render_overlay_badge(label: &str, small: bool) -> RgbaImageBuffer {
+    render_overlay_badge_scaled(label, small, DEFAULT_OVERLAY_SCALE)
+}
+
+/// Renders a circular `#FF1744` overlay badge at an explicit integer scale factor.
+pub fn render_overlay_badge_scaled(label: &str, small: bool, scale: u32) -> RgbaImageBuffer {
+    let base = if small { 20 } else { 16 };
+    let dim = (base * scale.max(1)).max(1);
+    let mut rgba = vec![0u8; (dim as usize) * (dim as usize) * 4];
+    let inv_size = 1.0 / (dim as f32);
+    let inv_grid = 1.0 / (SUPERSAMPLE_GRID as f32);
+    let total_samples = (SUPERSAMPLE_GRID * SUPERSAMPLE_GRID) as f32;
+
+    for py in 0..dim {
+        for px in 0..dim {
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
+
+            for sy in 0..SUPERSAMPLE_GRID {
+                let fy = (py as f32 + (sy as f32 + 0.5) * inv_grid) * inv_size;
+                for sx in 0..SUPERSAMPLE_GRID {
+                    let fx = (px as f32 + (sx as f32 + 0.5) * inv_grid) * inv_size;
+                    let dx = fx - 0.5;
+                    let dy = fy - 0.5;
+                    if (dx * dx + dy * dy).sqrt() <= OVERLAY_CIRCLE_R {
+                        let [r, g, b] = if hit_overlay_glyph(label, fx, fy) {
+                            OVERLAY_GLYPH_RGB
+                        } else {
+                            [
+                                MENTION_BADGE_RGBA[0],
+                                MENTION_BADGE_RGBA[1],
+                                MENTION_BADGE_RGBA[2],
+                            ]
+                        };
+                        sum_r += r as f32;
+                        sum_g += g as f32;
+                        sum_b += b as f32;
+                        sum_a += 1.0;
+                    }
+                }
+            }
+
+            let idx = ((py * dim + px) as usize) * 4;
+            if sum_a > 0.0 {
+                let alpha = ((sum_a / total_samples) * 255.0).round().clamp(0.0, 255.0) as u8;
+                rgba[idx] = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+
+    RgbaImageBuffer {
+        width: dim,
+        height: dim,
+        rgba,
+    }
 }
 
 /// Material Red A400 (`#FF1744`), matching upstream mention badge overlays.
@@ -384,6 +568,84 @@ mod tests {
                         assert!(mention_alpha_sum > unread_alpha_sum);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_windows_overlay_badges_with_red_circle_white_glyphs_and_alpha_outside() {
+        let cases = [
+            ("1", false, 32),
+            ("9", false, 32),
+            ("42", false, 32),
+            ("99", false, 32),
+            ("99+", true, 40),
+            ("•", false, 32),
+            ("!", false, 32),
+        ];
+
+        let mut rendered = Vec::new();
+        for (label, small, expected_dim) in cases {
+            let first = render_overlay_badge(label, small);
+            let second = render_overlay_badge(label, small);
+            assert_eq!(first, second, "overlay render must be deterministic");
+            assert_eq!(first.width, expected_dim);
+            assert_eq!(first.height, expected_dim);
+            assert_eq!(first.rgba.len(), (expected_dim * expected_dim * 4) as usize);
+
+            // All four corners outside the circle must remain fully transparent.
+            for (cx, cy) in [
+                (0, 0),
+                (expected_dim - 1, 0),
+                (0, expected_dim - 1),
+                (expected_dim - 1, expected_dim - 1),
+            ] {
+                assert_eq!(
+                    pixel(&first, cx, cy)[3],
+                    0,
+                    "corner ({cx}, {cy}) must be transparent for overlay {label:?}"
+                );
+            }
+
+            // Circle body must contain #FF1744 pixels.
+            assert!(
+                first.rgba.chunks_exact(4).any(|p| p == MENTION_BADGE_RGBA),
+                "overlay {label:?} must contain #FF1744 circle pixels"
+            );
+
+            // Centered glyph must contain opaque white pixels.
+            let white_pixels = first
+                .rgba
+                .chunks_exact(4)
+                .filter(|p| p == &[255, 255, 255, 255])
+                .count();
+            assert!(
+                white_pixels >= 8,
+                "overlay {label:?} must contain crisp white glyph pixels (got {white_pixels})"
+            );
+
+            // BGRA premultiplied buffer matches byte count and keeps transparent pixels zeroed.
+            let bgra = first.to_bgra_premultiplied();
+            assert_eq!(bgra.len(), first.rgba.len());
+            for (src, dst) in first.rgba.chunks_exact(4).zip(bgra.chunks_exact(4)) {
+                if src[3] == 0 {
+                    assert_eq!(dst, &[0, 0, 0, 0]);
+                } else if src[3] == 255 {
+                    assert_eq!(dst, &[src[2], src[1], src[0], 255]);
+                }
+            }
+
+            rendered.push((label, first));
+        }
+
+        // Every distinct label produces a distinct pixel buffer.
+        for i in 0..rendered.len() {
+            for j in (i + 1)..rendered.len() {
+                assert_ne!(
+                    rendered[i].1.rgba, rendered[j].1.rgba,
+                    "overlays {:?} and {:?} must be visually distinct",
+                    rendered[i].0, rendered[j].0
+                );
             }
         }
     }

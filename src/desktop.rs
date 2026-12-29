@@ -361,6 +361,10 @@ pub const fn default_show_tray_icon() -> bool {
     true
 }
 
+pub const fn default_show_unread_badge() -> bool {
+    true
+}
+
 /// Preferred icon color theme for the **System Tray** icon.
 ///
 /// Matches upstream `mattermost/desktop` values (`use_system`, `light`, `dark`).
@@ -414,6 +418,8 @@ pub struct DesktopSettings {
     pub show_tray_icon: bool,
     #[serde(default)]
     pub tray_icon_theme: TrayIconTheme,
+    #[serde(default = "default_show_unread_badge")]
+    pub show_unread_badge: bool,
     #[serde(default)]
     pub always_minimize: bool,
     #[serde(default)]
@@ -435,6 +441,7 @@ impl Default for DesktopSettings {
             minimize_to_tray: default_minimize_to_tray(),
             show_tray_icon: default_show_tray_icon(),
             tray_icon_theme: TrayIconTheme::UseSystem,
+            show_unread_badge: default_show_unread_badge(),
             always_minimize: false,
             always_close: false,
             zoom_factor: DEFAULT_ZOOM_FACTOR,
@@ -845,6 +852,7 @@ mod tests {
                 zoom_factor: 1.0,
                 show_tray_icon: true,
                 tray_icon_theme: TrayIconTheme::UseSystem,
+                show_unread_badge: true,
             }
         );
         assert!(lifecycle.disable_dev_mode());
@@ -866,6 +874,7 @@ mod tests {
             zoom_factor: 9.0,
             show_tray_icon: false,
             tray_icon_theme: TrayIconTheme::Dark,
+            show_unread_badge: false,
         });
         assert_eq!(lifecycle.settings().zoom_factor, 2.0);
         lifecycle.save_settings().expect("save settings");
@@ -904,6 +913,17 @@ mod tests {
                 .expect("parse light");
         assert_eq!(light.tray_icon_theme, TrayIconTheme::Light);
         assert!(!light.show_tray_icon);
+        assert!(
+            light.show_unread_badge,
+            "missing show_unread_badge must default to true"
+        );
+        let badge_off: DesktopSettings =
+            serde_json::from_str(r#"{"show_unread_badge": false}"#).expect("parse badge off");
+        assert!(!badge_off.show_unread_badge);
+        let roundtrip: DesktopSettings =
+            serde_json::from_value(serde_json::to_value(&badge_off).expect("serialize badge off"))
+                .expect("deserialize badge off");
+        assert!(!roundtrip.show_unread_badge);
         assert_eq!(
             serde_json::to_value(TrayIconTheme::UseSystem).expect("serialize use_system"),
             serde_json::json!("use_system")
