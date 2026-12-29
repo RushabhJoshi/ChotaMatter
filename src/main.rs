@@ -1,4 +1,5 @@
 mod account;
+mod app_menu;
 mod autostart;
 mod chat;
 mod close_lifecycle;
@@ -304,6 +305,7 @@ impl LoginApp {
             app.handle_deep_link(&url, Some(window), cx);
         }
         app.restore_saved_session(window, cx);
+        app.refresh_app_menus(cx);
         app
     }
 
@@ -1355,6 +1357,11 @@ impl LoginApp {
         eprintln!("Debug: received deep link (navigation pending Section 3.12)");
     }
 
+    pub(crate) fn refresh_app_menus(&self, cx: &mut Context<Self>) {
+        let state = app_menu::AppMenuState::from_runtime(&self.server_runtime);
+        app_menu::install_app_menus(&state, app_menu::MenuPlatform::current(), cx);
+    }
+
     fn activate_main_window(&self, cx: &mut Context<Self>) {
         let main_win = self.main_window_handle;
         cx.defer(move |cx| {
@@ -2150,13 +2157,17 @@ impl LoginApp {
                             state.set_value(server_url, w, cx);
                         });
                     }
+                    self.refresh_app_menus(cx);
                     cx.notify();
                 }
                 servers::ShellSignal::ServersChanged
-                | servers::ShellSignal::BadgesChanged(_)
-                | servers::ShellSignal::ServerSessionExpired { .. }
-                | servers::ShellSignal::ActiveServerCompatibilityChanged
                 | servers::ShellSignal::TabsChanged
+                | servers::ShellSignal::ServerSessionExpired { .. }
+                | servers::ShellSignal::ActiveServerCompatibilityChanged => {
+                    self.refresh_app_menus(cx);
+                    cx.notify();
+                }
+                servers::ShellSignal::BadgesChanged(_)
                 | servers::ShellSignal::ActiveServerConnectionChanged => cx.notify(),
             }
         }
@@ -2271,6 +2282,7 @@ impl LoginApp {
                             result,
                         );
                         this.apply_runtime_effects(fx, None, cx);
+                        this.refresh_app_menus(cx);
                     });
                 })
                 .detach();
@@ -3326,6 +3338,25 @@ impl LoginApp {
         cx.notify();
     }
 
+    pub(crate) fn prompt_clear_active_server_data(&mut self, cx: &mut Context<Self>) {
+        let Some(server_id) = self.server_runtime.active_server_id() else {
+            return;
+        };
+        let Some(server) = self.server_runtime.server_by_id(&server_id) else {
+            return;
+        };
+        let server_name = if server.name.is_empty() {
+            server.url.clone()
+        } else {
+            server.name.clone()
+        };
+        self.server_confirm_action = Some(servers::ServerConfirmAction::ClearServerData {
+            server_id,
+            server_name,
+        });
+        cx.notify();
+    }
+
     pub(crate) fn prompt_clear_all_data(&mut self, cx: &mut Context<Self>) {
         self.server_confirm_action = Some(servers::ServerConfirmAction::ClearAllData);
         cx.notify();
@@ -4063,6 +4094,7 @@ impl LoginApp {
                                 Ok(this.server_client_config.to_remote_info()),
                             );
                             this.apply_runtime_effects(fx, None, cx);
+                            this.refresh_app_menus(cx);
                         }
                         this.client_license = workspace.client_license;
                         this.own_status = workspace.own_status.or_else(|| this.own_status.take());
@@ -10950,6 +10982,10 @@ fn main() {
                 }
                 let app =
                     cx.new(|cx| LoginApp::new(window, cx, desktop_lifecycle, tracker, instance_rx));
+                let weak_app = app.downgrade();
+                app_menu::register_menu_action_handlers(cx, move |command, cx| {
+                    dispatch_global_menu_command(weak_app.clone(), command, cx);
+                });
                 // Register after LoginApp::new so LoginApp's FIFO on_app_quit bounds flush runs
                 // before the single-instance lock and socket are released.
                 cx.on_app_quit(move |_| {
@@ -10964,6 +11000,196 @@ fn main() {
         .detach_and_log_err(cx);
     });
     drop(instance_guard_slot);
+}
+
+fn dispatch_global_menu_command(
+    weak_app: WeakEntity<LoginApp>,
+    command: app_menu::MenuCommand,
+    cx: &mut App,
+) {
+    use app_menu::MenuRoute;
+
+    let route = app_menu::route_menu_command(command);
+    if route == MenuRoute::Ignore {
+        return;
+    }
+
+    let active_window = cx.active_window();
+    let main_window = weak_app.read_with(cx, |app, _| app.main_window_handle).ok();
+    let target_window = active_window.or(main_window);
+
+    match route {
+        MenuRoute::Ignore => {}
+        MenuRoute::HideApp => cx.hide(),
+        MenuRoute::HideOthers => {
+            if cfg!(target_os = "macos") {
+                cx.hide_other_apps();
+            }
+        }
+        MenuRoute::ShowAll => {
+            if cfg!(target_os = "macos") {
+                cx.unhide_other_apps();
+            }
+        }
+        MenuRoute::BringAllToFront => {
+            cx.activate(true);
+            for handle in cx.windows() {
+                if Some(handle) != main_window {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+            }
+            if let Some(handle) = main_window {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+        MenuRoute::OpenExternalUrl(url) => cx.open_url(&url),
+        MenuRoute::CopyText(text) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            let _ = weak_app.update(cx, |app, cx| {
+                app.show_toast("Copied to clipboard", false, cx);
+            });
+        }
+        MenuRoute::About => {
+            let _ = weak_app.update(cx, |app, cx| {
+                app.show_toast(
+                    format!("{} {}", app_menu::APP_NAME, app_menu::DESKTOP_APP_VERSION),
+                    false,
+                    cx,
+                );
+            });
+        }
+        MenuRoute::MinimizeWindow => {
+            if let Some(handle) = target_window {
+                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+            }
+        }
+        MenuRoute::ZoomWindow => {
+            if let Some(handle) = target_window {
+                let _ = handle.update(cx, |_, window, _| window.zoom_window());
+            }
+        }
+        MenuRoute::ToggleFullScreen => {
+            if let Some(handle) = target_window {
+                let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        }
+        MenuRoute::Zoom(shortcut) => {
+            if let Some(handle) = target_window {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak_app.update(cx, |app, cx| {
+                        app.apply_zoom_shortcut(shortcut, Some(window), handle, cx);
+                    });
+                });
+            }
+        }
+        MenuRoute::Quit => {
+            let handled = if let Some(handle) = main_window {
+                handle
+                    .update(cx, |_, window, cx| {
+                        let _ = weak_app.update(cx, |app, cx| {
+                            app.quit_immediately(Some(window), cx);
+                        });
+                    })
+                    .is_ok()
+            } else {
+                false
+            };
+            if !handled {
+                let _ = weak_app.update(cx, |app, cx| {
+                    app.quit_immediately(None, cx);
+                });
+            }
+        }
+        MenuRoute::CloseWindow => {
+            if let Some(handle) = active_window
+                && Some(handle) != main_window
+            {
+                let closed_view_id = weak_app
+                    .read_with(cx, |app, _| {
+                        app.popout_handles
+                            .iter()
+                            .find_map(|(id, (h, _))| (*h == handle).then(|| id.clone()))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(view_id) = closed_view_id {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let _ = weak_app.update(cx, |app, cx| {
+                            app.handle_popout_window_closed(&view_id, cx);
+                        });
+                        window.remove_window();
+                    });
+                    return;
+                }
+            }
+            if let Some(handle) = main_window {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let should_close = weak_app
+                        .update(cx, |app, cx| {
+                            app.request_main_window_close(Some(window), cx)
+                        })
+                        .unwrap_or(false);
+                    if should_close {
+                        window.remove_window();
+                    }
+                });
+            }
+        }
+        MenuRoute::OpenSettings => {
+            let _ = weak_app.update(cx, |app, cx| app.open_desktop_settings(cx));
+        }
+        MenuRoute::ClearCurrentServerData => {
+            let _ = weak_app.update(cx, |app, cx| app.prompt_clear_active_server_data(cx));
+        }
+        MenuRoute::ClearAllData => {
+            let _ = weak_app.update(cx, |app, cx| app.prompt_clear_all_data(cx));
+        }
+        MenuRoute::Reload => {
+            let _ = weak_app.update(cx, |app, cx| app.reload_active_view(cx));
+        }
+        MenuRoute::HardReload => {
+            let _ = weak_app.update(cx, |app, cx| app.hard_reload_active_view(cx));
+        }
+        MenuRoute::ShowServers => {
+            let _ = weak_app.update(cx, |app, cx| {
+                app.server_switcher.toggle_with_active(
+                    app.server_runtime.active_server_index(),
+                    app.server_runtime.len(),
+                );
+                cx.notify();
+            });
+        }
+        MenuRoute::SignInToAnotherServer
+        | MenuRoute::NewWindow
+        | MenuRoute::NewTab
+        | MenuRoute::CloseTab
+        | MenuRoute::Find
+        | MenuRoute::SwitchServer(_)
+        | MenuRoute::SwitchTab(_)
+        | MenuRoute::SelectNextTab
+        | MenuRoute::SelectPreviousTab => {
+            let Some(handle) = main_window else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak_app.update(cx, |app, cx| match route {
+                    MenuRoute::SignInToAnotherServer => app.open_add_server_modal(window, cx),
+                    MenuRoute::NewWindow => app.pop_out_active_channel(window, cx),
+                    MenuRoute::NewTab => app.open_new_tab(window, cx),
+                    MenuRoute::CloseTab => app.close_active_tab(window, cx),
+                    MenuRoute::Find => app.open_search(Some(window), cx),
+                    MenuRoute::SwitchServer(server_id) => {
+                        app.server_switcher.close();
+                        app.switch_to_server(server_id, window, cx);
+                    }
+                    MenuRoute::SwitchTab(view_id) => app.switch_to_tab(view_id, window, cx),
+                    MenuRoute::SelectNextTab => app.cycle_tab(1, window, cx),
+                    MenuRoute::SelectPreviousTab => app.cycle_tab(-1, window, cx),
+                    _ => {}
+                });
+            });
+        }
+    }
 }
 
 fn apply_status_change(
