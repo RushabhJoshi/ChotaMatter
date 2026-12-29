@@ -6,6 +6,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     label::Label,
+    native_menu::NativeMenu,
     scroll::ScrollableElement as _,
     text::TextView,
 };
@@ -13,6 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::LoginApp;
+use crate::app_menu;
 use crate::chat::{
     ActiveThreadState, append_realtime_post_to_thread, apply_post_deleted_to_thread,
     apply_post_edited_to_thread, format_post_time, resolve_post_author,
@@ -47,6 +49,7 @@ pub(crate) struct PopoutWindowApp {
     target: PopoutTarget,
     title: String,
     menu_open: bool,
+    app_menu_ui: app_menu::AppMenuUiState,
     scroller: ScrollHandle,
     rhs_scroller: ScrollHandle,
     // Channel popout state
@@ -101,6 +104,7 @@ impl PopoutWindowApp {
                         app.handle_popout_focused(&vid, cx);
                     });
                 } else {
+                    this.app_menu_ui.reset_alt_tracker();
                     this.clear_url_preview(cx);
                 }
             }),
@@ -345,6 +349,7 @@ impl PopoutWindowApp {
             target,
             title,
             menu_open: false,
+            app_menu_ui: app_menu::AppMenuUiState::default(),
             scroller: ScrollHandle::new(),
             rhs_scroller: ScrollHandle::new(),
             channel_posts: initial_channel_posts,
@@ -1409,6 +1414,45 @@ impl PopoutWindowApp {
         cx.notify();
     }
 
+    fn menu_mode(&self, window: &Window) -> app_menu::TitleBarMenuMode {
+        let use_server_decorations = matches!(window.window_decorations(), Decorations::Server);
+        app_menu::TitleBarMenuMode::for_window(
+            app_menu::MenuPlatform::current(),
+            use_server_decorations,
+        )
+    }
+
+    fn can_copy_link(&self, cx: &App) -> bool {
+        self.main_app.read(cx).can_copy_popout_link(&self.view_id)
+    }
+
+    fn open_popout_menu(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_copy = self.can_copy_link(cx);
+        let menu = app_menu::build_popout_gpui_menu(can_copy);
+        NativeMenu::from(menu).show(origin, window, cx);
+    }
+
+    fn toggle_title_bar_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_menu_ui.reset_alt_tracker();
+        match self.menu_mode(window) {
+            app_menu::TitleBarMenuMode::SystemMenuBar => {
+                self.menu_open = !self.menu_open;
+                cx.notify();
+            }
+            app_menu::TitleBarMenuMode::CustomTitleBarButton
+            | app_menu::TitleBarMenuMode::AltToggledMenuBar => {
+                let right_offset = popout_menu_right_offset(window, cx);
+                let x = (window.bounds().size.width - right_offset - px(200.)).max(px(4.));
+                self.open_popout_menu(point(x, TITLE_BAR_HEIGHT), window, cx);
+            }
+        }
+    }
+
     fn focus_post_in_main(&self, post: &Post, cx: &mut Context<Self>) {
         let vid = self.view_id.clone();
         let post_id = post.id.clone();
@@ -1486,10 +1530,9 @@ impl PopoutWindowApp {
                                     window.prevent_default();
                                     cx.stop_propagation();
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.menu_open = !this.menu_open;
-                                    cx.notify();
+                                    this.toggle_title_bar_menu(window, cx);
                                 }))
                                 .child(icon_px(AssetIconName::Ellipsis, 15., muted, cx)),
                         )
@@ -1510,6 +1553,73 @@ impl PopoutWindowApp {
 
     fn render_menu_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let right_offset = popout_menu_right_offset(window, cx);
+        let model = app_menu::build_popout_menu_model(self.can_copy_link(cx));
+        let mut panel = div()
+            .v_flex()
+            .absolute()
+            .top(TITLE_BAR_HEIGHT + px(2.))
+            .right(right_offset)
+            .w(rem(210.))
+            .py_1()
+            .rounded(rem(8.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for entry in model.items {
+            match entry {
+                app_menu::MenuEntry::Separator => {
+                    panel = panel.child(div().my_1().h(px(1.)).w_full().bg(cx.theme().border));
+                }
+                app_menu::MenuEntry::Command {
+                    label,
+                    command,
+                    disabled,
+                    ..
+                } => {
+                    let (id, ic) = match command {
+                        app_menu::MenuCommand::PopoutMoveToMainWindow => {
+                            ("popout-menu-move-main", AssetIconName::CornerDownRight)
+                        }
+                        app_menu::MenuCommand::PopoutCopyLink => {
+                            ("popout-menu-copy-link", AssetIconName::Link)
+                        }
+                        app_menu::MenuCommand::CloseWindow => {
+                            ("popout-menu-close", AssetIconName::X)
+                        }
+                        _ => continue,
+                    };
+                    panel = panel.child(self.render_menu_item(
+                        id,
+                        ic,
+                        label,
+                        disabled,
+                        cx.listener(move |this, _, window, cx| {
+                            if disabled {
+                                return;
+                            }
+                            match command {
+                                app_menu::MenuCommand::PopoutMoveToMainWindow => {
+                                    this.move_to_main_window(window, cx);
+                                }
+                                app_menu::MenuCommand::PopoutCopyLink => {
+                                    this.copy_link(cx);
+                                }
+                                app_menu::MenuCommand::CloseWindow => {
+                                    this.close_this_window(window, cx);
+                                }
+                                _ => {}
+                            }
+                        }),
+                        cx,
+                    ));
+                }
+                app_menu::MenuEntry::Edit { .. } => {}
+            }
+        }
+
         div()
             .id("popout-menu-backdrop")
             .absolute()
@@ -1521,59 +1631,23 @@ impl PopoutWindowApp {
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .v_flex()
-                    .absolute()
-                    .top(TITLE_BAR_HEIGHT + px(2.))
-                    .right(right_offset)
-                    .w(rem(210.))
-                    .py_1()
-                    .rounded(rem(8.))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.render_menu_item(
-                        "popout-menu-move-main",
-                        AssetIconName::CornerDownRight,
-                        "Move to Main Window",
-                        cx.listener(|this, _, window, cx| {
-                            this.move_to_main_window(window, cx);
-                        }),
-                        cx,
-                    ))
-                    .child(self.render_menu_item(
-                        "popout-menu-copy-link",
-                        AssetIconName::Link,
-                        "Copy Link",
-                        cx.listener(|this, _, _, cx| {
-                            this.copy_link(cx);
-                        }),
-                        cx,
-                    ))
-                    .child(div().my_1().h(px(1.)).w_full().bg(cx.theme().border))
-                    .child(self.render_menu_item(
-                        "popout-menu-close",
-                        AssetIconName::X,
-                        "Close Window",
-                        cx.listener(|this, _, window, cx| {
-                            this.close_this_window(window, cx);
-                        }),
-                        cx,
-                    )),
-            )
+            .child(panel)
     }
 
     fn render_menu_item(
         &self,
         id: &'static str,
         ic: AssetIconName,
-        label: &'static str,
+        label: String,
+        disabled: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         cx: &App,
     ) -> impl IntoElement {
+        let fg = if disabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        };
         div()
             .id(id)
             .h_flex()
@@ -1582,15 +1656,13 @@ impl PopoutWindowApp {
             .py_1p5()
             .gap_2()
             .items_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(cx.theme().secondary_hover))
+            .when(!disabled, |s| {
+                s.cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+            })
             .on_click(on_click)
             .child(icon(ic, 14., cx.theme().muted_foreground, cx))
-            .child(
-                Label::new(label)
-                    .text_sm()
-                    .text_color(cx.theme().foreground),
-            )
+            .child(Label::new(label).text_sm().text_color(fg))
     }
 
     fn render_post_markdown(
@@ -2550,43 +2622,15 @@ fn target_rhs_mode(target: &PopoutTarget) -> RhsMode {
 }
 
 fn popout_menu_right_offset(window: &Window, cx: &App) -> Pixels {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = (window, cx);
-        TITLE_BAR_HEIGHT * 3. + px(4.)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if !matches!(window.window_decorations(), Decorations::Client { .. }) {
-            return px(4.);
-        }
-        let layout = cx
-            .button_layout()
-            .unwrap_or_else(WindowButtonLayout::linux_default);
-        let supported = window.window_controls();
-        let count = layout
-            .right
-            .into_iter()
-            .flatten()
-            .filter(|button| match button {
-                WindowButton::Minimize => supported.minimize,
-                WindowButton::Maximize => supported.maximize,
-                WindowButton::Close => true,
-            })
-            .count();
-        TITLE_BAR_HEIGHT * count as f32 + px(4.)
-    }
-
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        let _ = (window, cx);
-        px(4.)
-    }
+    let count = crate::icons::window_control_count(WindowControlSide::Right, window, cx);
+    TITLE_BAR_HEIGHT * count as f32 + px(4.)
 }
 
 impl Render for PopoutWindowApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu_mode = self.menu_mode(window);
+        let show_alt_menu_bar = self.app_menu_ui.is_menu_bar_visible(menu_mode);
+
         div()
             .v_flex()
             .relative()
@@ -2595,12 +2639,41 @@ impl Render for PopoutWindowApp {
             .on_mouse_move(cx.listener(|this, _, window, cx| {
                 this.schedule_url_preview_unhover_check(window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .on_modifiers_changed(cx.listener(
+                move |this, event: &ModifiersChangedEvent, window, cx| {
+                    let other_held =
+                        event.control || event.shift || event.platform || event.function;
+                    match this
+                        .app_menu_ui
+                        .handle_modifiers_changed(event.alt, other_held, menu_mode)
+                    {
+                        app_menu::AltMenuAction::None => {}
+                        app_menu::AltMenuAction::OpenPopupMenu => {
+                            let right_offset = popout_menu_right_offset(window, cx);
+                            let x =
+                                (window.bounds().size.width - right_offset - px(200.)).max(px(4.));
+                            this.open_popout_menu(point(x, TITLE_BAR_HEIGHT), window, cx);
+                        }
+                        app_menu::AltMenuAction::ShowMenuBar
+                        | app_menu::AltMenuAction::HideMenuBar => {
+                            cx.notify();
+                        }
+                    }
+                },
+            ))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                this.app_menu_ui.handle_key_down(&event.keystroke.key);
                 let ctx = KeyDispatchContext::Popout(PopoutWindowKeyContext {
                     menu_open: this.menu_open,
                     inline_rhs_open: this.inline_rhs_mode != RhsMode::Closed,
                 });
                 let Some(action) = resolve_key(&KeyInput::from_gpui(&event.keystroke), ctx) else {
+                    if event.keystroke.key == "escape"
+                        && this.app_menu_ui.is_menu_bar_visible(menu_mode)
+                        && this.app_menu_ui.dismiss_menu_bar()
+                    {
+                        cx.notify();
+                    }
                     return;
                 };
                 match action {
@@ -2648,6 +2721,43 @@ impl Render for PopoutWindowApp {
                 }
             }))
             .child(zoom::fixed_rem_size(self.render_title_bar(window, cx)))
+            .when(show_alt_menu_bar, |this| {
+                let fg = cx.theme().foreground;
+                let hover_bg = cx.theme().secondary_hover;
+                this.child(zoom::fixed_rem_size(
+                    div()
+                        .id("popout-alt-menu-bar")
+                        .h_flex()
+                        .w_full()
+                        .h(px(28.))
+                        .px_1()
+                        .items_center()
+                        .bg(cx.theme().title_bar)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .id("popout-alt-menu-trigger")
+                                .h_flex()
+                                .h(px(22.))
+                                .px_2()
+                                .items_center()
+                                .rounded(cx.theme().radius)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.app_menu_ui.reset_alt_tracker();
+                                    this.open_popout_menu(
+                                        point(px(4.), TITLE_BAR_HEIGHT + px(28.)),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(Label::new("Popout Menu").text_xs().text_color(fg)),
+                        ),
+                ))
+            })
             .map(|this| match self.target {
                 PopoutTarget::Channel { .. } => this.child(self.render_channel_body(cx)),
                 PopoutTarget::Thread { .. } => this.child(self.render_thread_body(cx)),

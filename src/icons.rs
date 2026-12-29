@@ -136,28 +136,17 @@ fn window_control_area(button: WindowButton) -> WindowControlArea {
     }
 }
 
-/// Renders rasterized OS-aware window controls for the fixed-`px` title bar.
-///
-/// `gpui_component::TitleBar`'s built-in `WindowControls` draws `gpui::svg()`
-/// icons directly, which render as solid black boxes on `gpui-fast 0.1.23`
-/// Linux and do not re-tint `window-*.svg`'s hardcoded `fill="#000000"`.
-pub fn render_window_controls(
-    side: WindowControlSide,
-    id_prefix: &'static str,
-    window: &Window,
-    cx: &App,
-    on_close: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
+fn visible_window_buttons(side: WindowControlSide, window: &Window, cx: &App) -> Vec<WindowButton> {
     if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
-        let _ = (side, id_prefix, window, cx, on_close);
-        return div().into_any_element();
+        let _ = (side, window, cx);
+        return Vec::new();
     }
 
     #[cfg(target_os = "linux")]
     let raw_buttons = {
         if !matches!(window.window_decorations(), Decorations::Client { .. }) {
-            let _ = (side, id_prefix, cx, on_close);
-            return div().into_any_element();
+            let _ = (side, cx);
+            return Vec::new();
         }
         let layout = cx
             .button_layout()
@@ -174,11 +163,9 @@ pub fn render_window_controls(
             corner_radii: Default::default(),
         };
         let _ = WindowButtonLayout::linux_default;
+        let _ = cx;
         match side {
-            WindowControlSide::Left => {
-                let _ = (id_prefix, window, cx, on_close);
-                return div().into_any_element();
-            }
+            WindowControlSide::Left => return Vec::new(),
             WindowControlSide::Right => [
                 Some(WindowButton::Minimize),
                 Some(WindowButton::Maximize),
@@ -188,7 +175,7 @@ pub fn render_window_controls(
     };
 
     let supported = window.window_controls();
-    let buttons: Vec<WindowButton> = raw_buttons
+    raw_buttons
         .into_iter()
         .flatten()
         .filter(|button| match button {
@@ -196,10 +183,29 @@ pub fn render_window_controls(
             WindowButton::Maximize => supported.maximize,
             WindowButton::Close => true,
         })
-        .collect();
+        .collect()
+}
 
+/// Returns the number of visible OS window-control buttons rendered on `side`.
+pub fn window_control_count(side: WindowControlSide, window: &Window, cx: &App) -> usize {
+    visible_window_buttons(side, window, cx).len()
+}
+
+/// Renders rasterized OS-aware window controls for the fixed-`px` title bar.
+///
+/// `gpui_component::TitleBar`'s built-in `WindowControls` draws `gpui::svg()`
+/// icons directly, which render as solid black boxes on `gpui-fast 0.1.23`
+/// Linux and do not re-tint `window-*.svg`'s hardcoded `fill="#000000"`.
+pub fn render_window_controls(
+    side: WindowControlSide,
+    id_prefix: &'static str,
+    window: &Window,
+    cx: &App,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let buttons = visible_window_buttons(side, window, cx);
     if buttons.is_empty() {
-        let _ = on_close;
+        let _ = (id_prefix, on_close);
         return div().into_any_element();
     }
 
@@ -345,6 +351,7 @@ mod tests {
             AssetIconName::SendHorizontal,
             AssetIconName::X,
             AssetIconName::CornerDownRight,
+            AssetIconName::EllipsisVertical,
         ];
         for name in icons {
             let image = render_icon_image(name, rgb(0xffffff).into(), false, &renderer)
